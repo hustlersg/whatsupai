@@ -1,4 +1,7 @@
-# clientele_ai
+# clientele_ai -> clientellAI
+- test.
+- name change.
+- ok
 
 Hello World
 
