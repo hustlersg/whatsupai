@@ -1,11 +1,3 @@
-# clientele_ai
+testing. name change.
 
-Hello World
-
-Hello back
-
-Hello 3
-
-goodbye1
-
-testing1
+clientele_ai -> clientellAI
