@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>whatsupai</title>
+<style>
+  :root {
+    --bg: #0b141a; --panel: #111b21; --panel-2: #202c33; --border: #2a3942;
+    --text: #e9edef; --muted: #8696a0; --accent: #00a884; --bubble-in: #202c33; --bubble-out: #005c4b;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 18px; font-weight: 600; }
+  #badge { font-size: 12px; padding: 4px 10px; border-radius: 12px; background: #3b4a54; color: var(--muted); }
+  #badge.connected { background: #0b3d33; color: #4ce0b3; }
+  #badge.waiting_for_link { background: #452c11; color: #ffb84c; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #sidebar { width: 320px; min-width: 220px; background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; }
+  .chat { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .chat:hover { background: var(--panel-2); }
+  .chat.active { background: #2a3942; }
+  .chat .row1 { display: flex; justify-content: space-between; gap: 8px; }
+  .chat .name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat .time { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .chat .row2 { display: flex; justify-content: space-between; gap: 8px; margin-top: 3px; }
+  .chat .preview { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #thread { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #chat-header { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border); font-weight: 500; }
+  #messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 3px; background: #0b141a; }
+  .msg { max-width: 65%; padding: 7px 9px 4px; border-radius: 8px; font-size: 14px; line-height: 1.4; word-wrap: break-word; }
+  .msg.in { align-self: flex-start; background: var(--bubble-in); border-top-left-radius: 0; }
+  .msg.out { align-self: flex-end; background: var(--bubble-out); border-top-right-radius: 0; }
+  .msg .meta { display: flex; justify-content: flex-end; gap: 5px; font-size: 10px; color: var(--muted); margin-top: 3px; }
+  .msg.out .meta { color: #8fd3c7; }
+  .msg .tick.read { color: #53bdeb; }
+  .sender { font-size: 11px; color: #7ad3b8; margin-bottom: 2px; }
+  .system { align-self: center; color: var(--muted); font-size: 12px; padding: 6px 10px; background: #182229; border-radius: 8px; margin: 6px 0; }
+  #empty { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+  #composer { display: flex; gap: 8px; padding: 10px 16px; background: var(--panel); border-top: 1px solid var(--border); }
+  #composer input { flex: 1; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 10px 14px; font-size: 14px; outline: none; }
+  #composer input:focus { border-color: var(--accent); }
+  #composer button { background: var(--accent); color: #111; border: none; border-radius: 8px; padding: 0 20px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  #composer button:disabled { opacity: 0.4; cursor: default; }
+  #sync-note { font-size: 12px; color: var(--muted); text-align: center; padding: 6px; }
+  #qr-panel { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: var(--bg); text-align: center; padding: 20px; }
+  #qr-panel[hidden] { display: none; }
+  #qr-panel h2 { font-size: 20px; }
+  #qr-panel p { color: var(--muted); font-size: 14px; }
+  #qr-panel img { background: #fff; border-radius: 12px; padding: 8px; }
+  #qr-panel .hint { font-size: 12px; }
+  #thread { position: relative; }
+</style>
+</head>
+<body>
+<header>
+  <h1>whatsupai</h1>
+  <span id="badge">connecting…</span>
+</header>
+<main>
+  <nav id="sidebar"></nav>
+  <section id="thread">
+    <div id="chat-header"></div>
+    <div id="messages"><div id="empty">Select a chat — new messages appear here live.</div></div>
+    <div id="qr-panel" hidden>
+      <h2>Link your device</h2>
+      <p>WhatsApp → Settings → Linked devices → Link a device → scan below</p>
+      <img id="qr-img" alt="WhatsApp pairing QR" width="360" height="360">
+      <p class="hint">The code refreshes automatically — just scan the current one.</p>
+    </div>
+    <div id="composer">
+      <input id="text" placeholder="Type a message" autocomplete="off">
+      <button id="send">Send</button>
+    </div>
+  </section>
+</main>
+<script type="module">
+  const $ = (id) => document.getElementById(id)
+  const state = { chats: [], currentJid: null, conn: null, latestTs: {} }
+
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+  const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const fmtDay = (ts) => new Date(ts * 1000).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+
+  function setBadge(status) {
+    state.conn = status
+    const b = $('badge')
+    const labels = {
+      connected: 'connected', connecting: 'connecting…', waiting_for_link: 'link your device (scan QR below)',
+      reconnecting: 'reconnecting…', logged_out: 'logged out', starting: 'starting…',
+    }
+    b.textContent = labels[status] || status
+    b.className = status
+    $('qr-panel').hidden = status !== 'waiting_for_link'
+  }
+
+  function showQr(dataUrl) {
+    if (dataUrl) $('qr-img').src = dataUrl
+  }
+
+  async function loadChats() {
+    state.chats = await fetch('/api/chats').then((r) => r.json())
+    renderChats()
+  }
+
+  function renderChats() {
+    const el = $('sidebar')
+    if (!state.chats.length) {
+      el.innerHTML = '<div class="system">No chats yet — they appear after you link a device.</div>'
+      return
+    }
+    el.innerHTML = state.chats.map((c) => `
+      <div class="chat ${c.jid === state.currentJid ? 'active' : ''}" data-jid="${esc(c.jid)}">
+        <div class="row1"><span class="name">${esc(c.name || c.jid)}</span>
+        <span class="time">${c.last_message_ts ? fmtTime(c.last_message_ts) : ''}</span></div>
+        <div class="row2"><span class="preview">${esc(c.last_message_text || '…')}</span></div>
+      </div>`).join('')
+    for (const node of el.querySelectorAll('.chat')) {
+      node.onclick = () => openChat(node.dataset.jid)
+    }
+  }
+
+  function renderMessages(msgs) {
+    const box = $('messages')
+    let lastDay = ''
+    box.innerHTML = msgs.map((m) => {
+      const day = fmtDay(m.timestamp)
+      const daySep = day !== lastDay ? `<div class="system">${day}</div>` : ''
+      lastDay = day
+      const ticks = m.from_me ? tick(m.status) : ''
+      const sender = !m.from_me && m.chat_jid?.endsWith('@g.us') && m.push_name ? `<div class="sender">${esc(m.push_name)}</div>` : ''
+      return `${daySep}<div class="msg ${m.from_me ? 'out' : 'in'}" data-id="${esc(m.id)}">
+        ${sender}${esc(m.text || '[unsupported message]')}
+        <div class="meta"><span>${fmtTime(m.timestamp)}</span><span class="tick ${statusClass(m.status)}">${ticks}</span></div>
+      </div>`
+    }).join('')
+    box.scrollTop = box.scrollHeight
+  }
+
+  const statusClass = (s) => ({ '3': 'delivered', '4': 'read' }[String(s)] || '')
+  const tick = (s) => ({ '2': '✓', '3': '✓✓', '4': '✓✓', '5': '✓✓' }[String(s)] || '')
+
+  function appendMessage(m) {
+    if (m.chat_jid !== state.currentJid) return
+    const box = $('messages')
+    $('empty')?.remove()
+    const last = box.querySelector('.msg:last-child')
+    if (last?.dataset.id === m.id) return // dedupe optimistic repeats
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120
+    const div = document.createElement('div')
+    div.className = `msg ${m.from_me ? 'out' : 'in'}`
+    div.dataset.id = m.id
+    div.innerHTML = `${esc(m.text || '[unsupported message]')}
+      <div class="meta"><span>${fmtTime(m.timestamp)}</span><span class="tick ${statusClass(m.status)}">${tick(m.status)}</span></div>`
+    box.appendChild(div)
+    if (nearBottom || m.from_me) box.scrollTop = box.scrollHeight
+  }
+
+  async function openChat(jid) {
+    state.currentJid = jid
+    const chat = state.chats.find((c) => c.jid === jid)
+    $('chat-header').textContent = chat?.name || jid
+    renderChats()
+    const msgs = await fetch(`/api/chats/${encodeURIComponent(jid)}/messages?limit=50`).then((r) => r.json())
+    renderMessages(msgs)
+  }
+
+  async function send() {
+    const input = $('text')
+    const text = input.value.trim()
+    if (!text || !state.currentJid) return
+    input.value = ''
+    $('send').disabled = true
+    try {
+      await fetch(`/api/chats/${encodeURIComponent(state.currentJid)}/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+    } finally {
+      $('send').disabled = false
+      input.focus()
+    }
+  }
+
+  $('send').onclick = send
+  $('text').addEventListener('keydown', (e) => e.key === 'Enter' && send())
+
+  const es = new EventSource('/api/events')
+  es.onmessage = (ev) => {
+    const data = JSON.parse(ev.data)
+    if (data.type === 'hello' || data.type === 'connection') {
+      if (data.status) setBadge(data.status)
+      if (data.qr) showQr(data.qr)
+    } else if (data.type === 'chat.updated') {
+      state.chats = data.chats
+      renderChats()
+    } else if (data.type === 'message.new') {
+      appendMessage(data.message)
+    } else if (data.type === 'message.status') {
+      const node = document.querySelector(`.msg[data-id="${CSS.escape(data.id)}"] .tick`)
+      if (node) {
+        node.textContent = tick(data.status)
+        node.className = `tick ${statusClass(data.status)}`
+      }
+    } else if (data.type === 'sync') {
+      state.chats = data.chats
+      renderChats()
+      if (state.currentJid) openChat(state.currentJid)
+    }
+  }
+
+  setBadge('starting…')
+  fetch('/api/status').then((r) => r.json()).then((s) => {
+    setBadge(s.status)
+    if (s.qr) showQr(s.qr)
+  })
+  loadChats()
+</script>
+</body>
+</html>

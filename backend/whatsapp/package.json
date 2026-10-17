@@ -1,0 +1,20 @@
+{
+  "name": "whatsupai-backend-whatsapp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp linked-device client (Baileys) for whatsupai",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "baileys": "^7.0.0-rc14",
+    "better-sqlite3": "^13.0.3",
+    "dotenv": "^18.0.8",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  }
+}
