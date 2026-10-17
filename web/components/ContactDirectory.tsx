@@ -1,16 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { DashboardContact } from "@/lib/dashboard";
-
-const ROLE_LABELS: Record<string, string> = {
-  buyer: "Buyer",
-  seller: "Seller",
-  tenant: "Tenant",
-  landlord: "Landlord",
-  co_broke_agent: "Co-Broke Agent",
-  unknown: "Unknown",
-};
+import { ROLE_LABELS, type DashboardContact } from "@/lib/dashboard";
 
 function personaSummary(persona: Record<string, unknown> | null): string | null {
   if (!persona || typeof persona !== "object") return null;

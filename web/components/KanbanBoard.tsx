@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DashboardCard, ThreadMessage } from "@/lib/dashboard";
 import ReviewDrawer from "@/components/ReviewDrawer";
 import Card from "@/components/Card";
@@ -34,12 +34,14 @@ export default function KanbanBoard({
   onChanged,
 }: Props) {
   const [active, setActive] = useState<DashboardCard | null>(null);
+  const activeConvRef = useRef<string | null>(null);
   const [thread, setThread] = useState<ThreadMessage[]>([]);
   const [threadLoading, setThreadLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const openDrawer = useCallback((card: DashboardCard) => {
     setActive(card);
+    activeConvRef.current = card.conversationId;
     setActionError(null);
     setThread([]);
     setThreadLoading(true);
@@ -47,7 +49,8 @@ export default function KanbanBoard({
       .then(async (res) => {
         if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
         const body = (await res.json()) as { messages: ThreadMessage[] };
-        setThread(body.messages);
+        // Stale guard: a late response for card A must not overwrite card B.
+        if (activeConvRef.current === card.conversationId) setThread(body.messages);
       })
       .catch((e) => setActionError(e instanceof Error ? e.message : "Thread load failed"))
       .finally(() => setThreadLoading(false));
@@ -56,13 +59,16 @@ export default function KanbanBoard({
   // Esc closes the drawer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setActive(null);
+      if (e.key === "Escape") { activeConvRef.current = null; setActive(null); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const closeDrawer = () => setActive(null);
+  const closeDrawer = () => {
+    activeConvRef.current = null;
+    setActive(null);
+  };
 
   const doAction = useCallback(
     async (card: DashboardCard, action: "approve" | "dismiss", draftText?: string) => {
@@ -75,6 +81,7 @@ export default function KanbanBoard({
         });
         const body = (await res.json()) as { message?: string };
         if (!res.ok) throw new Error(body.message ?? `Action failed (${res.status})`);
+        activeConvRef.current = null;
         setActive(null);
         onChanged();
       } catch (e) {

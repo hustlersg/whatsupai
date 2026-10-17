@@ -1,4 +1,5 @@
-import { MISSING_ENV_MESSAGE, type DashboardCard, type DashboardContact, type DashboardPayload, type ThreadMessage } from "@/lib/dashboard";
+import type { DashboardCard, DashboardContact, DashboardPayload, ThreadMessage } from "@/lib/dashboard";
+import type { TriageResult } from "@/lib/triage";
 
 /**
  * Demo/mock backend: `TRIAGE_MOCK=true` (and Supabase absent) swaps the
@@ -48,7 +49,7 @@ export function makeContacts(): DashboardContact[] {
       id: "c-sarah",
       display_name: "Sarah Koh",
       phone: "+6597654321",
-      sender_role: "agent",
+      sender_role: "co_broke_agent",
       first_ref_tag: "DUO-204",
       persona: { interest: "co-broke on Duo Residences", tone: "professional", language: "English" },
       created_at: iso(540),
@@ -185,9 +186,9 @@ function makeConversations(): MockConversation[] {
   const contacts = makeContacts();
   const byId = (id: string) => contacts.find((c) => c.id === id)!;
   return [
-    { id: "conv-dave", status: "conversation_created", last_message_at: iso(8), created_at: iso(600), contact: byId("c-dave") },
-    { id: "conv-marcus", status: "conversation_created", last_message_at: iso(25), created_at: iso(480), contact: byId("c-marcus") },
-    { id: "conv-spam", status: "conversation_created", last_message_at: iso(40), created_at: iso(460), contact: byId("c-fifo") },
+    { id: "conv-dave", status: "action_needed", last_message_at: iso(8), created_at: iso(600), contact: byId("c-dave") },
+    { id: "conv-marcus", status: "action_needed", last_message_at: iso(25), created_at: iso(480), contact: byId("c-marcus") },
+    { id: "conv-spam", status: "action_needed", last_message_at: iso(40), created_at: iso(460), contact: byId("c-fifo") },
     { id: "conv-raymond", status: "waiting_on_client", last_message_at: iso(50), created_at: iso(420), contact: byId("c-raymond") },
     { id: "conv-sarah", status: "closed", last_message_at: iso(30), created_at: iso(540), contact: byId("c-sarah") },
   ];
@@ -321,7 +322,6 @@ export function mockTriageAction(
   }
   if (action === "dismiss") {
     record.status = "dismissed";
-    record.urgency_score = null as unknown as number;
     notifyListeners();
     return { ok: true };
   }
@@ -353,4 +353,59 @@ export function notifyListeners(): void {
   }
 }
 
-export const MOCK_MISSING_ENV_MESSAGE = MISSING_ENV_MESSAGE;
+/**
+ * Mock-mode equivalent of the real runTriage Supabase writes: appends the
+ * triaged message into the fixture store (new conversation + triage record),
+ * bumps the conversation to action_needed, and fires the SSE listeners so the
+ * dashboard refreshes. Mirrors /api/dashboard's read model.
+ */
+export function addMockTriagedMessage(
+  messageId: string,
+  conversationId: string,
+  content: string,
+  result: TriageResult,
+): void {
+  const s = mockState();
+  const nowIso = new Date().toISOString();
+  let conversation = s.conversations.find((c) => c.id === conversationId);
+  if (!conversation) {
+    conversation = {
+      id: conversationId,
+      status: "action_needed",
+      last_message_at: nowIso,
+      created_at: nowIso,
+      contact: {
+        id: `mock-contact-${conversationId}`,
+        display_name: `Unknown (${content.slice(0, 24)}…)`,
+        phone: "+6590000000",
+        sender_role: "unknown",
+        first_ref_tag: null,
+        persona: { mock: true },
+        created_at: nowIso,
+      },
+    };
+    s.conversations.push(conversation);
+    s.threads[conversationId] = [{ direction: "inbound", content, created_at: nowIso }];
+  } else {
+    conversation.status = "action_needed";
+    conversation.last_message_at = nowIso;
+    s.threads[conversationId] = [
+      ...(s.threads[conversationId] ?? []),
+      { direction: "inbound", content, created_at: nowIso },
+    ];
+  }
+  s.triage.push({
+    id: messageId,
+    conversation_id: conversationId,
+    status: "pending_approval",
+    category: result.category,
+    urgency_score: result.urgency,
+    extracted_entities: { ...result.extracted_entities, mock: true },
+    summary: result.summary,
+    recommended_action: result.recommended_action,
+    draft_reply: result.draft_reply,
+    created_at: nowIso,
+    message: content,
+  });
+  notifyListeners();
+}

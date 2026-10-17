@@ -1,23 +1,6 @@
 "use client";
 
-import type { DashboardCard } from "@/lib/dashboard";
-
-const URGENCY_LABELS: Record<number, string> = {
-  5: "P5 Critical",
-  4: "P4 Urgent",
-  3: "P3 Normal",
-  2: "P2 Low",
-  1: "P1 Noise",
-};
-
-const ROLE_LABELS: Record<string, string> = {
-  buyer: "Buyer",
-  seller: "Seller",
-  tenant: "Tenant",
-  landlord: "Landlord",
-  co_broke_agent: "Co-Broke Agent",
-  unknown: "Unknown",
-};
+import { ROLE_LABELS, URGENCY_LABELS, type DashboardCard } from "@/lib/dashboard";
 
 interface Props {
   card: DashboardCard;

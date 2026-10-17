@@ -6,11 +6,11 @@ import { timingSafeEqual } from "crypto";
 import { supabaseServiceClient } from "@/lib/supabase";
 import {
   TriageSchema,
-  isMockMode,
-  mockTriageResult,
   triageModel,
+  mockTriageResult,
   type TriageResult,
 } from "@/lib/triage";
+import { addMockTriagedMessage } from "@/lib/mock";
 
 /**
  * Supabase pg_net database webhook (AFTER INSERT on messages, inbound only).
@@ -41,17 +41,45 @@ interface WebhookPayload {
     content?: string;
     [key: string]: unknown;
   };
+  message_id?: string;
+  wa_message_id?: string;
+  conversation_id?: string;
+  phone?: string;
+  content?: string;
+  created_at?: string;
   [key: string]: unknown;
 }
 
-async function runTriage(payload: WebhookPayload): Promise<void> {
-  const record = payload.record;
-  const messageId = record?.id;
-  const conversationId = record?.conversation_id;
-  const content = record?.content ?? "";
+interface NormalizedPayload {
+  messageId: string;
+  conversationId: string;
+  content: string;
+}
 
-  if (!messageId || !conversationId) {
-    console.error("[triage] payload missing record.id / record.conversation_id; skipping");
+/**
+ * Accepts BOTH webhook shapes: the Supabase built-in envelope
+ * (`{record: {id, conversation_id, content}}`) and the flat pg_net trigger
+ * body from the Module 1 migration (`{message_id, conversation_id, ...}`).
+ * The `record` envelope wins when present. Normalized ONCE at POST entry.
+ */
+function normalizePayload(payload: WebhookPayload): NormalizedPayload | null {
+  const messageId = payload.record?.id ?? payload.message_id;
+  const conversationId = payload.record?.conversation_id ?? payload.conversation_id;
+  const content = payload.record?.content ?? payload.content ?? "";
+  if (!messageId || !conversationId) return null;
+  return { messageId, conversationId, content };
+}
+
+async function runTriage(normalized: NormalizedPayload): Promise<void> {
+  const { messageId, conversationId, content } = normalized;
+
+  // Mock mode runs the whole pipeline in-process — no Supabase env required.
+  if (process.env.TRIAGE_MOCK === "true") {
+    const result = mockTriageResult(content);
+    addMockTriagedMessage(messageId, conversationId, content, result);
+    console.log(
+      `[triage] (mock) triaged message ${messageId} (category=${result.category}, urgency=${result.urgency})`,
+    );
     return;
   }
 
@@ -80,25 +108,21 @@ async function runTriage(payload: WebhookPayload): Promise<void> {
     history?.map((m) => `${m.direction}: ${m.content}`).join("\n") || content;
 
   let result: TriageResult;
-  if (isMockMode()) {
-    result = mockTriageResult(content);
-  } else {
-    try {
-      result = await callClaude(contextText, content);
-    } catch (error) {
-      // Typed SDK errors most-specific-first, then degrade gracefully:
-      // log and leave untriaged for webhook retry — write nothing partial.
-      if (error instanceof Anthropic.RateLimitError) {
-        console.error("[triage] Claude rate-limited:", error.message);
-      } else if (error instanceof Anthropic.AuthenticationError) {
-        console.error("[triage] Claude auth failed (check ANTHROPIC_API_KEY):", error.message);
-      } else if (error instanceof Anthropic.APIError) {
-        console.error(`[triage] Claude API error ${error.status}:`, error.message);
-      } else {
-        console.error("[triage] triage failed:", error);
-      }
-      return;
+  try {
+    result = await callClaude(contextText, content);
+  } catch (error) {
+    // Typed SDK errors most-specific-first, then degrade gracefully:
+    // log and leave untriaged for webhook retry — write nothing partial.
+    if (error instanceof Anthropic.RateLimitError) {
+      console.error("[triage] Claude rate-limited:", error.message);
+    } else if (error instanceof Anthropic.AuthenticationError) {
+      console.error("[triage] Claude auth failed (check ANTHROPIC_API_KEY):", error.message);
+    } else if (error instanceof Anthropic.APIError) {
+      console.error(`[triage] Claude API error ${error.status}:`, error.message);
+    } else {
+      console.error("[triage] triage failed:", error);
     }
+    return;
   }
 
   const { error: insertError } = await supabase.from("triage_records").insert({
@@ -169,9 +193,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
+  // Normalize ONCE at entry: both the Supabase `record` envelope and the flat
+  // pg_net trigger body collapse to {messageId, conversationId, content}.
+  const normalized = normalizePayload(payload);
+  if (!normalized) {
+    return NextResponse.json(
+      { error: "Invalid payload: missing message id or conversation_id" },
+      { status: 400 },
+    );
+  }
+
   // Ack immediately; pg_net times out on slow webhooks. Real work runs after
   // the response is flushed.
-  after(() => runTriage(payload).catch((e) => console.error("[triage] background error:", e)));
+  after(() => runTriage(normalized).catch((e) => console.error("[triage] background error:", e)));
 
   return NextResponse.json({ received: true });
 }
