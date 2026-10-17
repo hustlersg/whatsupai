@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
+import { mockDashboardPayload } from "@/lib/mock";
 import {
   isServiceRoleConfigured,
   MISSING_ENV_MESSAGE,
@@ -63,6 +64,9 @@ function conversationCard(row: Record<string, unknown>, status: string): Dashboa
 }
 
 export async function GET(): Promise<NextResponse> {
+  if (process.env.TRIAGE_MOCK === "true") {
+    return NextResponse.json(mockDashboardPayload());
+  }
   if (!isServiceRoleConfigured()) {
     return NextResponse.json(
       { error: "not_configured", message: MISSING_ENV_MESSAGE },

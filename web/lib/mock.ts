@@ -1,0 +1,356 @@
+import { MISSING_ENV_MESSAGE, type DashboardCard, type DashboardContact, type DashboardPayload, type ThreadMessage } from "@/lib/dashboard";
+
+/**
+ * Demo/mock backend: `TRIAGE_MOCK=true` (and Supabase absent) swaps the
+ * Supabase-backed dashboard routes for this in-process fixture store, so the
+ * full approve/dismiss loop can be demoed with zero external services.
+ * Note: `next start` is single-process, so a module-level Map is durable
+ * enough for a demo. Not for production use — writes are lost on restart.
+ */
+
+interface MockConversation {
+  id: string;
+  status: string;
+  last_message_at: string;
+  created_at: string;
+  contact: DashboardContact;
+}
+
+interface MockTriageRecord {
+  id: string;
+  conversation_id: string;
+  status: string;
+  category: string;
+  urgency_score: number;
+  extracted_entities: Record<string, unknown> | null;
+  summary: string;
+  recommended_action: string;
+  draft_reply: string;
+  created_at: string;
+  message: string;
+}
+
+const now = Date.now();
+const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+export function makeContacts(): DashboardContact[] {
+  return [
+    {
+      id: "c-dave",
+      display_name: "Dave Lim",
+      phone: "+6591234567",
+      sender_role: "buyer",
+      first_ref_tag: "M1-001",
+      persona: { interest: "2BR near Marina Bay", tone: "direct", language: "English" },
+      created_at: iso(600),
+    },
+    {
+      id: "c-sarah",
+      display_name: "Sarah Koh",
+      phone: "+6597654321",
+      sender_role: "agent",
+      first_ref_tag: "DUO-204",
+      persona: { interest: "co-broke on Duo Residences", tone: "professional", language: "English" },
+      created_at: iso(540),
+    },
+    {
+      id: "c-marcus",
+      display_name: "Marcus Chen",
+      phone: "+6595550123",
+      sender_role: "buyer",
+      first_ref_tag: "MID-0812",
+      persona: { interest: "Midtown Modern pricing", tone: "curious", language: "English" },
+      created_at: iso(480),
+    },
+    {
+      id: "c-raymond",
+      display_name: "Raymond Tan",
+      phone: "+6592223344",
+      sender_role: "buyer",
+      first_ref_tag: "AMB-1102",
+      persona: { interest: "renovation timing at Amber Park", tone: "practical", language: "English" },
+      created_at: iso(420),
+    },
+    {
+      id: "c-fifo",
+      display_name: "FIFO Blaster",
+      phone: "+6590000000",
+      sender_role: null,
+      first_ref_tag: null,
+      persona: { interest: "loan promotion broadcast", tone: "spammy", language: "English" },
+      created_at: iso(460),
+    },
+  ];
+}
+
+function triageRecord(
+  id: string,
+  conversationId: string,
+  status: string,
+  category: string,
+  urgency: number,
+  summary: string,
+  action: string,
+  draft: string,
+  refTag: string | null,
+  minutesAgo: number,
+  message = summary,
+): MockTriageRecord {
+  return {
+    id,
+    conversation_id: conversationId,
+    status,
+    category,
+    urgency_score: urgency,
+    extracted_entities: refTag ? { ref_tag: refTag, mock: true } : { mock: true },
+    summary,
+    recommended_action: action,
+    draft_reply: draft,
+    created_at: iso(minutesAgo),
+    message,
+  };
+}
+
+function makeTriage(): MockTriageRecord[] {
+  return [
+    triageRecord(
+      "t-dave",
+      "conv-dave",
+      "pending_approval",
+      "schedule_viewing",
+      5,
+      "Wants to view Marina One 2BR this Sat 3pm.",
+      "Confirm Saturday 3pm slot for Marina One Residences.",
+      "Hi Dave, Saturday 3pm works for the Marina One viewing — I'll meet you at the lobby. Could you reply to confirm so I can hold the slot?",
+      "M1-001",
+      8,
+      "Hi, can I view the Marina One 2BR this Saturday around 3pm?",
+    ),
+    triageRecord(
+      "t-marcus",
+      "conv-marcus",
+      "pending_approval",
+      "listing_inquiry",
+      4,
+      "Asking about availability and PSF at Midtown Modern.",
+      "Share availability factsheet for Midtown Modern.",
+      "Hi Marcus, thanks for reaching out! Midtown Modern 3BR is available — I'll send over the latest factsheet with pricing shortly.",
+      "MID-0812",
+      25,
+      "Hello, is the Midtown Modern 3BR still available? What's the PSF like now?",
+    ),
+    triageRecord(
+      "t-spam",
+      "conv-spam",
+      "pending_approval",
+      "spam_admin",
+      3,
+      "Bulk loan-promotion broadcast; no property intent.",
+      "Dismiss — no genuine listing intent.",
+      "Thanks for your message, but this number is not taking loan promotions.",
+      null,
+      40,
+      "Congratulations! You qualify for our lowest-rate home loan. Reply YES to proceed.",
+    ),
+    triageRecord(
+      "t-raymond",
+      "conv-raymond",
+      "pending_approval",
+      "request_document",
+      3,
+      "Requests floor plan and renovation status at Amber Park.",
+      "Send Amber Park floor plan and reno completion date.",
+      "Hi Raymond, I'll send the Amber Park floor plan over — renovation is due to complete end of next month. Anything else I can help with?",
+      "AMB-1102",
+      55,
+      "Could you send me the Amber Park floor plan? Also when does the renovation finish?",
+    ),
+    triageRecord(
+      "t-randall",
+      "conv-spam-old",
+      "dismissed",
+      "spam_admin",
+      1,
+      "Group-chat forwarded promo flyer; admin noise.",
+      "Dismiss — no genuine listing intent.",
+      "Thanks for your message, but this number is not taking loan promotions.",
+      null,
+      90,
+      "Forwarded: LAST CHANCE to book your dream home!!!",
+    ),
+  ];
+}
+
+function makeConversations(): MockConversation[] {
+  const contacts = makeContacts();
+  const byId = (id: string) => contacts.find((c) => c.id === id)!;
+  return [
+    { id: "conv-dave", status: "conversation_created", last_message_at: iso(8), created_at: iso(600), contact: byId("c-dave") },
+    { id: "conv-marcus", status: "conversation_created", last_message_at: iso(25), created_at: iso(480), contact: byId("c-marcus") },
+    { id: "conv-spam", status: "conversation_created", last_message_at: iso(40), created_at: iso(460), contact: byId("c-fifo") },
+    { id: "conv-raymond", status: "waiting_on_client", last_message_at: iso(50), created_at: iso(420), contact: byId("c-raymond") },
+    { id: "conv-sarah", status: "closed", last_message_at: iso(30), created_at: iso(540), contact: byId("c-sarah") },
+  ];
+}
+
+function makeThreads(): Record<string, ThreadMessage[]> {
+  return {
+    "conv-dave": [
+      { direction: "inbound", content: "Hi, can I view the Marina One 2BR this Saturday around 3pm?", created_at: iso(10) },
+      { direction: "outbound", content: "Hi Dave! Thanks for reaching out — great to hear you're interested in Marina One.", created_at: iso(9) },
+      { direction: "inbound", content: "Yes, Saturday works. Would it be possible to see both the 2BR and the 3BR stacks?", created_at: iso(8) },
+    ],
+    "conv-raymond": [
+      { direction: "inbound", content: "Could you send me the Amber Park floor plan?", created_at: iso(60) },
+      { direction: "outbound", content: "Hi Raymond, sending the floor plan over now — one moment please.", created_at: iso(55) },
+      { direction: "outbound", content: "Apologies for the delay — I'll confirm the renovation completion date with the developer and revert today.", created_at: iso(50) },
+    ],
+  };
+}
+
+export interface MockState {
+  contacts: DashboardContact[];
+  conversations: MockConversation[];
+  triage: MockTriageRecord[];
+  threads: Record<string, ThreadMessage[]>;
+  seq: number;
+}
+
+let state: MockState | null = null;
+
+export function mockState(): MockState {
+  if (!state) {
+    state = {
+      contacts: makeContacts(),
+      conversations: makeConversations(),
+      triage: makeTriage(),
+      threads: makeThreads(),
+      seq: 0,
+    };
+  }
+  return state;
+}
+
+function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
+  const conversation = mockState().conversations.find((c) => c.id === row.conversation_id);
+  const contact = conversation?.contact ?? null;
+  const entities = row.extracted_entities;
+  const refTag =
+    entities && typeof entities === "object" && "ref_tag" in entities
+      ? String(entities.ref_tag ?? "") || null
+      : null;
+  return {
+    kind: "triage",
+    triageId: row.id,
+    conversationId: row.conversation_id,
+    status,
+    displayName: contact?.display_name ?? null,
+    phone: contact?.phone ?? null,
+    senderRole: contact?.sender_role ?? null,
+    refTag,
+    category: row.category,
+    urgencyScore: row.urgency_score,
+    entities,
+    summary: row.summary,
+    recommendedAction: row.recommended_action,
+    draftReply: row.draft_reply,
+    rawMessage: row.message,
+    createdAt: row.created_at,
+  };
+}
+
+export function mockDashboardPayload(): DashboardPayload {
+  const s = mockState();
+  const actionNeeded = s.triage
+    .filter((r) => r.status === "pending_approval")
+    .map((r) => cardFromTriage(r, "pending_approval"))
+    .sort((a, b) => (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt));
+  const dismissed = s.triage
+    .filter((r) => r.status === "dismissed")
+    .map((r) => cardFromTriage(r, "dismissed"));
+  const waitingOnClient = s.conversations
+    .filter((r) => r.status === "waiting_on_client")
+    .map((r): DashboardCard => ({
+      kind: "conversation",
+      conversationId: r.id,
+      status: "waiting_on_client",
+      displayName: r.contact.display_name,
+      phone: r.contact.phone,
+      senderRole: r.contact.sender_role,
+      refTag: null,
+      createdAt: r.last_message_at,
+    }));
+  const handled = s.conversations
+    .filter((r) => r.status === "closed")
+    .map((r): DashboardCard => ({
+      kind: "conversation",
+      conversationId: r.id,
+      status: "closed",
+      displayName: r.contact.display_name,
+      phone: r.contact.phone,
+      senderRole: r.contact.sender_role,
+      refTag: null,
+      createdAt: r.last_message_at,
+    }));
+  return { actionNeeded, waitingOnClient, handled, dismissed, contacts: s.contacts };
+}
+
+export function mockThreadMessages(conversationId: string): ThreadMessage[] | null {
+  const s = mockState();
+  if (s.threads[conversationId]) return s.threads[conversationId];
+  const conv = s.conversations.find((c) => c.id === conversationId);
+  if (!conv) return null;
+  // Triage-created conversations have the raw inbound message at minimum.
+  const triage = s.triage.find((r) => r.conversation_id === conversationId);
+  if (!triage) return null;
+  return [{ direction: "inbound", content: triage.message, created_at: triage.created_at }];
+}
+
+/** Mirrors the real approve/dismiss flow, then notifies SSE listeners. */
+export function mockTriageAction(
+  action: "approve" | "dismiss",
+  triageId: string,
+  draftText?: string,
+): { ok: true } | { ok: false; status: 404 | 400 | 500; message: string } {
+  const s = mockState();
+  const record = s.triage.find((r) => r.id === triageId);
+  if (!record) return { ok: false, status: 404, message: "Triage record not found" };
+  const conversation = s.conversations.find((c) => c.id === record.conversation_id);
+  if (!conversation || !conversation.contact?.phone) {
+    return { ok: false, status: 500, message: "Cannot resolve recipient phone for this conversation" };
+  }
+  if (action === "dismiss") {
+    record.status = "dismissed";
+    record.urgency_score = null as unknown as number;
+    notifyListeners();
+    return { ok: true };
+  }
+  void draftText;
+  record.status = "approved";
+  conversation.status = "waiting_on_client";
+  conversation.last_message_at = new Date().toISOString();
+  notifyListeners();
+  return { ok: true };
+}
+
+// ---- In-process SSE emitter shared by triage-action and /api/realtime ----
+
+type Listener = (event: string, data: unknown) => void;
+const listeners = new Set<Listener>();
+
+export function addMockListener(fn: Listener): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function notifyListeners(): void {
+  for (const fn of listeners) {
+    try {
+      fn("triage", { eventType: "UPDATE", at: Date.now() });
+    } catch {
+      listeners.delete(fn);
+    }
+  }
+}
+
+export const MOCK_MISSING_ENV_MESSAGE = MISSING_ENV_MESSAGE;

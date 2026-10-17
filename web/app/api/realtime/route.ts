@@ -1,4 +1,5 @@
 import { supabaseServiceClient } from "@/lib/supabase";
+import { addMockListener } from "@/lib/mock";
 import { isServiceRoleConfigured } from "@/lib/dashboard";
 
 export const runtime = "nodejs";
@@ -12,6 +13,58 @@ export const dynamic = "force-dynamic";
  */
 
 export async function GET(request: Request): Promise<Response> {
+  if (process.env.TRIAGE_MOCK === "true") {
+    let cleanup: (() => void) | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        let closed = false;
+        const send = (event: string, data: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          } catch {
+            closed = true;
+          }
+        };
+        const heartbeat = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(": ping\n\n"));
+          } catch {
+            closed = true;
+          }
+        }, 25000);
+        send("ready", { at: Date.now() });
+        const off = addMockListener(send);
+        cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(heartbeat);
+          off();
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        };
+      },
+      cancel() {
+        cleanup?.();
+      },
+    });
+    request.signal.addEventListener("abort", () => cleanup?.());
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      },
+    });
+  }
+
   if (!isServiceRoleConfigured()) {
     return new Response(
       JSON.stringify({ error: "not_configured", message: "Supabase service role not configured" }),
