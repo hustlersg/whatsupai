@@ -9,8 +9,9 @@ import type {
 } from "@/lib/dashboard";
 import KanbanBoard from "@/components/KanbanBoard";
 import ContactDirectory from "@/components/ContactDirectory";
+import AllChats from "@/components/AllChats";
 
-type Tab = "kanban" | "contacts";
+type Tab = "kanban" | "chats" | "contacts";
 
 export default function DashboardPage() {
   const [payload, setPayload] = useState<DashboardPayload | null>(null);
@@ -131,6 +132,19 @@ export default function DashboardPage() {
             </span>
           </button>
           <button
+            onClick={() => setTab("chats")}
+            className={`px-4 py-3 font-semibold border-b-2 flex items-center gap-2 transition ${
+              tab === "chats"
+                ? "border-emerald-600 text-emerald-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            All Chats
+            <span className="bg-slate-100 text-slate-600 font-medium px-1.5 py-0.5 rounded-full text-[10px]">
+              {payload?.chats?.length ?? 0}
+            </span>
+          </button>
+          <button
             onClick={() => setTab("contacts")}
             className={`px-4 py-3 font-semibold border-b-2 flex items-center gap-2 transition ${
               tab === "contacts"
@@ -181,6 +195,8 @@ export default function DashboardPage() {
           dismissed={dismissed}
           onChanged={refresh}
         />
+      ) : tab === "chats" ? (
+        <AllChats chats={payload.chats ?? []} />
       ) : (
         <ContactDirectory contacts={payload.contacts} />
       )}

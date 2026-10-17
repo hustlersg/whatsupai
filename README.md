@@ -49,6 +49,19 @@ cd web && npm install
 TRIAGE_MOCK=true npm run dev        # full demo, zero credentials needed
 ```
 
+**Local backend mode (no Supabase):** with the WhatsApp daemon running
+(`cd backend/whatsapp && npm start`), point the dashboard at it:
+
+```bash
+echo 'WA_BACKEND_URL=http://localhost:3001' > web/.env.local
+npm run dev
+```
+
+The board then triages each direct chat's latest unanswered inbound message
+(heuristics without `ANTHROPIC_API_KEY`, Claude with it) and **Approve & Send**
+delivers the reply through the daemon. Triage/conversation state lives in the
+Next.js process memory — it regenerates from the store on restart.
+
 Copy `web/.env.example` → `web/.env.local` for the real Supabase/Claude wiring. Applying the schema to a real project: see `supabase/README.md`.
 
 ### Not built yet

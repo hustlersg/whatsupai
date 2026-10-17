@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
 import { mockTriageAction } from "@/lib/mock";
+import { isBackendConfigured, localTriageAction } from "@/lib/local-backend";
 import { isServiceRoleConfigured, MISSING_ENV_MESSAGE } from "@/lib/dashboard";
 
 export const runtime = "nodejs";
@@ -45,6 +46,36 @@ export async function POST(request: Request): Promise<NextResponse> {
     const result = mockTriageAction(mockBody.action, mockBody.triageId, mockBody.draftText);
     if (result.ok) return NextResponse.json({ ok: true, action: mockBody.action });
     return NextResponse.json({ error: "db_error", message: result.message }, { status: result.status });
+  }
+
+  if (isBackendConfigured()) {
+    let localBody: ApproveBody;
+    try {
+      localBody = (await request.json()) as ApproveBody;
+    } catch {
+      return NextResponse.json(
+        { error: "bad_request", message: "Invalid JSON body" },
+        { status: 400 },
+      );
+    }
+    if (!localBody.triageId || (localBody.action !== "approve" && localBody.action !== "dismiss")) {
+      return NextResponse.json(
+        { error: "bad_request", message: "action must be approve|dismiss and triageId required" },
+        { status: 400 },
+      );
+    }
+    if (localBody.action === "approve" && localBody.draftText !== undefined && typeof localBody.draftText !== "string") {
+      return NextResponse.json(
+        { error: "bad_request", message: "draftText must be a string" },
+        { status: 400 },
+      );
+    }
+    const result = await localTriageAction(localBody.action, localBody.triageId, localBody.draftText);
+    if (result.ok) return NextResponse.json({ ok: true, action: localBody.action });
+    return NextResponse.json(
+      { error: result.status === 404 ? "not_found" : "action_failed", message: result.message },
+      { status: result.status },
+    );
   }
 
   if (!isServiceRoleConfigured()) {

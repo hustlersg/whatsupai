@@ -1,4 +1,4 @@
-import { MISSING_ENV_MESSAGE, type DashboardCard, type DashboardContact, type DashboardPayload, type ThreadMessage } from "@/lib/dashboard";
+import { MISSING_ENV_MESSAGE, type ChatSummary, type DashboardCard, type DashboardContact, type DashboardPayload, type ThreadMessage } from "@/lib/dashboard";
 
 /**
  * Demo/mock backend: `TRIAGE_MOCK=true` (and Supabase absent) swaps the
@@ -259,6 +259,25 @@ function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
   };
 }
 
+function mockChats(): ChatSummary[] {
+  const s = mockState();
+  return s.conversations
+    .map((conv) => {
+      const thread = s.threads[conv.id];
+      const lastFromThread = thread?.[thread.length - 1]?.content ?? null;
+      const triage = s.triage.find((r) => r.conversation_id === conv.id);
+      return {
+        jid: conv.id,
+        name: conv.contact.display_name,
+        phone: conv.contact.phone,
+        lastMessageText: lastFromThread ?? triage?.message ?? null,
+        lastMessageAt: conv.last_message_at,
+        kind: "direct" as const,
+      };
+    })
+    .sort((a, b) => (b.lastMessageAt ?? "").localeCompare(a.lastMessageAt ?? ""));
+}
+
 export function mockDashboardPayload(): DashboardPayload {
   const s = mockState();
   const actionNeeded = s.triage
@@ -292,7 +311,7 @@ export function mockDashboardPayload(): DashboardPayload {
       refTag: null,
       createdAt: r.last_message_at,
     }));
-  return { actionNeeded, waitingOnClient, handled, dismissed, contacts: s.contacts };
+  return { actionNeeded, waitingOnClient, handled, dismissed, contacts: s.contacts, chats: mockChats() };
 }
 
 export function mockThreadMessages(conversationId: string): ThreadMessage[] | null {

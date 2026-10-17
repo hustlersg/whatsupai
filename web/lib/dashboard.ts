@@ -52,7 +52,7 @@ export interface ProfileRow {
 export interface DashboardContact {
   id: string;
   display_name: string | null;
-  phone: string;
+  phone: string | null;
   sender_role: string | null;
   first_ref_tag: string | null;
   persona: Record<string, unknown> | null;
@@ -85,6 +85,17 @@ export interface DashboardPayload {
   handled: DashboardCard[];
   dismissed: DashboardCard[];
   contacts: DashboardContact[];
+  /** All-chats viewer; populated by mock and local-backend modes only. */
+  chats?: ChatSummary[];
+}
+
+export interface ChatSummary {
+  jid: string;
+  name: string | null;
+  phone: string | null;
+  lastMessageText: string | null;
+  lastMessageAt: string | null;
+  kind: "direct" | "group" | "broadcast" | "other";
 }
 
 export interface ThreadMessage {

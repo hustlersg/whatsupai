@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
 import { mockDashboardPayload } from "@/lib/mock";
+import { isBackendConfigured, localDashboardPayload } from "@/lib/local-backend";
 import {
   isServiceRoleConfigured,
   MISSING_ENV_MESSAGE,
@@ -66,6 +67,15 @@ function conversationCard(row: Record<string, unknown>, status: string): Dashboa
 export async function GET(): Promise<NextResponse> {
   if (process.env.TRIAGE_MOCK === "true") {
     return NextResponse.json(mockDashboardPayload());
+  }
+  if (isBackendConfigured()) {
+    try {
+      return NextResponse.json(await localDashboardPayload());
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown backend error";
+      console.error("[dashboard] WhatsApp backend fetch failed:", message);
+      return NextResponse.json({ error: "backend_error", message }, { status: 502 });
+    }
   }
   if (!isServiceRoleConfigured()) {
     return NextResponse.json(

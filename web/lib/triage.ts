@@ -1,4 +1,6 @@
 import { z } from "zod";
+import Anthropic from "@anthropic-ai/sdk";
+import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 
 /**
  * Triage structured-output schema. Enum values mirror the
@@ -115,4 +117,39 @@ export function mockTriageResult(messageText: string): TriageResult {
     recommended_action: recommendedAction,
     draft_reply: draftReply,
   };
+}
+
+/**
+ * Real Claude classification with structured output. Shared by the Supabase
+ * webhook route and the local-backend pipeline. Throws on any API failure —
+ * callers decide whether to retry, skip, or degrade to heuristics.
+ */
+export async function callClaudeTriage(
+  contextText: string,
+  latestContent: string,
+): Promise<TriageResult> {
+  const client = new Anthropic();
+  const response = await client.beta.messages.parse({
+    model: triageModel(),
+    max_tokens: 8192,
+    messages: [
+      {
+        role: "user",
+        content:
+          `You are a real-estate triage assistant for a WhatsApp inquiry pipeline. ` +
+          `Classify the LATEST inbound message given the conversation history.\n\n` +
+          `Conversation history (earliest first):\n${contextText}\n\n` +
+          `Latest inbound message to triage:\n${latestContent}\n\n` +
+          `Rules: urgency is 1 (noise) to 5 (hot lead, act now). The draft_reply must be ` +
+          `warm and non-binding — never claim a viewing is confirmed; always propose checking availability.`,
+      },
+    ],
+    output_format: betaZodOutputFormat(TriageSchema),
+  });
+
+  if (!response.parsed_output) {
+    throw new Error("Claude returned no parsed_output");
+  }
+  // Double-guard: validate against the Zod schema before persisting.
+  return TriageSchema.parse(response.parsed_output);
 }
