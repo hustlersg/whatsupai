@@ -1,0 +1,189 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  DashboardCard,
+  DashboardContact,
+  DashboardPayload,
+  ThreadMessage,
+} from "@/lib/dashboard";
+import KanbanBoard from "@/components/KanbanBoard";
+import ContactDirectory from "@/components/ContactDirectory";
+
+type Tab = "kanban" | "contacts";
+
+export default function DashboardPage() {
+  const [payload, setPayload] = useState<DashboardPayload | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>("kanban");
+  const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
+  const esRef = useRef<EventSource | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch("/api/dashboard", { cache: "no-store" });
+      if (res.status === 503) {
+        const body = (await res.json()) as { message?: string };
+        setError(body.message ?? "Supabase is not configured.");
+        setPayload(null);
+        return;
+      }
+      if (!res.ok) throw new Error(`Board fetch failed (${res.status})`);
+      setPayload((await res.json()) as DashboardPayload);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load board");
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  // Live updates via SSE relay; EventSource auto-reconnects on drop.
+  useEffect(() => {
+    const es = new EventSource("/api/realtime");
+    esRef.current = es;
+    es.addEventListener("ready", () => setLive("live"));
+    const onChange = () => {
+      setLive("live");
+      refresh();
+    };
+    es.addEventListener("triage", onChange);
+    es.addEventListener("conversation", onChange);
+    es.addEventListener("outbox", onChange);
+    es.onerror = () => setLive("connecting");
+    return () => {
+      es.close();
+      esRef.current = null;
+    };
+  }, [refresh]);
+
+  const actionNeeded = payload?.actionNeeded ?? [];
+  const waiting = payload?.waitingOnClient ?? [];
+  const handled = payload?.handled ?? [];
+  const dismissed = payload?.dismissed ?? [];
+
+  return (
+    <div className="h-screen flex flex-col overflow-hidden bg-slate-100 text-slate-900 antialiased">
+      {/* TOP HEADER */}
+      <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between flex-shrink-0 z-20">
+        <div className="flex items-center space-x-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-400 flex items-center justify-center text-white shadow-sm font-bold text-lg">
+            W
+          </div>
+          <div>
+            <span className="font-bold text-base tracking-tight text-slate-900 flex items-center gap-1.5">
+              WhatsUpAI
+              <span className="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider">
+                MVP
+              </span>
+            </span>
+            <p className="text-xs text-slate-500 font-medium hidden sm:block">
+              Tap-to-Chat Real Estate Triage CRM
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center space-x-3 text-xs">
+          <div
+            className={`flex items-center gap-1.5 border px-2.5 py-1 rounded-full font-medium shadow-sm ${
+              live === "live"
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : "bg-slate-100 text-slate-600 border-slate-200"
+            }`}
+          >
+            <span className="relative flex h-2 w-2">
+              {live === "live" && (
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              )}
+              <span
+                className={`relative inline-flex rounded-full h-2 w-2 ${
+                  live === "live" ? "bg-emerald-500" : "bg-slate-400"
+                }`}
+              />
+            </span>
+            <span>
+              Realtime:{" "}
+              <strong>{live === "live" ? "Live Bus" : live === "connecting" ? "Connecting…" : "Offline"}</strong>
+            </span>
+          </div>
+          <div className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-full font-semibold hidden sm:inline-block">
+            $0/mo Infra
+          </div>
+        </div>
+      </header>
+
+      {/* NAV TABS */}
+      <div className="bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between flex-shrink-0 text-xs">
+        <div className="flex items-center space-x-1">
+          <button
+            onClick={() => setTab("kanban")}
+            className={`px-4 py-3 font-bold border-b-2 flex items-center gap-2 transition ${
+              tab === "kanban"
+                ? "border-emerald-600 text-emerald-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            Triage Kanban Board
+            <span className="bg-rose-100 text-rose-700 font-bold px-1.5 py-0.5 rounded-full text-[10px]">
+              {actionNeeded.length}
+            </span>
+          </button>
+          <button
+            onClick={() => setTab("contacts")}
+            className={`px-4 py-3 font-semibold border-b-2 flex items-center gap-2 transition ${
+              tab === "contacts"
+                ? "border-emerald-600 text-emerald-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            Contact Directory
+            <span className="bg-slate-100 text-slate-600 font-medium px-1.5 py-0.5 rounded-full text-[10px]">
+              {payload?.contacts.length ?? 0}
+            </span>
+          </button>
+        </div>
+        <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2">
+          <span>
+            Auto-refresh: <strong className="text-emerald-600">Active</strong>
+          </span>
+          <button
+            onClick={refresh}
+            className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 transition"
+            title="Refresh"
+          >
+            ⟳
+          </button>
+        </div>
+      </div>
+
+      {/* CONTENT */}
+      {error ? (
+        <main className="flex-1 overflow-y-auto p-6">
+          <div className="max-w-2xl mx-auto bg-white border border-amber-200 rounded-2xl p-6 shadow-sm">
+            <h2 className="font-bold text-slate-900 mb-2">Dashboard not configured</h2>
+            <p className="text-sm text-slate-600 leading-relaxed">{error}</p>
+            <p className="text-xs text-slate-400 mt-3">
+              See <code className="font-mono">web/.env.example</code> for the required variables.
+            </p>
+          </div>
+        </main>
+      ) : !payload ? (
+        <main className="flex-1 flex items-center justify-center text-sm text-slate-500">
+          Loading board…
+        </main>
+      ) : tab === "kanban" ? (
+        <KanbanBoard
+          actionNeeded={actionNeeded}
+          waitingOnClient={waiting}
+          handled={handled}
+          dismissed={dismissed}
+          onChanged={refresh}
+        />
+      ) : (
+        <ContactDirectory contacts={payload.contacts} />
+      )}
+    </div>
+  );
+}

@@ -1,3 +1,10 @@
+# Managed feature worktrees
+.worktree/
+
+# Working minutes (durable spec is PLAN.md)
+HANDOFF.md
+HANDOFF.md.backup-*
+
 # Secrets — never commit
 .env
 .env.*
@@ -8,9 +15,22 @@
 # Node
 node_modules/
 
-# WhatsApp linked-device session
+# Builds
+.next/
+out/
+build/
+dist/
+
+# Logs & OS
+*.log
+.DS_Store
+
+# WhatsApp linked-device session (backend, zm)
 backend/whatsapp/auth/
 
-# Local message store
+# Local message store (backend, zm)
 backend/whatsapp/*.db
 backend/whatsapp/*.db-*
+
+# WhatsApp daemon session state (Module 2, gel spec)
+auth_session/
