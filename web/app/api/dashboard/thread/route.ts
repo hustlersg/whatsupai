@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
 import { mockThreadMessages } from "@/lib/mock";
+import { isBackendConfigured, localThreadMessages } from "@/lib/local-backend";
 import {
   isServiceRoleConfigured,
   MISSING_ENV_MESSAGE,
@@ -12,14 +13,15 @@ export const dynamic = "force-dynamic";
 
 /** Message history for the review drawer. */
 export async function GET(request: Request): Promise<NextResponse> {
+  const conversationId = new URL(request.url).searchParams.get("conversation_id");
+  if (!conversationId) {
+    return NextResponse.json(
+      { error: "bad_request", message: "conversation_id is required" },
+      { status: 400 },
+    );
+  }
+
   if (process.env.TRIAGE_MOCK === "true") {
-    const conversationId = new URL(request.url).searchParams.get("conversation_id");
-    if (!conversationId) {
-      return NextResponse.json(
-        { error: "bad_request", message: "conversation_id is required" },
-        { status: 400 },
-      );
-    }
     const messages = mockThreadMessages(conversationId);
     if (!messages) {
       return NextResponse.json(
@@ -29,18 +31,26 @@ export async function GET(request: Request): Promise<NextResponse> {
     }
     return NextResponse.json({ messages });
   }
+  if (isBackendConfigured()) {
+    try {
+      const messages = await localThreadMessages(conversationId);
+      if (!messages) {
+        return NextResponse.json(
+          { error: "not_found", message: "Unknown conversation" },
+          { status: 404 },
+        );
+      }
+      return NextResponse.json({ messages });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown backend error";
+      console.error("[thread] WhatsApp backend fetch failed:", message);
+      return NextResponse.json({ error: "backend_error", message }, { status: 502 });
+    }
+  }
   if (!isServiceRoleConfigured()) {
     return NextResponse.json(
       { error: "not_configured", message: MISSING_ENV_MESSAGE },
       { status: 503 },
-    );
-  }
-
-  const conversationId = new URL(request.url).searchParams.get("conversation_id");
-  if (!conversationId) {
-    return NextResponse.json(
-      { error: "bad_request", message: "conversation_id is required" },
-      { status: 400 },
     );
   }
 

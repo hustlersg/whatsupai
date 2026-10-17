@@ -1,14 +1,12 @@
 import { after } from "next/server";
 import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { timingSafeEqual } from "crypto";
 import { supabaseServiceClient } from "@/lib/supabase";
 import {
-  TriageSchema,
+  callClaudeTriage,
   isMockMode,
   mockTriageResult,
-  triageModel,
   type TriageResult,
 } from "@/lib/triage";
 
@@ -84,7 +82,7 @@ async function runTriage(payload: WebhookPayload): Promise<void> {
     result = mockTriageResult(content);
   } else {
     try {
-      result = await callClaude(contextText, content);
+      result = await callClaudeTriage(contextText, content);
     } catch (error) {
       // Typed SDK errors most-specific-first, then degrade gracefully:
       // log and leave untriaged for webhook retry — write nothing partial.
@@ -128,33 +126,6 @@ async function runTriage(payload: WebhookPayload): Promise<void> {
   console.log(
     `[triage] triaged message ${messageId} (category=${result.category}, urgency=${result.urgency})`,
   );
-}
-
-async function callClaude(contextText: string, latestContent: string): Promise<TriageResult> {
-  const client = new Anthropic();
-  const response = await client.beta.messages.parse({
-    model: triageModel(),
-    max_tokens: 8192,
-    messages: [
-      {
-        role: "user",
-        content:
-          `You are a real-estate triage assistant for a WhatsApp inquiry pipeline. ` +
-          `Classify the LATEST inbound message given the conversation history.\n\n` +
-          `Conversation history (earliest first):\n${contextText}\n\n` +
-          `Latest inbound message to triage:\n${latestContent}\n\n` +
-          `Rules: urgency is 1 (noise) to 5 (hot lead, act now). The draft_reply must be ` +
-          `warm and non-binding — never claim a viewing is confirmed; always propose checking availability.`,
-      },
-    ],
-    output_format: betaZodOutputFormat(TriageSchema),
-  });
-
-  if (!response.parsed_output) {
-    throw new Error("Claude returned no parsed_output");
-  }
-  // Double-guard: validate against the Zod schema before persisting.
-  return TriageSchema.parse(response.parsed_output);
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
