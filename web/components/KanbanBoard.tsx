@@ -1,0 +1,181 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import type { DashboardCard, ThreadMessage } from "@/lib/dashboard";
+import ReviewDrawer from "@/components/ReviewDrawer";
+import Card from "@/components/Card";
+
+interface Props {
+  actionNeeded: DashboardCard[];
+  waitingOnClient: DashboardCard[];
+  handled: DashboardCard[];
+  dismissed: DashboardCard[];
+  onChanged: () => void;
+}
+
+const ACTION_URGENCY_ORDER = (a: DashboardCard, b: DashboardCard) =>
+  (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt);
+
+function timeAgo(iso: string): string {
+  const diff = Date.now() - new Date(iso).getTime();
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+export default function KanbanBoard({
+  actionNeeded,
+  waitingOnClient,
+  handled,
+  dismissed,
+  onChanged,
+}: Props) {
+  const [active, setActive] = useState<DashboardCard | null>(null);
+  const [thread, setThread] = useState<ThreadMessage[]>([]);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const openDrawer = useCallback((card: DashboardCard) => {
+    setActive(card);
+    setActionError(null);
+    setThread([]);
+    setThreadLoading(true);
+    fetch(`/api/dashboard/thread?conversation_id=${encodeURIComponent(card.conversationId)}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
+        const body = (await res.json()) as { messages: ThreadMessage[] };
+        setThread(body.messages);
+      })
+      .catch((e) => setActionError(e instanceof Error ? e.message : "Thread load failed"))
+      .finally(() => setThreadLoading(false));
+  }, []);
+
+  // Esc closes the drawer.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActive(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const closeDrawer = () => setActive(null);
+
+  const doAction = useCallback(
+    async (card: DashboardCard, action: "approve" | "dismiss", draftText?: string) => {
+      setActionError(null);
+      try {
+        const res = await fetch("/api/triage-action", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action, triageId: card.triageId, draftText }),
+        });
+        const body = (await res.json()) as { message?: string };
+        if (!res.ok) throw new Error(body.message ?? `Action failed (${res.status})`);
+        setActive(null);
+        onChanged();
+      } catch (e) {
+        setActionError(e instanceof Error ? e.message : "Action failed");
+      }
+    },
+    [onChanged],
+  );
+
+  const Column = ({
+    title,
+    dotClass,
+    badge,
+    suffix,
+    cards,
+    tone,
+  }: {
+    title: string;
+    dotClass: string;
+    badge: "rose" | "slate";
+    suffix?: string;
+    cards: DashboardCard[];
+    tone: "normal" | "muted";
+  }) => (
+    <div
+      className={`w-80 sm:w-96 flex-shrink-0 flex flex-col rounded-2xl border p-3 max-h-full ${
+        tone === "muted"
+          ? "bg-slate-200/50 border-slate-300/60 opacity-75 hover:opacity-100 transition"
+          : "bg-slate-200/70 border-slate-300/80"
+      }`}
+    >
+      <div className="flex items-center justify-between px-2 py-2 mb-2">
+        <div className="flex items-center gap-2">
+          <span className={`w-2.5 h-2.5 rounded-full ${dotClass}`} />
+          <h2 className="font-bold text-sm text-slate-800">{title}</h2>
+          <span
+            className={`font-bold px-2 py-0.5 rounded-full text-xs ${
+              badge === "rose" ? "bg-rose-100 text-rose-700" : "bg-slate-200 text-slate-700"
+            }`}
+          >
+            {cards.length}
+          </span>
+        </div>
+        {suffix && <span className="text-[11px] text-slate-500 font-medium">{suffix}</span>}
+      </div>
+      <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+        {cards.length === 0 && (
+          <p className="text-xs text-slate-500 px-2 py-4 text-center">No cards</p>
+        )}
+        {cards.map((card) => (
+          <Card key={`${card.kind}-${card.triageId ?? card.conversationId}`} card={card} timeAgo={timeAgo} onOpen={openDrawer} />
+        ))}
+      </div>
+    </div>
+  );
+
+  return (
+    <section className="flex-1 overflow-x-auto p-4 sm:p-6 flex gap-4 sm:gap-6">
+      <Column
+        title="Action Needed (AI Draft Ready)"
+        dotClass="bg-rose-500 animate-pulse"
+        badge="rose"
+        suffix="Urgency Order"
+        cards={[...actionNeeded].sort(ACTION_URGENCY_ORDER)}
+        tone="normal"
+      />
+      <Column
+        title="Waiting on Client"
+        dotClass="bg-amber-400"
+        badge="slate"
+        suffix="WhatsApp Sent"
+        cards={waitingOnClient}
+        tone="normal"
+      />
+      <Column
+        title="Scheduled / Handled"
+        dotClass="bg-slate-400"
+        badge="slate"
+        suffix="Resolved"
+        cards={handled}
+        tone="normal"
+      />
+      <Column
+        title="Spam / Auto-Dismissed"
+        dotClass="bg-slate-400"
+        badge="slate"
+        cards={dismissed}
+        tone="muted"
+      />
+
+      {active && (
+        <ReviewDrawer
+          card={active}
+          thread={thread}
+          threadLoading={threadLoading}
+          error={actionError}
+          onClose={closeDrawer}
+          onApprove={(draftText) => doAction(active, "approve", draftText)}
+          onDismiss={() => doAction(active, "dismiss")}
+        />
+      )}
+    </section>
+  );
+}
