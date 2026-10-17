@@ -1,0 +1,16 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node
+node_modules/
+
+# WhatsApp linked-device session
+backend/whatsapp/auth/
+
+# Local message store
+backend/whatsapp/*.db
+backend/whatsapp/*.db-*
