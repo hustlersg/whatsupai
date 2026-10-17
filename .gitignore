@@ -1,0 +1,24 @@
+# Managed feature worktrees
+.worktree/
+
+# Working minutes (durable spec is PLAN.md)
+HANDOFF.md
+
+# Dependencies & builds
+node_modules/
+.next/
+out/
+build/
+dist/
+
+# Env & secrets
+.env
+.env.local
+.env*.local
+
+# Logs & OS
+*.log
+.DS_Store
+
+# WhatsApp daemon session state (Module 2, future)
+auth_session/

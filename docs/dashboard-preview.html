@@ -1,0 +1,1067 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WhatsUpAI — WhatsApp Triage CRM Dashboard Preview</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#ecfdf5',
+              100: '#d1fae5',
+              500: '#10b981',
+              600: '#059669',
+              700: '#047857',
+            },
+            whatsapp: '#25D366'
+          }
+        }
+      }
+    }
+  </script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+    body {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #f1f5f9;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased h-screen flex flex-col overflow-hidden">
+
+  <!-- TOP HEADER -->
+  <header class="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between flex-shrink-0 z-20">
+    <div class="flex items-center space-x-4">
+      <div class="flex items-center space-x-2">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-400 flex items-center justify-center text-white shadow-sm font-bold text-lg">
+          <i data-lucide="message-square" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <span class="font-bold text-base tracking-tight text-slate-900 flex items-center gap-1.5">
+            WhatsUpAI
+            <span class="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider">MVP</span>
+          </span>
+          <p class="text-xs text-slate-500 font-medium">Tap-to-Chat Real Estate Triage CRM</p>
+        </div>
+      </div>
+
+      <div class="h-6 w-px bg-slate-200 mx-2"></div>
+
+      <!-- Agent Profile Chip -->
+      <div class="hidden md:flex items-center gap-2 bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200 text-xs">
+        <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+        <span class="font-medium text-slate-700">Agent: <strong>Alex Tan</strong> (CEA: R012345A)</span>
+        <span class="text-slate-400">|</span>
+        <span class="text-emerald-600 font-semibold flex items-center gap-1">
+          <i data-lucide="qr-code" class="w-3.5 h-3.5"></i> /c/alex-tan
+        </span>
+      </div>
+    </div>
+
+    <!-- Daemon & System Status -->
+    <div class="flex items-center space-x-3 text-xs">
+      <!-- Baileys Home Daemon -->
+      <div class="flex items-center gap-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 rounded-full font-medium shadow-sm">
+        <span class="relative flex h-2 w-2">
+          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+          <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+        </span>
+        <i data-lucide="server" class="w-3.5 h-3.5"></i>
+        <span>Ubuntu Daemon: <strong>Connected</strong></span>
+      </div>
+
+      <!-- Supabase Realtime -->
+      <div class="hidden sm:flex items-center gap-1.5 bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-1 rounded-full font-medium">
+        <i data-lucide="zap" class="w-3.5 h-3.5 text-amber-500"></i>
+        <span>Supabase: <strong>Live Bus</strong></span>
+      </div>
+
+      <div class="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-full font-semibold">
+        $0/mo Infra
+      </div>
+    </div>
+  </header>
+
+  <!-- NAVIGATION TABS -->
+  <div class="bg-white border-b border-slate-200 px-6 flex items-center justify-between flex-shrink-0 text-xs">
+    <div class="flex items-center space-x-1">
+      <button onclick="switchTab('kanban')" id="tab-btn-kanban" class="px-4 py-3 font-bold border-b-2 border-emerald-600 text-emerald-600 flex items-center gap-2 transition">
+        <i data-lucide="kanban" class="w-4 h-4"></i>
+        <span>Triage Kanban Board</span>
+        <span class="bg-rose-100 text-rose-700 font-bold px-1.5 py-0.2 rounded-full text-[10px]">2</span>
+      </button>
+
+      <button onclick="switchTab('contacts')" id="tab-btn-contacts" class="px-4 py-3 font-semibold text-slate-500 hover:text-slate-800 border-b-2 border-transparent flex items-center gap-2 transition">
+        <i data-lucide="users" class="w-4 h-4"></i>
+        <span>Contact Directory & Personas</span>
+        <span class="bg-slate-100 text-slate-600 font-medium px-1.5 py-0.2 rounded-full text-[10px]">18</span>
+      </button>
+
+      <button onclick="switchTab('broadcast')" id="tab-btn-broadcast" class="px-4 py-3 font-semibold text-slate-500 hover:text-slate-800 border-b-2 border-transparent flex items-center gap-2 transition">
+        <i data-lucide="radio" class="w-4 h-4"></i>
+        <span>Targeted Broadcast</span>
+        <span class="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-1.5 py-0.5 rounded">Safe-Paced</span>
+      </button>
+
+      <button onclick="switchTab('architecture')" id="tab-btn-architecture" class="px-4 py-3 font-semibold text-slate-500 hover:text-slate-800 border-b-2 border-transparent flex items-center gap-2 transition">
+        <i data-lucide="network" class="w-4 h-4"></i>
+        <span>Hosting & Data Flow Map</span>
+      </button>
+    </div>
+
+    <div class="flex items-center space-x-2 text-slate-500 py-2">
+      <span>Auto-refresh: <strong class="text-emerald-600">Active</strong></span>
+      <button onclick="showToast('Supabase Resynced', 'Postgres Realtime channels active on messages and outbox.')" class="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 transition" title="Refresh">
+        <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+      </button>
+    </div>
+  </div>
+
+  <!-- TAB CONTENT 1: KANBAN BOARD -->
+  <section id="view-kanban" class="flex-1 overflow-x-auto p-6 bg-slate-100 flex gap-6 custom-scrollbar">
+
+    <!-- COLUMN 1: ACTION NEEDED -->
+    <div class="w-96 flex-shrink-0 flex flex-col bg-slate-200/70 rounded-2xl border border-slate-300/80 p-3 max-h-full">
+      <div class="flex items-center justify-between px-2 py-2 mb-2">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse"></span>
+          <h2 class="font-bold text-sm text-slate-800">Action Needed (AI Draft Ready)</h2>
+          <span id="badge-action-needed" class="bg-rose-100 text-rose-700 font-bold px-2 py-0.5 rounded-full text-xs">2</span>
+        </div>
+        <span class="text-[11px] text-slate-500 font-medium">Urgency Order</span>
+      </div>
+
+      <div id="col-action-needed" class="flex-1 overflow-y-auto space-y-3 custom-scrollbar pr-1">
+
+        <!-- CARD 1: Dave Lim -->
+        <div id="card-1" onclick="openDrawer(1)" class="bg-white rounded-xl p-4 border-2 border-rose-200 shadow-sm hover:shadow-md transition-all cursor-pointer hover:border-emerald-500 relative group">
+          <div class="flex items-start justify-between mb-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-900 text-sm">Dave Lim</span>
+                <span class="bg-blue-50 text-blue-700 text-[10px] font-semibold px-2 py-0.5 rounded-full border border-blue-200">Buyer</span>
+              </div>
+              <p class="text-xs text-slate-500 font-mono mt-0.5">+65 9123 4567</p>
+            </div>
+            <span class="bg-rose-50 text-rose-700 text-[11px] font-bold px-2 py-0.5 rounded-lg border border-rose-200 flex items-center gap-1">
+              <i data-lucide="flame" class="w-3.5 h-3.5 text-rose-600 fill-rose-600"></i> P5 Critical
+            </span>
+          </div>
+
+          <div class="mb-2.5 flex items-center gap-1.5">
+            <span class="inline-flex items-center gap-1 text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-mono border border-slate-200">
+              <i data-lucide="tag" class="w-3 h-3 text-emerald-600"></i> Ref: #Listing-MarinaOne-3BR
+            </span>
+            <span class="text-[10px] text-slate-400">2 min ago</span>
+          </div>
+
+          <div class="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-700 border border-slate-100 mb-3">
+            <p class="font-medium text-slate-800 line-clamp-2">
+              <strong class="text-emerald-700">AI Summary:</strong> Ready with 5% deposit. Requests viewing tomorrow Sat 3:00 PM for Marina One 3BR.
+            </p>
+          </div>
+
+          <div class="border-l-2 border-emerald-500 pl-2.5 py-1 mb-3">
+            <p class="text-[10px] uppercase tracking-wider font-bold text-emerald-700">Draft Reply</p>
+            <p class="text-xs text-slate-600 italic line-clamp-2">"Hi Dave, happy to arrange viewing for Marina One 3BR tomorrow Sat 3 PM..."</p>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+            <span class="text-slate-400 text-[11px] flex items-center gap-1">
+              <i data-lucide="sparkles" class="w-3 h-3 text-emerald-500"></i> schedule_viewing
+            </span>
+            <button onclick="event.stopPropagation(); approveAndSend(1);" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1.5 rounded-lg shadow-sm flex items-center gap-1.5 transition">
+              <i data-lucide="send" class="w-3 h-3"></i> Approve & Send
+            </button>
+          </div>
+        </div>
+
+        <!-- CARD 2: Sarah Koh -->
+        <div id="card-2" onclick="openDrawer(2)" class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm hover:shadow-md transition-all cursor-pointer hover:border-emerald-500 relative group">
+          <div class="flex items-start justify-between mb-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-900 text-sm">Sarah Koh</span>
+                <span class="bg-blue-50 text-blue-700 text-[10px] font-semibold px-2 py-0.5 rounded-full border border-blue-200">Buyer</span>
+              </div>
+              <p class="text-xs text-slate-500 font-mono mt-0.5">+65 8234 5678</p>
+            </div>
+            <span class="bg-amber-50 text-amber-700 text-[11px] font-bold px-2 py-0.5 rounded-lg border border-amber-200 flex items-center gap-1">
+              <i data-lucide="clock" class="w-3.5 h-3.5 text-amber-600"></i> P4 Urgent
+            </span>
+          </div>
+
+          <div class="mb-2.5 flex items-center gap-1.5">
+            <span class="inline-flex items-center gap-1 text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-mono border border-slate-200">
+              <i data-lucide="tag" class="w-3 h-3 text-emerald-600"></i> Ref: #Listing-DuoResidences-2BR
+            </span>
+            <span class="text-[10px] text-slate-400">14 min ago</span>
+          </div>
+
+          <div class="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-700 border border-slate-100 mb-3">
+            <p class="font-medium text-slate-800 line-clamp-2">
+              <strong class="text-emerald-700">AI Summary:</strong> Asking if seller can accept $1.82M offer with 14-day completion.
+            </p>
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+            <span class="text-slate-400 text-[11px] flex items-center gap-1">
+              <i data-lucide="sparkles" class="w-3 h-3 text-emerald-500"></i> price_negotiation
+            </span>
+            <button onclick="event.stopPropagation(); approveAndSend(2);" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1.5 rounded-lg shadow-sm flex items-center gap-1.5 transition">
+              <i data-lucide="send" class="w-3 h-3"></i> Approve & Send
+            </button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- COLUMN 2: WAITING ON CLIENT -->
+    <div class="w-96 flex-shrink-0 flex flex-col bg-slate-200/70 rounded-2xl border border-slate-300/80 p-3 max-h-full">
+      <div class="flex items-center justify-between px-2 py-2 mb-2">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+          <h2 class="font-bold text-sm text-slate-800">Waiting on Client</h2>
+          <span id="badge-waiting" class="bg-slate-200 text-slate-700 font-bold px-2 py-0.5 rounded-full text-xs">1</span>
+        </div>
+        <span class="text-[11px] text-slate-500 font-medium">WhatsApp Sent</span>
+      </div>
+
+      <div id="col-waiting" class="flex-1 overflow-y-auto space-y-3 custom-scrollbar pr-1">
+
+        <!-- CARD 3: Marcus Chen -->
+        <div id="card-3" onclick="openDrawer(3)" class="bg-white rounded-xl p-4 border border-slate-200 shadow-sm hover:shadow-md transition-all cursor-pointer hover:border-emerald-500">
+          <div class="flex items-start justify-between mb-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-900 text-sm">Marcus Chen</span>
+                <span class="bg-purple-50 text-purple-700 text-[10px] font-semibold px-2 py-0.5 rounded-full border border-purple-200">Co-Broke Agent</span>
+              </div>
+              <p class="text-xs text-slate-500 font-mono mt-0.5">+65 9876 5432 • CEA: R065432B</p>
+            </div>
+            <span class="bg-slate-100 text-slate-600 text-[11px] font-bold px-2 py-0.5 rounded-lg">P3 Normal</span>
+          </div>
+
+          <div class="mb-2.5">
+            <span class="text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-mono border border-slate-200">
+              Ref: #Listing-MidtownModern-1BR
+            </span>
+          </div>
+
+          <div class="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-700 border border-slate-100 mb-2">
+            <p class="font-medium text-slate-800">
+              <strong class="text-purple-700">Summary:</strong> Inquiring on 1% co-broke commission split & floor plan for Midtown Modern.
+            </p>
+          </div>
+
+          <div class="flex items-center justify-between text-[11px] text-emerald-700 font-medium bg-emerald-50 px-2 py-1.5 rounded-md border border-emerald-100">
+            <span class="flex items-center gap-1">
+              <i data-lucide="check-check" class="w-3.5 h-3.5 text-emerald-600"></i> Sent to WhatsApp
+            </span>
+            <span class="text-slate-400">1h ago</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- COLUMN 3: SCHEDULED / CLOSED -->
+    <div class="w-96 flex-shrink-0 flex flex-col bg-slate-200/70 rounded-2xl border border-slate-300/80 p-3 max-h-full">
+      <div class="flex items-center justify-between px-2 py-2 mb-2">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>
+          <h2 class="font-bold text-sm text-slate-800">Scheduled / Handled</h2>
+          <span class="bg-slate-200 text-slate-700 font-bold px-2 py-0.5 rounded-full text-xs">1</span>
+        </div>
+        <span class="text-[11px] text-slate-500">Resolved</span>
+      </div>
+
+      <div class="flex-1 overflow-y-auto space-y-3 custom-scrollbar pr-1">
+        <div class="bg-white/80 rounded-xl p-4 border border-slate-200 shadow-xs opacity-85">
+          <div class="flex items-start justify-between mb-1">
+            <span class="font-bold text-slate-900 text-sm">Raymond Tan</span>
+            <span class="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full">Viewing Booked</span>
+          </div>
+          <p class="text-xs text-slate-500 font-mono">+65 9333 1122</p>
+          <p class="text-xs text-slate-600 mt-2">Viewing locked for Sunday 11am @ Amber Park.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- COLUMN 4: SPAM / DISMISSED (NEW EXTENSION) -->
+    <div class="w-80 flex-shrink-0 flex flex-col bg-slate-200/50 rounded-2xl border border-slate-300/60 p-3 max-h-full opacity-75 hover:opacity-100 transition">
+      <div class="flex items-center justify-between px-2 py-2 mb-2">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>
+          <h2 class="font-bold text-sm text-slate-700">Spam / Auto-Dismissed</h2>
+          <span class="bg-slate-200 text-slate-600 font-bold px-2 py-0.5 rounded-full text-xs">1</span>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto space-y-3 custom-scrollbar pr-1 text-xs">
+        <div class="bg-white/70 rounded-xl p-3 border border-slate-200">
+          <span class="font-bold text-slate-800">+65 8111 2233</span>
+          <p class="text-slate-500 mt-1 italic text-[11px]">"Loan promotion 1.8% cash rebate..."</p>
+          <span class="inline-block mt-2 text-[10px] bg-rose-50 text-rose-700 font-semibold px-2 py-0.5 rounded">Category: spam_admin</span>
+        </div>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- TAB CONTENT 2: CONTACT DIRECTORY & ACCUMULATED PERSONAS (NEW TAB) -->
+  <section id="view-contacts" class="flex-1 overflow-y-auto p-6 bg-slate-50 hidden">
+    <div class="max-w-6xl mx-auto space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-lg font-bold text-slate-900">Prospect & Contact Directory</h2>
+          <p class="text-xs text-slate-500">All clients who tapped your NFC card, scanned your QR code, or messaged your WhatsApp daemon.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <input type="text" placeholder="Search by name, phone, or condo..." class="bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-xs w-64 focus:outline-none focus:ring-1 focus:ring-emerald-500">
+          <button class="bg-emerald-600 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 shadow-sm">
+            <i data-lucide="download" class="w-3.5 h-3.5"></i> Export CSV
+          </button>
+        </div>
+      </div>
+
+      <!-- Contacts Table with TencentDB Persona Insight -->
+      <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase text-[10px] tracking-wider">
+            <tr>
+              <th class="p-3.5">Prospect</th>
+              <th class="p-3.5">Role</th>
+              <th class="p-3.5">First Entry Ref</th>
+              <th class="p-3.5">TencentDB L3 Client Persona</th>
+              <th class="p-3.5">Last Active</th>
+              <th class="p-3.5 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 text-slate-700">
+            <tr class="hover:bg-slate-50/80 transition">
+              <td class="p-3.5">
+                <span class="font-bold text-slate-900 block">Dave Lim</span>
+                <span class="text-slate-500 font-mono text-[11px]">+65 9123 4567</span>
+              </td>
+              <td class="p-3.5">
+                <span class="bg-blue-50 text-blue-700 font-semibold px-2 py-0.5 rounded-full border border-blue-200">Buyer</span>
+              </td>
+              <td class="p-3.5 font-mono text-slate-600">
+                #Listing-MarinaOne-3BR
+              </td>
+              <td class="p-3.5">
+                <div class="space-y-0.5">
+                  <span class="text-slate-800 font-medium">Budget: $2.5M - $3.0M Cash</span>
+                  <p class="text-slate-400 text-[11px]">Ready with 5% deposit • Prefers Sat/Sun afternoons • D01 Core Central</p>
+                </div>
+              </td>
+              <td class="p-3.5 text-slate-500">2 min ago</td>
+              <td class="p-3.5 text-right">
+                <button onclick="openDrawer(1)" class="text-emerald-600 hover:text-emerald-700 font-semibold">View Thread</button>
+              </td>
+            </tr>
+
+            <tr class="hover:bg-slate-50/80 transition">
+              <td class="p-3.5">
+                <span class="font-bold text-slate-900 block">Sarah Koh</span>
+                <span class="text-slate-500 font-mono text-[11px]">+65 8234 5678</span>
+              </td>
+              <td class="p-3.5">
+                <span class="bg-blue-50 text-blue-700 font-semibold px-2 py-0.5 rounded-full border border-blue-200">Buyer</span>
+              </td>
+              <td class="p-3.5 font-mono text-slate-600">
+                #Listing-DuoResidences-2BR
+              </td>
+              <td class="p-3.5">
+                <div class="space-y-0.5">
+                  <span class="text-slate-800 font-medium">Budget: $1.8M - $1.9M</span>
+                  <p class="text-slate-400 text-[11px]">Looking for fast 14-day completion • High urgency</p>
+                </div>
+              </td>
+              <td class="p-3.5 text-slate-500">14 min ago</td>
+              <td class="p-3.5 text-right">
+                <button onclick="openDrawer(2)" class="text-emerald-600 hover:text-emerald-700 font-semibold">View Thread</button>
+              </td>
+            </tr>
+
+            <tr class="hover:bg-slate-50/80 transition">
+              <td class="p-3.5">
+                <span class="font-bold text-slate-900 block">Marcus Chen</span>
+                <span class="text-slate-500 font-mono text-[11px]">+65 9876 5432 • CEA: R065432B</span>
+              </td>
+              <td class="p-3.5">
+                <span class="bg-purple-50 text-purple-700 font-semibold px-2 py-0.5 rounded-full border border-purple-200">Co-Broke Agent</span>
+              </td>
+              <td class="p-3.5 font-mono text-slate-600">
+                #Listing-MidtownModern-1BR
+              </td>
+              <td class="p-3.5">
+                <div class="space-y-0.5">
+                  <span class="text-slate-800 font-medium">Agency: PropNex Realty</span>
+                  <p class="text-slate-400 text-[11px]">Has ready 1BR investor • Standard 1% split co-broke arrangement</p>
+                </div>
+              </td>
+              <td class="p-3.5 text-slate-500">1h ago</td>
+              <td class="p-3.5 text-right">
+                <button onclick="openDrawer(3)" class="text-emerald-600 hover:text-emerald-700 font-semibold">View Thread</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB CONTENT 3: BROADCAST & BATCH MESSAGING (NEW TAB) -->
+  <section id="view-broadcast" class="flex-1 overflow-y-auto p-6 bg-slate-50 hidden">
+    <div class="max-w-4xl mx-auto space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-slate-900">Targeted Broadcast Center</h2>
+        <p class="text-xs text-slate-500">Send personalized listing updates to filtered prospect segments with built-in human-paced anti-ban throttling.</p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <!-- Filter Panel -->
+        <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+          <h3 class="font-bold text-xs uppercase tracking-wider text-slate-600">1. Select Target Segment</h3>
+
+          <div>
+            <label class="text-[11px] font-semibold text-slate-600 block mb-1">Client Role</label>
+            <select class="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-xs">
+              <option>All High-Intent Buyers (6)</option>
+              <option>Co-Broke Agents (8)</option>
+              <option>Marina One Inquiries (4)</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="text-[11px] font-semibold text-slate-600 block mb-1">Budget Filter</label>
+            <select class="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-xs">
+              <option>Budget > $2.0M</option>
+              <option>Budget > $1.5M</option>
+              <option>Any Budget</option>
+            </select>
+          </div>
+
+          <!-- Anti-Ban Safety Meter -->
+          <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900">
+            <div class="flex items-center gap-1.5 font-bold mb-1">
+              <i data-lucide="shield-check" class="w-4 h-4 text-emerald-600"></i>
+              WhatsApp Anti-Ban Throttling
+            </div>
+            <p class="text-[11px] text-emerald-800 leading-relaxed">
+              Dispatches at <strong>1 msg every 9–14 seconds</strong> with random typing indicators so Meta does not flag your personal Baileys session.
+            </p>
+          </div>
+        </div>
+
+        <!-- Message Composer -->
+        <div class="md:col-span-2 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4 flex flex-col justify-between">
+          <div class="space-y-3">
+            <h3 class="font-bold text-xs uppercase tracking-wider text-slate-600">2. Compose Broadcast Message</h3>
+
+            <div class="relative">
+              <textarea rows="5" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-500 font-medium leading-relaxed">Hi {{first_name}}, Alex here! A brand new high-floor 3BR unit at Marina One Residences just came onto the market today at $2.68M (below bank valuation). Since you previously inquired about Marina One, let me know if you'd like to preview it this Saturday before public viewings open!</textarea>
+            </div>
+
+            <div class="flex items-center gap-2 text-[11px] text-slate-500">
+              <span class="bg-slate-100 px-2 py-0.5 rounded font-mono">{{first_name}}</span>
+              <span class="bg-slate-100 px-2 py-0.5 rounded font-mono">{{listing_name}}</span>
+              <span>Variable tokens auto-filled from Supabase contacts.</span>
+            </div>
+          </div>
+
+          <div class="pt-4 border-t border-slate-100 flex items-center justify-between">
+            <span class="text-xs text-slate-500 font-medium">Estimated queue time: ~60 seconds (6 recipients)</span>
+            <button onclick="startBroadcast()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-2 shadow-sm transition">
+              <i data-lucide="send" class="w-3.5 h-3.5"></i> Start Safe Broadcast Queue
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+    <!-- TAB CONTENT 4: HOSTING & INTERACTION MAP (ILLUSTRATIVE PIPELINE) -->
+  <section id="view-architecture" class="flex-1 overflow-y-auto p-6 bg-slate-50 hidden custom-scrollbar">
+    <div class="max-w-6xl mx-auto space-y-6">
+      
+      <!-- HEADER -->
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+        <div>
+          <h2 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+            <i data-lucide="workflow" class="w-5 h-5 text-emerald-600"></i>
+            End-to-End System Pipeline & Hosting Map
+          </h2>
+          <p class="text-xs text-slate-500 mt-1">
+            Visualizing the physical boundaries between your Home Ubuntu Server, Supabase Cloud, and Vercel Edge.
+          </p>
+        </div>
+
+        <!-- FLOW TOGGLE CONTROLS -->
+        <div class="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+          <button id="btn-flow-inbound" onclick="setPipelineMode('inbound')" class="px-3 py-1.5 bg-white text-emerald-800 font-bold rounded-lg shadow-xs flex items-center gap-1.5 transition">
+            <i data-lucide="arrow-down-left" class="w-3.5 h-3.5 text-emerald-600"></i>
+            <span>1. Inbound Prospect Flow</span>
+          </button>
+          <button id="btn-flow-outbound" onclick="setPipelineMode('outbound')" class="px-3 py-1.5 text-slate-600 hover:text-slate-900 font-semibold rounded-lg flex items-center gap-1.5 transition">
+            <i data-lucide="arrow-up-right" class="w-3.5 h-3.5 text-blue-600"></i>
+            <span>2. Outbound 'Approve & Send' Flow</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- VISUAL 4-NODE INTERACTIVE PIPELINE CANVAS -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm overflow-x-auto custom-scrollbar">
+        <div class="min-w-[850px] relative">
+
+          <!-- STAGE INDICATORS -->
+          <div class="grid grid-cols-4 gap-4 text-center mb-6">
+            <div class="bg-slate-100 py-1.5 rounded-lg border border-slate-200 text-[11px] font-bold text-slate-700">
+              STAGE 0: PROSPECT (MOBILE)
+            </div>
+            <div class="bg-emerald-50 py-1.5 rounded-lg border border-emerald-200 text-[11px] font-bold text-emerald-800">
+              TIER 1: HOME UBUNTU (24/7)
+            </div>
+            <div class="bg-amber-50 py-1.5 rounded-lg border border-amber-200 text-[11px] font-bold text-amber-800">
+              TIER 2: SUPABASE CLOUD (DB)
+            </div>
+            <div class="bg-indigo-50 py-1.5 rounded-lg border border-indigo-200 text-[11px] font-bold text-indigo-800">
+              TIER 3: VERCEL CLOUD (EDGE)
+            </div>
+          </div>
+
+          <!-- THE 4 PHYSICAL NODES -->
+          <div class="grid grid-cols-4 gap-4 relative z-10">
+
+            <!-- NODE 0: PROSPECT PHONE -->
+            <div id="node-prospect" class="bg-slate-50 border-2 border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-all duration-300 hover:shadow-md">
+              <div>
+                <div class="flex items-center justify-between mb-2">
+                  <span class="w-8 h-8 rounded-lg bg-slate-800 text-white flex items-center justify-center">
+                    <i data-lucide="smartphone" class="w-4 h-4"></i>
+                  </span>
+                  <span class="text-[10px] font-mono bg-slate-200 px-2 py-0.5 rounded text-slate-700">External</span>
+                </div>
+                <h3 class="font-bold text-sm text-slate-900">Client's Phone</h3>
+                <p class="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Taps NFC card or scans flyer QR code.
+                </p>
+              </div>
+              <div class="mt-4 pt-3 border-t border-slate-200 text-[11px] font-mono text-emerald-700 bg-emerald-50/50 p-2 rounded">
+                wa.me/+65...<br/>?text=Ref:#MarinaOne
+              </div>
+            </div>
+
+            <!-- NODE 1: UBUNTU DAEMON -->
+            <div id="node-daemon" class="bg-emerald-50/30 border-2 border-emerald-300 rounded-xl p-4 flex flex-col justify-between transition-all duration-300 hover:shadow-md relative">
+              <div>
+                <div class="flex items-center justify-between mb-2">
+                  <span class="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shadow-xs">
+                    <i data-lucide="server" class="w-4 h-4"></i>
+                  </span>
+                  <span class="text-[10px] font-mono bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-bold">Home Server</span>
+                </div>
+                <h3 class="font-bold text-sm text-slate-900">Baileys Daemon</h3>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Native Node.js systemd service keeping persistent WhatsApp Multi-Device socket alive.
+                </p>
+              </div>
+              <div class="mt-4 pt-3 border-t border-emerald-100 text-[11px] text-slate-600 space-y-1">
+                <div class="flex items-center gap-1.5">
+                  <i data-lucide="hard-drive" class="w-3 h-3 text-slate-400"></i>
+                  <span>Disk: <code>./auth_session</code></span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <i data-lucide="cpu" class="w-3 h-3 text-slate-400"></i>
+                  <span>Zero UI / Zero AI logic</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- NODE 2: SUPABASE CLOUD -->
+            <div id="node-supabase" class="bg-amber-50/30 border-2 border-amber-300 rounded-xl p-4 flex flex-col justify-between transition-all duration-300 hover:shadow-md relative">
+              <div>
+                <div class="flex items-center justify-between mb-2">
+                  <span class="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shadow-xs">
+                    <i data-lucide="database" class="w-4 h-4"></i>
+                  </span>
+                  <span class="text-[10px] font-mono bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-bold">Supabase Cloud</span>
+                </div>
+                <h3 class="font-bold text-sm text-slate-900">Postgres & Event Bus</h3>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Relational message store + pg_net Webhooks + WebSocket Realtime pub/sub.
+                </p>
+              </div>
+              <div class="mt-4 pt-3 border-t border-amber-100 text-[11px] text-slate-600 space-y-1 font-mono">
+                <div>• public.messages</div>
+                <div>• public.triage_records</div>
+                <div>• public.outbox (Realtime)</div>
+              </div>
+            </div>
+
+            <!-- NODE 3: VERCEL EDGE -->
+            <div id="node-vercel" class="bg-indigo-50/30 border-2 border-indigo-300 rounded-xl p-4 flex flex-col justify-between transition-all duration-300 hover:shadow-md relative">
+              <div>
+                <div class="flex items-center justify-between mb-2">
+                  <span class="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+                    <i data-lucide="globe" class="w-4 h-4"></i>
+                  </span>
+                  <span class="text-[10px] font-mono bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded font-bold">Vercel Hobby</span>
+                </div>
+                <h3 class="font-bold text-sm text-slate-900">Next.js 15 Web & API</h3>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Edge CDN for digital card, serverless AI triage, and real-time agent dashboard.
+                </p>
+              </div>
+              <div class="mt-4 pt-3 border-t border-indigo-100 text-[11px] text-slate-600 space-y-1 font-mono">
+                <div>• /c/[slug] (NFC Card)</div>
+                <div>• /api/triage (Claude Zod)</div>
+                <div>• /dashboard (Kanban UI)</div>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- ANIMATED DYNAMIC FLOW EXPLANATION BANNER -->
+          <div id="pipeline-steps-container" class="mt-6 bg-slate-900 text-white rounded-xl p-5 shadow-lg space-y-3">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-2">
+              <span id="flow-title" class="font-bold text-xs uppercase tracking-wider text-emerald-400 flex items-center gap-2">
+                <i data-lucide="arrow-down-circle" class="w-4 h-4"></i>
+                ACTIVE FLOW: INBOUND PROSPECT MESSAGE & AI TRIAGE
+              </span>
+              <span class="text-[11px] text-slate-400">Latency: ~1.2s total (real-time)</span>
+            </div>
+
+            <!-- STEP BY STEP LIST -->
+            <div id="flow-steps-list" class="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
+              <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+                <span class="text-emerald-400 font-bold block mb-1">Step 1: NFC Tap</span>
+                <p class="text-slate-300 text-[11px]">Prospect taps physical NFC tag -> browser redirects to WhatsApp with pre-filled <code>Ref: #MarinaOne</code>.</p>
+              </div>
+
+              <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+                <span class="text-emerald-400 font-bold block mb-1">Step 2: Daemon Ingest</span>
+                <p class="text-slate-300 text-[11px]">Baileys on Ubuntu catches <code>messages.upsert</code> and inserts row into Supabase <code>messages</code>.</p>
+              </div>
+
+              <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+                <span class="text-emerald-400 font-bold block mb-1">Step 3: Webhook Ping</span>
+                <p class="text-slate-300 text-[11px]">Supabase <code>pg_net</code> database trigger calls Vercel <code>/api/triage</code> with webhook secret header.</p>
+              </div>
+
+              <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+                <span class="text-emerald-400 font-bold block mb-1">Step 4: AI Triage</span>
+                <p class="text-slate-300 text-[11px]">Next.js <code>after()</code> calls Claude with Zod schema -> extracts intent & writes to <code>triage_records</code>.</p>
+              </div>
+
+              <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+                <span class="text-emerald-400 font-bold block mb-1">Step 5: Live Kanban</span>
+                <p class="text-slate-300 text-[11px]">Supabase Realtime pushes new card into your browser's <strong>Action Needed</strong> column!</p>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- DEEP-DIVE RESEARCH ACCORDION: WHY SUPABASE OVER VERCEL POSTGRES (NEON)? -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div class="flex items-center gap-2">
+          <span class="p-1.5 rounded-lg bg-emerald-100 text-emerald-800 font-bold text-xs">
+            <i data-lucide="help-circle" class="w-4 h-4 text-emerald-700"></i>
+          </span>
+          <h3 class="font-bold text-sm text-slate-900">Architectural Deep Dive: Why Supabase Cloud Instead of Vercel Postgres?</h3>
+        </div>
+
+        <p class="text-xs text-slate-600 leading-relaxed">
+          You asked: <em>"Does it need to be Supabase Cloud? Can Vercel (Hobby) host the database instead?"</em> Here is what the official Vercel documentation and infrastructure limitations reveal:
+        </p>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs pt-1">
+          <!-- Supabase Column -->
+          <div class="bg-emerald-50/40 border border-emerald-200 rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-emerald-900 flex items-center gap-1.5">
+                <i data-lucide="check-circle" class="w-4 h-4 text-emerald-600"></i> Supabase Cloud (Chosen)
+              </span>
+              <span class="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded">Best Fit (/bin/zsh/mo)</span>
+            </div>
+            <ul class="text-slate-700 space-y-2 text-[11px] leading-relaxed list-disc list-inside">
+              <li><strong>Native Realtime WebSocket engine:</strong> Pushes new outbox rows to your home Ubuntu daemon in &lt;80ms without any polling.</li>
+              <li><strong>Built-in Database Webhooks (pg_net):</strong> Automatically calls Vercel <code>/api/triage</code> whenever an inbound message lands.</li>
+              <li><strong>Always-awake compute:</strong> Does not sleep after 5 minutes of inactivity; stays responsive 24/7 for unexpected prospect messages.</li>
+            </ul>
+          </div>
+
+          <!-- Vercel Marketplace / Neon Column -->
+          <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-slate-800 flex items-center gap-1.5">
+                <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-500"></i> Vercel Marketplace (Neon)
+              </span>
+              <span class="text-[10px] bg-slate-200 text-slate-700 font-medium px-2 py-0.5 rounded">Requires Workarounds</span>
+            </div>
+            <ul class="text-slate-600 space-y-2 text-[11px] leading-relaxed list-disc list-inside">
+              <li><strong>Vercel Postgres is retired:</strong> Vercel discontinued its first-party database in Dec 2024 and now re-sells third-party Neon.</li>
+              <li><strong>No Realtime WebSockets:</strong> Neon lacks client-facing WebSockets. The home Ubuntu daemon would have to hammer the database with continuous SQL queries every second to check for approvals.</li>
+              <li><strong>Cold Start Sleep:</strong> Free tier compute automatically pauses after 5 minutes of idle, creating a 3-second delay when a prospect texts.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- SLIDE-OVER REVIEW DRAWER -->
+  <div id="drawer-backdrop" onclick="closeDrawer()" class="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-40 hidden transition-opacity"></div>
+
+  <aside id="review-drawer" class="fixed right-0 top-0 bottom-0 w-full sm:w-[580px] bg-white shadow-2xl z-50 flex flex-col transform translate-x-full transition-transform duration-300 ease-in-out border-l border-slate-200">
+    <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50 flex-shrink-0">
+      <div>
+        <div class="flex items-center gap-2">
+          <h3 id="drawer-name" class="font-bold text-base text-slate-900">Dave Lim</h3>
+          <span id="drawer-role" class="bg-blue-50 text-blue-700 text-xs font-semibold px-2.5 py-0.5 rounded-full border border-blue-200">Buyer</span>
+          <span id="drawer-urgency" class="bg-rose-100 text-rose-800 text-xs font-bold px-2 py-0.5 rounded">P5 Critical</span>
+        </div>
+        <p id="drawer-phone" class="text-xs text-slate-500 font-mono mt-0.5">+65 9123 4567 • Ref: #Listing-MarinaOne-3BR</p>
+      </div>
+
+      <button onclick="closeDrawer()" class="p-2 hover:bg-slate-200 rounded-lg text-slate-500 transition">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <div class="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar text-sm">
+      <!-- L3 PERSONA -->
+      <section class="bg-gradient-to-r from-indigo-50 to-purple-50 rounded-xl p-4 border border-indigo-100">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-bold uppercase tracking-wider text-indigo-900 flex items-center gap-1.5">
+            <i data-lucide="brain-circuit" class="w-4 h-4 text-indigo-600"></i>
+            TencentDB L3 Client Persona
+          </span>
+          <span class="text-[10px] bg-indigo-100 text-indigo-800 font-medium px-2 py-0.5 rounded-full">Auto-Distilled</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div class="bg-white/80 p-2 rounded-lg border border-indigo-100">
+            <span class="text-slate-400 block text-[10px]">Estimated Budget</span>
+            <span id="drawer-persona-budget" class="font-semibold text-slate-800">$2.5M - $3.0M Cash</span>
+          </div>
+          <div class="bg-white/80 p-2 rounded-lg border border-indigo-100">
+            <span class="text-slate-400 block text-[10px]">Target District</span>
+            <span class="font-semibold text-slate-800">D01 / D02 Core Central</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- L0 RAW EVIDENCE -->
+      <section>
+        <span class="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-2">
+          <i data-lucide="message-circle" class="w-4 h-4 text-emerald-600"></i>
+          L0 Raw WhatsApp Message Evidence
+        </span>
+        <div class="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5">
+          <div class="bg-white p-3 rounded-lg shadow-xs border border-emerald-100 text-xs text-slate-800 leading-relaxed">
+            <p id="drawer-raw-message">
+              "Hi Alex! I saw your listing for Marina One Residences 3BR (Ref: #Listing-MarinaOne-3BR) on your digital card. Can I arrange a viewing tomorrow Saturday around 3 PM? We are ready with 5% deposit."
+            </p>
+          </div>
+          <div class="flex items-center justify-between mt-2 text-[10px] text-slate-500 px-1">
+            <span class="flex items-center gap-1 text-emerald-700 font-semibold">
+              <i data-lucide="qr-code" class="w-3 h-3"></i> Origin: Tap-to-Chat NFC Card
+            </span>
+            <span>Today, 2:42 PM</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- L1/L2 TRIAGE -->
+      <section>
+        <span class="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-2">
+          <i data-lucide="cpu" class="w-4 h-4 text-blue-600"></i>
+          L1/L2 Structured AI Triage Extraction
+        </span>
+        <div class="bg-slate-50 rounded-xl p-4 border border-slate-200 space-y-3 text-xs">
+          <div>
+            <span class="text-slate-400 text-[11px] block">Extracted Entities:</span>
+            <div id="drawer-entities" class="flex flex-wrap gap-1.5 mt-1">
+              <span class="bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium">Condo: Marina One</span>
+              <span class="bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium">Unit: 3 Bedroom</span>
+              <span class="bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium">Slot: Sat 3:00 PM</span>
+            </div>
+          </div>
+          <div>
+            <span class="text-slate-400 text-[11px] block">Recommended Action:</span>
+            <p id="drawer-rec-action" class="font-semibold text-slate-800 mt-0.5">Confirm 3pm unit access with landlord/seller, then lock calendar appointment.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- DRAFT REPLY -->
+      <section class="space-y-2">
+        <label class="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center justify-between">
+          <span class="flex items-center gap-1.5">
+            <i data-lucide="pen-tool" class="w-4 h-4 text-emerald-600"></i>
+            Suggested WhatsApp Draft Reply
+          </span>
+          <button onclick="regenerateDraft()" class="text-xs text-emerald-600 hover:text-emerald-700 font-semibold flex items-center gap-1">
+            <i data-lucide="sparkles" class="w-3.5 h-3.5"></i> Regenerate
+          </button>
+        </label>
+        <textarea id="drawer-draft-reply" rows="4" class="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium leading-relaxed shadow-xs"></textarea>
+      </section>
+    </div>
+
+    <div class="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between flex-shrink-0">
+      <button onclick="closeDrawer()" class="px-4 py-2 border border-slate-300 hover:bg-slate-200 rounded-xl text-slate-700 text-xs font-semibold transition">Cancel</button>
+      <div class="flex items-center gap-2">
+        <button onclick="dismissTriage()" class="px-3 py-2 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold transition">Dismiss</button>
+        <button onclick="approveAndSend(activeCardId)" class="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg flex items-center gap-2 transition">
+          <i data-lucide="send" class="w-4 h-4"></i> Approve & Send to WhatsApp
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- TOAST -->
+  <div id="toast" class="fixed bottom-6 right-6 bg-slate-900 text-white px-5 py-3.5 rounded-xl shadow-2xl flex items-center gap-3 z-50 transform translate-y-24 opacity-0 transition-all duration-300 text-xs border border-slate-700">
+    <div class="w-6 h-6 rounded-full bg-emerald-500 flex items-center justify-center text-white flex-shrink-0">
+      <i data-lucide="check" class="w-4 h-4"></i>
+    </div>
+    <div>
+      <p id="toast-title" class="font-bold">Outbox Inserted!</p>
+      <p id="toast-desc" class="text-slate-300 text-[11px]">Baileys daemon picked up message and dispatched to WhatsApp socket.</p>
+    </div>
+  </div>
+
+  <script>
+    lucide.createIcons();
+    let activeCardId = 1;
+
+    const cardsData = {
+      1: {
+        id: 1,
+        name: "Dave Lim",
+        role: "Buyer",
+        phone: "+65 9123 4567",
+        ref: "Ref: #Listing-MarinaOne-3BR",
+        urgency: "P5 Critical",
+        personaBudget: "$2.5M - $3.0M Cash",
+        rawMessage: "Hi Alex! I saw your listing for Marina One Residences 3BR (Ref: #Listing-MarinaOne-3BR) on your digital card. Can I arrange a viewing tomorrow Saturday around 3 PM? We are ready with 5% deposit.",
+        entities: ["Condo: Marina One", "Unit: 3 Bedroom", "Slot: Sat 3:00 PM", "Deposit: 5% Ready"],
+        recAction: "Confirm 3pm unit access with landlord/seller, then lock calendar appointment.",
+        draft: "Hi Dave, thanks for reaching out! I'd be happy to arrange a private viewing for Marina One Residences 3BR tomorrow Saturday at 3:00 PM. Let me confirm the unit access with the owner and revert back to you within 30 minutes with the lobby meeting details. Look forward to meeting you!"
+      },
+      2: {
+        id: 2,
+        name: "Sarah Koh",
+        role: "Buyer",
+        phone: "+65 8234 5678",
+        ref: "Ref: #Listing-DuoResidences-2BR",
+        urgency: "P4 Urgent",
+        personaBudget: "$1.8M - $1.9M",
+        rawMessage: "Hi Alex, saw Duo Residences 2BR (#Listing-DuoResidences-2BR). Is the owner willing to consider $1.82M? We can do 14 days OTP completion.",
+        entities: ["Condo: Duo Residences", "Unit: 2 Bedroom", "Offer: $1.82M", "Terms: 14-day completion"],
+        recAction: "Check seller's bottom price floor before responding with indicative counter-range.",
+        draft: "Hi Sarah, thank you for your offer on Duo Residences 2BR! $1.82M with a 14-day completion is attractive terms. Let me present this immediately to the seller today and get back to you with their feedback by 6pm."
+      },
+      3: {
+        id: 3,
+        name: "Marcus Chen",
+        role: "Co-Broke Agent",
+        phone: "+65 9876 5432 • CEA: R065432B",
+        ref: "Ref: #Listing-MidtownModern-1BR",
+        urgency: "P3 Normal",
+        personaBudget: "Client Budget: $1.4M",
+        rawMessage: "Hi bro Alex, Marcus from PropNex here. Is Midtown Modern 1BR still available? Are you open to 1% co-broke split? Have an investor ready.",
+        entities: ["Condo: Midtown Modern", "Unit: 1BR", "Role: Co-broke (PropNex)", "Split: 1%"],
+        recAction: "Confirm unit availability and approve standard 1% co-broke arrangement.",
+        draft: "Hi Marcus, yes Midtown Modern 1BR is still available! 1% co-broke split works for me. When is your buyer looking to view? Let me send you the e-brochure and floor plans."
+      }
+    };
+
+    function switchTab(tabName) {
+      const tabs = ['kanban', 'contacts', 'broadcast', 'architecture'];
+      tabs.forEach(t => {
+        const view = document.getElementById(`view-${t}`);
+        const btn = document.getElementById(`tab-btn-${t}`);
+        if (t === tabName) {
+          view.classList.remove('hidden');
+          btn.className = "px-4 py-3 font-bold border-b-2 border-emerald-600 text-emerald-600 flex items-center gap-2 transition";
+        } else {
+          view.classList.add('hidden');
+          btn.className = "px-4 py-3 font-semibold text-slate-500 hover:text-slate-800 border-b-2 border-transparent flex items-center gap-2 transition";
+        }
+      });
+      lucide.createIcons();
+    }
+
+    function openDrawer(id) {
+      activeCardId = id;
+      const data = cardsData[id];
+      if (!data) return;
+
+      document.getElementById('drawer-name').innerText = data.name;
+      document.getElementById('drawer-role').innerText = data.role;
+      document.getElementById('drawer-phone').innerText = data.phone + ' • ' + data.ref;
+      document.getElementById('drawer-urgency').innerText = data.urgency;
+      document.getElementById('drawer-persona-budget').innerText = data.personaBudget;
+      document.getElementById('drawer-raw-message').innerText = `"${data.rawMessage}"`;
+      document.getElementById('drawer-rec-action').innerText = data.recAction;
+      document.getElementById('drawer-draft-reply').value = data.draft;
+
+      const entityContainer = document.getElementById('drawer-entities');
+      entityContainer.innerHTML = '';
+      data.entities.forEach(item => {
+        const span = document.createElement('span');
+        span.className = 'bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium';
+        span.innerText = item;
+        entityContainer.appendChild(span);
+      });
+
+      document.getElementById('drawer-backdrop').classList.remove('hidden');
+      document.getElementById('review-drawer').classList.remove('translate-x-full');
+    }
+
+    function closeDrawer() {
+      document.getElementById('drawer-backdrop').classList.add('hidden');
+      document.getElementById('review-drawer').classList.add('translate-x-full');
+    }
+
+    function approveAndSend(id) {
+      const card = document.getElementById(`card-${id}`);
+      if (card) {
+        const waitingCol = document.getElementById('col-waiting');
+        card.classList.remove('border-rose-200', 'hover:border-emerald-500');
+        card.classList.add('border-slate-200');
+
+        const btn = card.querySelector('button');
+        if (btn) {
+          btn.outerHTML = `
+            <span class="flex items-center gap-1 text-[11px] text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
+              <i data-lucide="check-check" class="w-3.5 h-3.5 text-emerald-600"></i> Sent to WhatsApp
+            </span>
+          `;
+        }
+        waitingCol.prepend(card);
+        lucide.createIcons();
+      }
+      closeDrawer();
+      showToast("Outbox Row Inserted!", "Baileys daemon picked up message from Supabase Realtime and dispatched to WhatsApp socket.");
+    }
+
+    function showToast(title, desc) {
+      const toast = document.getElementById('toast');
+      document.getElementById('toast-title').innerText = title;
+      document.getElementById('toast-desc').innerText = desc;
+      toast.classList.remove('translate-y-24', 'opacity-0');
+      setTimeout(() => {
+        toast.classList.add('translate-y-24', 'opacity-0');
+      }, 4000);
+    }
+
+    function regenerateDraft() {
+      const textarea = document.getElementById('drawer-draft-reply');
+      textarea.value = "Regenerating draft with Claude 3.5 Sonnet...";
+      setTimeout(() => {
+        textarea.value = "Hi Dave! Alex here. Saturday 3 PM at Marina One Residences 3BR works well. I've sent a pass request to the concierge and will WhatsApp you the tower lift lobby location 1 hour before. See you then!";
+      }, 700);
+    }
+
+    function dismissTriage() {
+      const card = document.getElementById(`card-${activeCardId}`);
+      if (card) card.remove();
+      closeDrawer();
+      showToast("Triage Dismissed", "Item moved to dismissed status without sending a message.");
+    }
+
+    
+    function setPipelineMode(mode) {
+      const btnIn = document.getElementById('btn-flow-inbound');
+      const btnOut = document.getElementById('btn-flow-outbound');
+      const title = document.getElementById('flow-title');
+      const steps = document.getElementById('flow-steps-list');
+
+      if (mode === 'inbound') {
+        btnIn.className = 'px-3 py-1.5 bg-white text-emerald-800 font-bold rounded-lg shadow-xs flex items-center gap-1.5 transition';
+        btnOut.className = 'px-3 py-1.5 text-slate-600 hover:text-slate-900 font-semibold rounded-lg flex items-center gap-1.5 transition';
+        title.innerHTML = '<i data-lucide="arrow-down-circle" class="w-4 h-4 text-emerald-400"></i> ACTIVE FLOW: INBOUND PROSPECT MESSAGE & AI TRIAGE';
+        steps.innerHTML = `
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-emerald-400 font-bold block mb-1">Step 1: NFC Tap</span>
+            <p class="text-slate-300 text-[11px]">Prospect taps physical NFC tag -> browser redirects to WhatsApp with pre-filled <code>Ref: #MarinaOne</code>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-emerald-400 font-bold block mb-1">Step 2: Daemon Ingest</span>
+            <p class="text-slate-300 text-[11px]">Baileys on Ubuntu catches <code>messages.upsert</code> and inserts raw text into Supabase <code>messages</code>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-emerald-400 font-bold block mb-1">Step 3: Webhook Ping</span>
+            <p class="text-slate-300 text-[11px]">Supabase <code>pg_net</code> database trigger calls Vercel <code>/api/triage</code> with webhook secret header.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-emerald-400 font-bold block mb-1">Step 4: AI Triage</span>
+            <p class="text-slate-300 text-[11px]">Next.js <code>after()</code> calls Claude with Zod schema -> extracts intent & writes to <code>triage_records</code>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-emerald-400 font-bold block mb-1">Step 5: Live Kanban</span>
+            <p class="text-slate-300 text-[11px]">Supabase Realtime pushes new card into your browser's <strong>Action Needed</strong> column!</p>
+          </div>
+        `;
+      } else {
+        btnOut.className = 'px-3 py-1.5 bg-white text-blue-800 font-bold rounded-lg shadow-xs flex items-center gap-1.5 transition';
+        btnIn.className = 'px-3 py-1.5 text-slate-600 hover:text-slate-900 font-semibold rounded-lg flex items-center gap-1.5 transition';
+        title.innerHTML = '<i data-lucide="arrow-up-circle" class="w-4 h-4 text-blue-400"></i> ACTIVE FLOW: OUTBOUND &quot;APPROVE &amp; SEND&quot; DISPATCH';
+        steps.innerHTML = `
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-blue-400 font-bold block mb-1">Step 1: Human Approval</span>
+            <p class="text-slate-300 text-[11px]">Real estate agent reviews AI draft in drawer and clicks <strong>Approve & Send</strong>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-blue-400 font-bold block mb-1">Step 2: Outbox Insert</span>
+            <p class="text-slate-300 text-[11px]">Browser client inserts row into Supabase <code>outbox</code> table with status <code>pending</code>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-blue-400 font-bold block mb-1">Step 3: Realtime Alert</span>
+            <p class="text-slate-300 text-[11px]">Supabase Realtime WebSocket notifies Home Ubuntu daemon in <strong>&lt;80ms</strong>.</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-blue-400 font-bold block mb-1">Step 4: WhatsApp Socket</span>
+            <p class="text-slate-300 text-[11px]">Ubuntu daemon calls Baileys <code>sendMessage()</code> -> dispatched to prospect's WhatsApp!</p>
+          </div>
+          <div class="bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+            <span class="text-blue-400 font-bold block mb-1">Step 5: Delivery Tick</span>
+            <p class="text-slate-300 text-[11px]">Daemon updates <code>outbox.status = 'sent'</code>. Dashboard displays double green checkmark.</p>
+          </div>
+        `;
+      }
+      lucide.createIcons();
+    }
+
+    function startBroadcast() {
+      showToast("Safe Broadcast Queue Started", "Sending 1 message every 9-14 seconds to 6 recipients via Baileys daemon.");
+    }
+  </script>
+</body>
+</html>
