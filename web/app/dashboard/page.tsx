@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   DashboardCard,
   DashboardContact,
@@ -18,8 +18,6 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("kanban");
   const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
-  const esRef = useRef<EventSource | null>(null);
-
   const refresh = useCallback(async () => {
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
@@ -44,7 +42,6 @@ export default function DashboardPage() {
   // Live updates via SSE relay; EventSource auto-reconnects on drop.
   useEffect(() => {
     const es = new EventSource("/api/realtime");
-    esRef.current = es;
     es.addEventListener("ready", () => setLive("live"));
     const onChange = () => {
       setLive("live");
@@ -54,10 +51,7 @@ export default function DashboardPage() {
     es.addEventListener("conversation", onChange);
     es.addEventListener("outbox", onChange);
     es.onerror = () => setLive("connecting");
-    return () => {
-      es.close();
-      esRef.current = null;
-    };
+    return () => es.close();
   }, [refresh]);
 
   const actionNeeded = payload?.actionNeeded ?? [];

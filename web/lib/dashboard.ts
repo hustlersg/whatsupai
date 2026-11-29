@@ -112,6 +112,15 @@ export const URGENCY_LABELS: Record<number, string> = {
   1: "P1 Noise",
 };
 
+export const ROLE_LABELS: Record<string, string> = {
+  buyer: "Buyer",
+  seller: "Seller",
+  tenant: "Tenant",
+  landlord: "Landlord",
+  co_broke_agent: "Co-Broke Agent",
+  unknown: "Unknown",
+};
+
 /** wa.me deep link; phone stripped to digits, text URL-encoded. */
 export function waMeLink(phone: string, text: string): string {
   const digits = phone.replace(/[^0-9]/g, "");
