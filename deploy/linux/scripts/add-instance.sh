@@ -50,6 +50,24 @@ INST_DIR="$BASE_DIR/instances/$SLUG"
 INST_ENV="$INST_DIR/instance.env"
 INSTANCES_JSON="$BASE_DIR/instances.json"
 
+if [[ -f "$INSTANCES_JSON" ]]; then
+  node -e '
+    const fs = require("node:fs");
+    const [file, slug, waPort, webPort, caddyPort] = process.argv.slice(1);
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const wanted = new Set([Number(waPort), Number(webPort), Number(caddyPort)]);
+    for (const inst of data.instances || []) {
+      if (inst.slug === slug) continue;
+      for (const [k, v] of [["waPort", inst.waPort], ["webPort", inst.webPort], ["caddyPort", inst.caddyPort]]) {
+        if (wanted.has(Number(v))) {
+          console.error(`ERROR: port ${v} is already used by instance "${inst.slug}" (${k})`);
+          process.exit(1);
+        }
+      }
+    }
+  ' "$INSTANCES_JSON" "$SLUG" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
+fi
+
 mkdir -p "$INST_DIR/auth" "$INST_DIR/media"
 chown -R whatsupai:whatsupai "$INST_DIR"
 
