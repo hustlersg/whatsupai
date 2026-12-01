@@ -261,7 +261,7 @@ function structuredOutputsFor(provider: LlmProvider, model: string): boolean | u
  */
 function hasMemoryContent(m: WaMessage | undefined): boolean {
   if (!m) return false;
-  if (m.media?.kind === "image") return true;
+  if (m.media?.kind === "image" || m.media?.kind === "audio") return true;
   const text = (m.text ?? "").trim();
   if (!text) return false;
   if (m.media?.kind === "video" && text === "[video]") return false;

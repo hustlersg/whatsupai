@@ -21,6 +21,7 @@ import {
   listContacts,
   listConversationsByStatus,
   listTriageByStatus,
+  listVoiceTranscripts,
   markOutboxFailed,
   reconcileOutboundMessage,
   updateChatMemoryNotes,
@@ -278,10 +279,22 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
   if (!chats.some((c) => c.jid === chatJid)) return null;
   const messages = await fetchMessages(chatJid, 100);
   let imagesEnabled = true;
+  let voiceEnabled = true;
   try {
-    imagesEnabled = readInstanceSettings().images_enabled;
+    const settings = readInstanceSettings();
+    imagesEnabled = settings.images_enabled;
+    voiceEnabled = settings.voice_enabled;
   } catch {
     imagesEnabled = true;
+    voiceEnabled = true;
+  }
+  const transcriptsByKey = new Map<string, string>();
+  try {
+    for (const row of listVoiceTranscripts(chatJid)) {
+      transcriptsByKey.set(`${row.message_id}|${row.from_me}`, row.transcript);
+    }
+  } catch {
+    // Ignore if crm.db unavailable.
   }
   return messages.map((m) => {
     const media = m.media
@@ -290,14 +303,20 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
           mime: m.media.mime,
           available: m.media.available,
           previewUrl:
-            imagesEnabled && m.media.kind === "image" && m.media.available
+            ((imagesEnabled && m.media.kind === "image") ||
+              (voiceEnabled && m.media.kind === "audio")) &&
+            m.media.available
               ? `/api/media?chat_jid=${encodeURIComponent(chatJid)}&message_id=${encodeURIComponent(m.id)}&from_me=${m.from_me}`
               : null,
         }
       : null;
+    const transcript = transcriptsByKey.get(`${m.id}|${m.from_me}`);
+    const content = transcript
+      ? `[voice note transcript]: ${transcript}`
+      : (m.text ?? "(media message — text not available)");
     return {
       direction: m.from_me === 1 ? "outbound" : "inbound",
-      content: m.text ?? "(media message — text not available)",
+      content,
       created_at: new Date(m.timestamp * 1000).toISOString(),
       media,
     };

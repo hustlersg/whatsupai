@@ -166,6 +166,17 @@ create table if not exists settings (
   updated_at text not null
 );
 
+create table if not exists voice_transcripts (
+  conversation_id text not null,
+  message_id text not null,
+  from_me integer not null default 0,
+  transcript text not null,
+  provider text not null,
+  model text not null,
+  created_at text not null,
+  primary key (conversation_id, message_id, from_me)
+);
+
 create index if not exists idx_triage_status_urgency
   on triage_records (status, urgency_score desc);
 create index if not exists idx_triage_conversation
@@ -901,4 +912,68 @@ export function setSettings(entries: Record<string, string>): void {
   database.transaction(() => {
     for (const [key, value] of Object.entries(entries)) setSetting(key, value);
   })();
+}
+
+// ---- Voice note ASR transcripts (persisted beyond 7-day audio retention) ----
+
+export interface VoiceTranscriptRow {
+  conversation_id: string;
+  message_id: string;
+  from_me: number;
+  transcript: string;
+  provider: string;
+  model: string;
+  created_at: string;
+}
+
+export function getVoiceTranscript(
+  conversationId: string,
+  messageId: string,
+  fromMe: number,
+): VoiceTranscriptRow | null {
+  const row = crmDb()
+    .prepare(
+      "select * from voice_transcripts where conversation_id = ? and message_id = ? and from_me = ?",
+    )
+    .get(conversationId, messageId, fromMe ? 1 : 0) as VoiceTranscriptRow | undefined;
+  return row ?? null;
+}
+
+export function listVoiceTranscripts(conversationId: string): VoiceTranscriptRow[] {
+  return crmDb()
+    .prepare("select * from voice_transcripts where conversation_id = ?")
+    .all(conversationId) as VoiceTranscriptRow[];
+}
+
+export function upsertVoiceTranscript(input: {
+  conversation_id: string;
+  message_id: string;
+  from_me: number;
+  transcript: string;
+  provider: string;
+  model: string;
+}): VoiceTranscriptRow {
+  const now = new Date().toISOString();
+  const fromMe = input.from_me ? 1 : 0;
+  crmDb()
+    .prepare(
+      `insert into voice_transcripts
+         (conversation_id, message_id, from_me, transcript, provider, model, created_at)
+       values (?, ?, ?, ?, ?, ?, ?)
+       on conflict(conversation_id, message_id, from_me) do update set
+         transcript = excluded.transcript,
+         provider = excluded.provider,
+         model = excluded.model,
+         created_at = excluded.created_at`,
+    )
+    .run(
+      input.conversation_id,
+      input.message_id,
+      fromMe,
+      input.transcript,
+      input.provider,
+      input.model,
+      now,
+    );
+  return getVoiceTranscript(input.conversation_id, input.message_id, fromMe)!;
 }

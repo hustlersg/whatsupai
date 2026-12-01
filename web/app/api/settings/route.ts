@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { ASR_PROVIDERS, isAsrProvider, resolveAsrTarget } from "@/lib/asr";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
@@ -30,13 +31,19 @@ const providerOrAuto = z
     message: `provider must be "" (auto-detect) or one of: ${LLM_PROVIDERS.join(", ")}`,
   });
 
+const asrProviderOrAuto = z
+  .string()
+  .refine((value) => value === "" || isAsrProvider(value), {
+    message: `asr_provider must be "" (auto-detect) or one of: ${ASR_PROVIDERS.join(", ")}`,
+  });
+
 const settingsPatchSchema = z
   .object({
     memory_provider: providerOrAuto,
     memory_model: z.string().max(200),
     draft_provider: providerOrAuto,
     draft_model: z.string().max(200),
-    asr_provider: providerOrAuto,
+    asr_provider: asrProviderOrAuto,
     asr_model: z.string().max(200),
     retention_days: z.number().int().min(0).max(3650),
     images_enabled: z.boolean(),
@@ -53,9 +60,27 @@ type SettingsPatch = z.infer<typeof settingsPatchSchema>;
 interface SaveResponse {
   ok: true;
   settings: ReturnType<typeof readInstanceSettings>;
-  resolved: { memory: ResolvedTargetPreview; draft: ResolvedTargetPreview };
+  resolved: {
+    memory: ResolvedTargetPreview;
+    draft: ResolvedTargetPreview;
+    asr: ResolvedTargetPreview;
+  };
   prune?: PruneOutcome;
   pruneError?: string;
+}
+
+function resolveAsrPreview(): ResolvedTargetPreview {
+  try {
+    const target = resolveAsrTarget();
+    return { provider: target.provider, model: target.model };
+  } catch (error) {
+    const s = readInstanceSettings();
+    return {
+      provider: s.asr_provider || process.env.ASR_PROVIDER || "auto-detect",
+      model: s.asr_model || process.env.ASR_MODEL || "(provider default)",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 function badRequest(message: string): NextResponse {
@@ -78,6 +103,7 @@ export async function GET(): Promise<NextResponse> {
     resolved: {
       memory: resolveTargetPreview("memory"),
       draft: resolveTargetPreview("draft"),
+      asr: resolveAsrPreview(),
     },
     providers,
     catalog: getCachedModelCatalog(),
@@ -128,6 +154,7 @@ async function saveSettings(request: Request): Promise<NextResponse> {
     resolved: {
       memory: resolveTargetPreview("memory"),
       draft: resolveTargetPreview("draft"),
+      asr: resolveAsrPreview(),
     },
   };
   if (prune !== undefined) body.prune = prune;

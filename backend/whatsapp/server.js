@@ -86,8 +86,9 @@ export function startServer({ port, store, events, sendText, getStatus }) {
         if (!record || !record.rel_path) return json(res, 404, { error: 'media not found or expired' })
         const absPath = store.resolveMediaFilePath(record.rel_path)
         if (!absPath || !fs.existsSync(absPath)) return json(res, 404, { error: 'media file missing' })
-        const safeMime = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(record.mime || '')
-          ? record.mime
+        const baseMime = String(record.mime || '').split(';', 1)[0].trim().toLowerCase()
+        const safeMime = /^(image\/(jpeg|jpg|png|webp|gif)|audio\/(ogg|opus|mpeg|mp3|mp4|aac|wav|webm))$/.test(baseMime)
+          ? baseMime
           : 'application/octet-stream'
         const bytes = fs.readFileSync(absPath)
         res.writeHead(200, {

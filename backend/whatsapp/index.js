@@ -190,7 +190,10 @@ async function start() {
           mime: mediaInfo.mime,
           created_at: Number(m.messageTimestamp),
         })
-      } else if (mediaInfo?.kind === 'image' && process.env.IMAGES_ENABLED !== 'false') {
+      } else if (
+        (mediaInfo?.kind === 'image' && process.env.IMAGES_ENABLED !== 'false') ||
+        (mediaInfo?.kind === 'audio' && process.env.VOICE_ENABLED !== 'false')
+      ) {
         try {
           const buffer = await downloadMediaMessage(
             m,
@@ -203,14 +206,14 @@ async function start() {
               chat_jid: m.key.remoteJid,
               message_id: m.key.id,
               from_me: m.key.fromMe ? 1 : 0,
-              kind: 'image',
+              kind: mediaInfo.kind,
               mime: mediaInfo.mime,
               buffer,
               created_at: Number(m.messageTimestamp),
             })
           }
         } catch (err) {
-          console.error(`Image download failed for ${m.key.remoteJid}/${m.key.id}:`, err.message)
+          console.error(`${mediaInfo.kind} download failed for ${m.key.remoteJid}/${m.key.id}:`, err.message)
         }
       }
 

@@ -54,11 +54,19 @@ interface InstanceSettingsShape {
 
 interface SettingsResponse {
   settings: InstanceSettingsShape;
-  resolved: { memory: ResolvedTarget; draft: ResolvedTarget };
+  resolved: { memory: ResolvedTarget; draft: ResolvedTarget; asr?: ResolvedTarget };
   providers: Record<string, { configured: boolean; defaultModel: string }>;
   catalog: ModelCatalog | null;
   mode: { mock: boolean; daemonConfigured: boolean };
 }
+
+const ASR_PROVIDER_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "Auto-detect (OpenAI → Gemini → Local)" },
+  { value: "openai", label: "OpenAI Whisper" },
+  { value: "gemini", label: "Gemini Audio" },
+  { value: "local", label: "Local faster-whisper (Linux)" },
+  { value: "mock", label: "Disabled / Mock" },
+];
 
 interface Banner {
   kind: "ok" | "err";
@@ -471,6 +479,59 @@ export default function SettingsPanel() {
             onProviderChange={(value) => setForm({ ...form, draft_provider: value })}
             onModelChange={(value) => setForm({ ...form, draft_model: value })}
           />
+          <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
+            <div className="flex items-baseline justify-between gap-2 mb-3">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">Voice Note ASR</h3>
+                <p className="text-[11px] text-slate-500">
+                  Transcribes WhatsApp voice notes before Stage 1/2 (ASR_PROVIDER / ASR_MODEL).
+                </p>
+              </div>
+              {data.resolved.asr && (
+                <div className="text-right">
+                  <p className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">Resolved now</p>
+                  <p className="text-xs font-mono text-slate-700">
+                    {data.resolved.asr.error ? (
+                      <span className="text-rose-600 font-semibold">{data.resolved.asr.provider} — error</span>
+                    ) : (
+                      `${data.resolved.asr.provider} / ${data.resolved.asr.model}`
+                    )}
+                  </p>
+                </div>
+              )}
+            </div>
+            {data.resolved.asr?.error && (
+              <p className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1.5 mb-3">
+                {data.resolved.asr.error}
+              </p>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Provider</span>
+                <select
+                  value={form.asr_provider}
+                  onChange={(e) => setForm({ ...form, asr_provider: e.target.value })}
+                  className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  {ASR_PROVIDER_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Model</span>
+                <input
+                  type="text"
+                  value={form.asr_model}
+                  onChange={(e) => setForm({ ...form, asr_model: e.target.value })}
+                  placeholder="whisper-1 / gemini-2.5-flash / base"
+                  className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </label>
+            </div>
+          </div>
         </section>
 
         {/* STORAGE & MEDIA RETENTION */}

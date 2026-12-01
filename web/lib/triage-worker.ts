@@ -9,6 +9,7 @@ import {
 } from "@/lib/crm-db";
 import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
 import { resolveLlmTarget } from "@/lib/llm";
+import { enrichMessagesWithTranscripts } from "@/lib/asr";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { loadVisionAttachments } from "@/lib/vision";
 import { notifyLocalEvent } from "@/lib/local-events";
@@ -132,7 +133,7 @@ export function getTriageWorkerStatus(): TriageWorkerStatus {
  */
 export function isTriageableInbound(message: WaMessage | undefined): boolean {
   if (!message || message.from_me === 1) return false;
-  if (message.media?.kind === "image") return true;
+  if (message.media?.kind === "image" || message.media?.kind === "audio") return true;
   const text = (message.text ?? "").trim();
   if (!text) return false;
   if (message.media?.kind === "video" && text === "[video]") return false;
@@ -230,15 +231,26 @@ async function triagePipeline(
       }
     }
 
+    // Voice ASR (T5b): transcribe any available voice notes before Stage 1/2
+    // so both mini-memory and reply drafts operate on the spoken words.
+    const enriched = await enrichMessagesWithTranscripts(chatJid, stageHistory, targetMsg);
+    stageHistory = enriched.messages;
+    const effectiveTarget = enriched.targetMsg;
+
     // Stage 1 — per-chat mini-memory update (heuristic fallback inside).
-    const memory = await updateChatMemoryStage1(chatJid, stageHistory, targetMsg);
+    const memory = await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget);
 
     // Stage 2 — memory-aware triage with 2–3 labeled reply options.
-    const result = await classifyMessage(chatJid, stageHistory, targetMsg, formatMemoryForPrompt(memory));
+    const result = await classifyMessage(
+      chatJid,
+      stageHistory,
+      effectiveTarget,
+      formatMemoryForPrompt(memory),
+    );
 
     const input: InsertTriageInput = {
       id: targetRecordId,
-      message_id: targetMsg.id,
+      message_id: effectiveTarget.id,
       conversation_id: chatJid,
       category: result.category,
       urgency_score: result.urgency,

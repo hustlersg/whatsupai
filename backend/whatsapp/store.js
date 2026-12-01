@@ -7,7 +7,7 @@ import Database from 'better-sqlite3'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-const MAX_IMAGE_BYTES = 15 * 1024 * 1024
+const MAX_MEDIA_BYTES = 25 * 1024 * 1024
 
 const MIME_TO_EXT = {
   'image/jpeg': 'jpg',
@@ -15,6 +15,14 @@ const MIME_TO_EXT = {
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/webm': 'webm',
 }
 
 /** Unwrap Baileys ephemeral / viewOnce / documentWithCaption wrappers. */
@@ -38,7 +46,7 @@ export function unwrapMessageContent(message) {
   return cur
 }
 
-/** Detect image or video media in a WAMessageContent proto (null for text/other). */
+/** Detect image, audio, or video media in a WAMessageContent proto (null for text/other). */
 export function detectMediaInfo(message) {
   const inner = unwrapMessageContent(message)
   if (!inner || typeof inner !== 'object') return null
@@ -46,6 +54,13 @@ export function detectMediaInfo(message) {
     return {
       kind: 'image',
       mime: inner.imageMessage.mimetype || 'image/jpeg',
+    }
+  }
+  if (inner.audioMessage) {
+    return {
+      kind: 'audio',
+      mime: inner.audioMessage.mimetype || 'audio/ogg; codecs=opus',
+      ptt: Boolean(inner.audioMessage.ptt),
     }
   }
   if (inner.videoMessage || inner.ptvMessage) {
@@ -69,6 +84,9 @@ export function extractText(message) {
   if (inner.imageMessage) {
     const caption = inner.imageMessage.caption?.trim()
     return caption || '[image]'
+  }
+  if (inner.audioMessage) {
+    return inner.audioMessage.ptt ? '[voice note]' : '[audio]'
   }
   return (
     inner.conversation ||
@@ -335,8 +353,8 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
         throw new Error('media buffer is empty')
       }
-      if (buffer.length > MAX_IMAGE_BYTES) {
-        throw new Error(`media exceeds ${MAX_IMAGE_BYTES} byte limit (${buffer.length} bytes)`)
+      if (buffer.length > MAX_MEDIA_BYTES) {
+        throw new Error(`media exceeds ${MAX_MEDIA_BYTES} byte limit (${buffer.length} bytes)`)
       }
       const safeChat = sanitizeSegment(chat_jid)
       const safeId = sanitizeSegment(message_id)

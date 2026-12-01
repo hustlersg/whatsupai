@@ -267,6 +267,23 @@ export default function ReviewDrawer({
                         {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
                       </p>
                     )}
+                    {m.media?.kind === "audio" && m.media.previewUrl && (
+                      <audio
+                        controls
+                        preload="none"
+                        src={m.media.previewUrl}
+                        className="w-full max-w-[260px] mb-1.5"
+                      />
+                    )}
+                    {m.media?.kind === "audio" && !m.media.previewUrl && (
+                      <p
+                        className={`text-[11px] italic mb-1 ${
+                          m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
+                        }`}
+                      >
+                        {m.media.available ? "[voice preview disabled]" : "[voice note expired by retention]"}
+                      </p>
+                    )}
                     <p className="whitespace-pre-wrap">{m.content}</p>
                     <p
                       className={`text-[10px] mt-1 ${

@@ -13,11 +13,23 @@ const SAFE_IMAGE_MIMES = new Set([
   "image/gif",
 ]);
 
+const SAFE_AUDIO_MIMES = new Set([
+  "audio/ogg",
+  "audio/opus",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/aac",
+  "audio/wav",
+  "audio/webm",
+]);
+
 /**
- * Safe image preview proxy for the review drawer. Fetches bytes from the
- * daemon's `/api/media/:chatJid/:messageId` endpoint (never touching daemon
- * disk paths directly), enforces `images_enabled`, whitelists safe raster
- * image MIME types (never SVG), and sets `nosniff` + `default-src 'none'`.
+ * Safe media preview proxy for the review drawer (images + voice notes).
+ * Fetches bytes from the daemon's `/api/media/:chatJid/:messageId` endpoint
+ * (never touching daemon disk paths directly), enforces `images_enabled` /
+ * `voice_enabled`, whitelists safe raster image & audio MIME types (never SVG),
+ * and sets `nosniff` + `default-src 'none'`.
  */
 export async function GET(request: Request): Promise<NextResponse> {
   const url = new URL(request.url);
@@ -34,9 +46,6 @@ export async function GET(request: Request): Promise<NextResponse> {
   if (process.env.TRIAGE_MOCK === "true" || !isBackendConfigured()) {
     return NextResponse.json({ error: "not_found", message: "Media unavailable" }, { status: 404 });
   }
-  if (!readInstanceSettings().images_enabled) {
-    return NextResponse.json({ error: "disabled", message: "Image previews are disabled" }, { status: 404 });
-  }
 
   const fromMe = fromMeParam === "1" ? 1 : fromMeParam === "0" ? 0 : undefined;
   const media = await fetchMediaBytes(chatJid, messageId, fromMe);
@@ -44,11 +53,23 @@ export async function GET(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "not_found", message: "Media not found or expired" }, { status: 404 });
   }
 
-  const contentType = SAFE_IMAGE_MIMES.has(media.mime)
+  const settings = readInstanceSettings();
+  const isImage = SAFE_IMAGE_MIMES.has(media.mime);
+  const isAudio = SAFE_AUDIO_MIMES.has(media.mime);
+  if (isImage && !settings.images_enabled) {
+    return NextResponse.json({ error: "disabled", message: "Image previews are disabled" }, { status: 404 });
+  }
+  if (isAudio && !settings.voice_enabled) {
+    return NextResponse.json({ error: "disabled", message: "Voice previews are disabled" }, { status: 404 });
+  }
+
+  const contentType = isImage
     ? media.mime === "image/jpg"
       ? "image/jpeg"
       : media.mime
-    : "application/octet-stream";
+    : isAudio
+      ? media.mime
+      : "application/octet-stream";
 
   return new NextResponse(new Uint8Array(media.buffer), {
     status: 200,
