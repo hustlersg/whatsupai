@@ -55,6 +55,7 @@ export function startServer({ port, store, events, sendText, getStatus }) {
         let body = ''
         for await (const chunk of req) body += chunk
         let retentionDays
+        let persist = false
         if (body.trim()) {
           let parsed
           try {
@@ -63,6 +64,7 @@ export function startServer({ port, store, events, sendText, getStatus }) {
             return json(res, 400, { error: 'invalid JSON body' })
           }
           retentionDays = parsed?.retentionDays
+          persist = Boolean(parsed?.persist)
         }
         if (retentionDays !== undefined) {
           const valid =
@@ -70,8 +72,31 @@ export function startServer({ port, store, events, sendText, getStatus }) {
             retentionDays === 'off'
           if (!valid) return json(res, 400, { error: 'retentionDays must be an integer >= 0 or "off"' })
         }
-        const result = store.pruneRaw(retentionDays)
+        const result = store.pruneRaw(retentionDays, { persist })
         return json(res, 200, { ok: true, ...result })
+      }
+
+      const mediaMatch = pathname.match(/^\/api\/media\/([^/]+)\/([^/]+)$/)
+      if (mediaMatch) {
+        if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+        const chatJid = decodeURIComponent(mediaMatch[1])
+        const messageId = decodeURIComponent(mediaMatch[2])
+        const fromMe = url.searchParams.get('from_me')
+        const record = store.getMediaRecord(chatJid, messageId, fromMe)
+        if (!record || !record.rel_path) return json(res, 404, { error: 'media not found or expired' })
+        const absPath = store.resolveMediaFilePath(record.rel_path)
+        if (!absPath || !fs.existsSync(absPath)) return json(res, 404, { error: 'media file missing' })
+        const safeMime = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(record.mime || '')
+          ? record.mime
+          : 'application/octet-stream'
+        const bytes = fs.readFileSync(absPath)
+        res.writeHead(200, {
+          'Content-Type': safeMime,
+          'Content-Length': String(bytes.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600',
+        })
+        return res.end(bytes)
       }
 
       const chatMatch = pathname.match(/^\/api\/chats\/(.+?)\/(messages|send)$/)

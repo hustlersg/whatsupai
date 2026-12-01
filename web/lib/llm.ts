@@ -324,6 +324,11 @@ export function toOllamaSchema(zodSchema: z.ZodType<unknown>): JsonSchemaNode {
 
 // ---- Structured generation ----
 
+export interface ImageAttachment {
+  mimeType: string;
+  base64: string;
+}
+
 export interface GenerateStructuredOptions<T> {
   provider: RealLlmProvider;
   model: string;
@@ -338,6 +343,8 @@ export interface GenerateStructuredOptions<T> {
    * `json_object` + schema-in-prompt.
    */
   supportsStructuredOutputs?: boolean;
+  /** Optional Base64 image attachments (caller gates on model vision support). */
+  images?: ImageAttachment[];
 }
 
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -373,14 +380,46 @@ function parseMessageJson(raw: unknown, schema: z.ZodType<unknown>, provider: st
   return schema.parse(stripNullsForZod(parseJsonLoose(raw)));
 }
 
+type AnthropicImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
+
+function toAnthropicMediaType(mime: string): AnthropicImageMediaType {
+  const clean = mime.split(";", 1)[0].trim().toLowerCase();
+  if (clean === "image/png" || clean === "image/gif" || clean === "image/webp") return clean;
+  return "image/jpeg";
+}
+
+function openAiUserContent(userPrompt: string, images?: ImageAttachment[]): unknown {
+  if (!images?.length) return userPrompt;
+  return [
+    { type: "text", text: userPrompt },
+    ...images.map((img) => ({
+      type: "image_url",
+      image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+    })),
+  ];
+}
+
 async function callAnthropic<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   // The SDK client honors ANTHROPIC_API_KEY and ANTHROPIC_BASE_URL.
   const client = new Anthropic();
+  const userContent = opts.images?.length
+    ? [
+        ...opts.images.map((img) => ({
+          type: "image" as const,
+          source: {
+            type: "base64" as const,
+            media_type: toAnthropicMediaType(img.mimeType),
+            data: img.base64,
+          },
+        })),
+        { type: "text" as const, text: opts.userPrompt },
+      ]
+    : opts.userPrompt;
   const response = await client.beta.messages.parse({
     model: opts.model,
     max_tokens: opts.maxTokens ?? 4096,
     system: opts.systemPrompt,
-    messages: [{ role: "user", content: opts.userPrompt }],
+    messages: [{ role: "user", content: userContent }],
     output_format: betaZodOutputFormat(opts.schema),
   });
   if (response.stop_reason === "refusal") {
@@ -408,7 +447,7 @@ async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
       model: opts.model,
       messages: [
         { role: "system", content: opts.systemPrompt },
-        { role: "user", content: opts.userPrompt },
+        { role: "user", content: openAiUserContent(opts.userPrompt, opts.images) },
       ],
       response_format: {
         type: "json_schema",
@@ -436,12 +475,16 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   ).replace(/\/+$/, "");
   const url =
     `${baseUrl}/models/${encodeURIComponent(opts.model)}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+  const parts: Record<string, unknown>[] = [{ text: opts.userPrompt }];
+  for (const img of opts.images ?? []) {
+    parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+  }
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-      contents: [{ role: "user", parts: [{ text: opts.userPrompt }] }],
+      contents: [{ role: "user", parts }],
       generationConfig: {
         responseMimeType: "application/json",
         responseSchema: toGeminiSchema(opts.schema),
@@ -451,14 +494,15 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   });
   await assertOk(res, "Gemini");
   const body = (await res.json()) as GeminiResponse;
-  const parts = body.candidates?.[0]?.content?.parts ?? [];
-  const text = parts.map((p) => p.text ?? "").join("");
+  const respParts = body.candidates?.[0]?.content?.parts ?? [];
+  const text = respParts.map((p) => p.text ?? "").join("");
   if (!text.trim()) throw new Error("Gemini returned no candidate text");
   return opts.schema.parse(stripNullsForZod(parseJsonLoose(text))) as T;
 }
 
 async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   const baseUrl = (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  const userContent = openAiUserContent(opts.userPrompt, opts.images);
   const structured = async (): Promise<T> => {
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -470,7 +514,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
         model: opts.model,
         messages: [
           { role: "system", content: opts.systemPrompt },
-          { role: "user", content: opts.userPrompt },
+          { role: "user", content: userContent },
         ],
         response_format: {
           type: "json_schema",
@@ -521,7 +565,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
       model: opts.model,
       messages: [
         { role: "system", content: opts.systemPrompt + schemaHint },
-        { role: "user", content: opts.userPrompt },
+        { role: "user", content: userContent },
       ],
       response_format: { type: "json_object" },
     }),
@@ -540,6 +584,10 @@ interface OllamaResponse {
 
 async function callOllama<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   const baseUrl = (process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/+$/, "");
+  const userMessage: Record<string, unknown> = { role: "user", content: opts.userPrompt };
+  if (opts.images?.length) {
+    userMessage.images = opts.images.map((img) => img.base64);
+  }
   const res = await fetch(`${baseUrl}/api/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -549,7 +597,7 @@ async function callOllama<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
       format: toOllamaSchema(opts.schema),
       messages: [
         { role: "system", content: opts.systemPrompt },
-        { role: "user", content: opts.userPrompt },
+        userMessage,
       ],
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

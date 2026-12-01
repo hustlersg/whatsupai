@@ -44,6 +44,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     return NextResponse.json({
       ok: true,
       deleted: 0,
+      mediaDeleted: 0,
       retentionDays: days === 0 ? null : days,
     });
   }
@@ -58,6 +59,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   return NextResponse.json({
     ok: true,
     deleted: outcome.deleted ?? 0,
+    mediaDeleted: outcome.mediaDeleted ?? 0,
     retentionDays: outcome.retentionDays ?? null,
   });
 }

@@ -8,7 +8,9 @@ import {
   upsertConversation,
 } from "@/lib/crm-db";
 import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
+import { resolveLlmTarget } from "@/lib/llm";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
+import { loadVisionAttachments } from "@/lib/vision";
 import { notifyLocalEvent } from "@/lib/local-events";
 import {
   type WaChat,
@@ -124,11 +126,28 @@ export function getTriageWorkerStatus(): TriageWorkerStatus {
 // ---- LLM classification (mock-aware, heuristic fallback) ----
 
 /**
+ * Whether an inbound message should enter the Stage 1/Stage 2 triage pipeline.
+ * Captionless videos (`[video]`) are ignored per PLAN.md; images (even without
+ * captions) and text/captioned messages are triaged.
+ */
+export function isTriageableInbound(message: WaMessage | undefined): boolean {
+  if (!message || message.from_me === 1) return false;
+  if (message.media?.kind === "image") return true;
+  const text = (message.text ?? "").trim();
+  if (!text) return false;
+  if (message.media?.kind === "video" && text === "[video]") return false;
+  return true;
+}
+
+/**
  * Stage 2: triage the target message with the chat's Stage 1 memory notes
- * prepended (`memoryContext`). Mock mode and LLM failures fall back to
- * deterministic heuristics so a card always lands.
+ * prepended (`memoryContext`) and optional Base64 vision attachments (only
+ * when `images_enabled` and the selected draft model supports `vision`).
+ * Mock mode and LLM failures fall back to deterministic heuristics so a card
+ * always lands.
  */
 async function classifyMessage(
+  chatJid: string,
   history: WaMessage[],
   targetMsg: WaMessage,
   memoryContext?: string,
@@ -138,7 +157,21 @@ async function classifyMessage(
     .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
     .join("\n");
   try {
-    return await callTriageLLM(contextText, targetMsg.text ?? "", { memoryContext });
+    const target = resolveLlmTarget("draft");
+    if (target.provider === "mock") return mockTriageResult(targetMsg.text ?? "");
+    const images = await loadVisionAttachments(
+      chatJid,
+      history,
+      targetMsg,
+      target.provider,
+      target.model,
+    );
+    return await callTriageLLM(contextText, targetMsg.text ?? "", {
+      provider: target.provider,
+      model: target.model,
+      memoryContext,
+      images,
+    });
   } catch (error) {
     console.error(
       "[triage-worker] LLM triage failed; falling back to heuristics:",
@@ -201,7 +234,7 @@ async function triagePipeline(
     const memory = await updateChatMemoryStage1(chatJid, stageHistory, targetMsg);
 
     // Stage 2 — memory-aware triage with 2–3 labeled reply options.
-    const result = await classifyMessage(stageHistory, targetMsg, formatMemoryForPrompt(memory));
+    const result = await classifyMessage(chatJid, stageHistory, targetMsg, formatMemoryForPrompt(memory));
 
     const input: InsertTriageInput = {
       id: targetRecordId,
@@ -271,11 +304,12 @@ async function runTriageTask(
       // Our message is stale — something newer exists in this chat.
       const latest = history[history.length - 1];
       if (latest.from_me === 1) return false; // agent already replied
-      if (latest.text?.trim()) {
+      if (isTriageableInbound(latest)) {
         const latestRecordId = `${chatJid}|${latest.id}`;
         if (hasTriageRecord(latestRecordId)) return false;
         return await triagePipeline(chatJid, latest, latestRecordId, history);
       }
+      return false;
     }
 
     return await triagePipeline(chatJid, message, recordId, history);
@@ -315,8 +349,7 @@ export function triageInboundMessage(
   prefetchedHistory?: WaMessage[],
 ): Promise<boolean> {
   if (!isDirectChat(chatJid)) return Promise.resolve(false);
-  if (message.from_me === 1) return Promise.resolve(false);
-  if (!message.text?.trim()) return Promise.resolve(false);
+  if (!isTriageableInbound(message)) return Promise.resolve(false);
 
   const recordId = `${chatJid}|${message.id}`;
   const state = workerState();
@@ -389,7 +422,7 @@ async function runCatchUpScan(): Promise<void> {
                 at: Date.now(),
               });
             }
-          } else if (latest.text?.trim()) {
+          } else if (isTriageableInbound(latest)) {
             await triageInboundMessage(chat.jid, latest, messages);
           }
         } catch (error) {
@@ -507,7 +540,7 @@ async function handleDaemonEvent(payload: {
         return;
       }
 
-      if (!msg.text?.trim()) return;
+      if (!isTriageableInbound(msg)) return;
       if (payload.source === "append") {
         // Backfilled inbound: only triage when it is still the chat's
         // unanswered latest message (an agent reply may already follow it).
@@ -518,7 +551,7 @@ async function handleDaemonEvent(payload: {
           return;
         }
         const latest = messages[messages.length - 1];
-        if (latest && latest.from_me === 0 && latest.text?.trim()) {
+        if (isTriageableInbound(latest)) {
           void triageInboundMessage(msg.chat_jid, latest, messages);
         }
         return;

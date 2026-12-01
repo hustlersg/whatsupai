@@ -15,6 +15,13 @@ export interface WaChat {
   updated_at: number | null;
 }
 
+export interface WaMediaInfo {
+  kind: string;
+  mime: string | null;
+  size_bytes: number | null;
+  available: boolean;
+}
+
 export interface WaMessage {
   chat_jid: string;
   id: string;
@@ -25,6 +32,7 @@ export interface WaMessage {
   status: number;
   timestamp: number;
   raw: string | null;
+  media?: WaMediaInfo | null;
 }
 
 export function backendBaseUrl(): string {
@@ -54,6 +62,37 @@ export async function fetchMessages(chatJid: string, limit = 50): Promise<WaMess
     `/api/chats/${encodeURIComponent(chatJid)}/messages?limit=${limit}`,
   );
   return (await res.json()) as WaMessage[];
+}
+
+const MAX_MEDIA_FETCH_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Fetch downloaded media bytes from the daemon's `/api/media/:chatJid/:messageId`
+ * endpoint. Returns null when missing, expired by retention, or oversized.
+ */
+export async function fetchMediaBytes(
+  chatJid: string,
+  messageId: string,
+  fromMe?: number,
+): Promise<{ buffer: Buffer; mime: string } | null> {
+  if (!isBackendConfigured()) return null;
+  const qs = fromMe === 0 || fromMe === 1 ? `?from_me=${fromMe}` : "";
+  const url = `${backendBaseUrl()}/api/media/${encodeURIComponent(chatJid)}/${encodeURIComponent(messageId)}${qs}`;
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const lenHeader = Number(res.headers.get("content-length") ?? "0");
+    if (lenHeader > MAX_MEDIA_FETCH_BYTES) return null;
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_MEDIA_FETCH_BYTES) return null;
+    const mime = (res.headers.get("content-type") || "image/jpeg").split(";", 1)[0].trim().toLowerCase();
+    return { buffer: Buffer.from(arrayBuf), mime };
+  } catch {
+    return null;
+  }
 }
 
 export class BackendSendError extends Error {}

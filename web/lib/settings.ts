@@ -180,6 +180,7 @@ export function resolveTargetPreview(role: "memory" | "draft"): ResolvedTargetPr
 export interface PruneOutcome {
   ok: boolean;
   deleted?: number;
+  mediaDeleted?: number;
   retentionDays?: number | null;
   error?: string;
 }
@@ -191,10 +192,13 @@ export interface PruneOutcome {
  * unreachable daemon returns `ok: false` with a sanitized error for the
  * caller to surface as `pruneError`.
  */
-export async function pruneDaemonRaw(retentionDays?: number): Promise<PruneOutcome> {
+export async function pruneDaemonRaw(
+  retentionDays?: number,
+  opts?: { persist?: boolean },
+): Promise<PruneOutcome> {
   if (isMockMode()) {
     const days = retentionDays ?? readInstanceSettings().retention_days;
-    return { ok: true, deleted: 0, retentionDays: days === 0 ? null : days };
+    return { ok: true, deleted: 0, mediaDeleted: 0, retentionDays: days === 0 ? null : days };
   }
   if (!isBackendConfigured()) {
     return { ok: false, error: "WhatsApp daemon is not configured (set WA_BACKEND_URL)" };
@@ -204,7 +208,10 @@ export async function pruneDaemonRaw(retentionDays?: number): Promise<PruneOutco
     const res = await fetch(`${backendBaseUrl()}/api/maintenance/prune`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ retentionDays: days === 0 ? "off" : days }),
+      body: JSON.stringify({
+        retentionDays: days === 0 ? "off" : days,
+        persist: Boolean(opts?.persist),
+      }),
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
     });
@@ -212,10 +219,16 @@ export async function pruneDaemonRaw(retentionDays?: number): Promise<PruneOutco
       const body = (await res.text().catch(() => "")).slice(0, 300);
       return { ok: false, error: `daemon prune failed (HTTP ${res.status}): ${body}` };
     }
-    const data = (await res.json()) as { ok?: boolean; deleted?: number; retentionDays?: number | null };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      deleted?: number;
+      mediaDeleted?: number;
+      retentionDays?: number | null;
+    };
     return {
       ok: true,
       deleted: typeof data.deleted === "number" ? data.deleted : 0,
+      mediaDeleted: typeof data.mediaDeleted === "number" ? data.mediaDeleted : 0,
       retentionDays: data.retentionDays ?? null,
     };
   } catch (error) {

@@ -1,0 +1,63 @@
+import { NextResponse } from "next/server";
+import { readInstanceSettings } from "@/lib/settings";
+import { fetchMediaBytes, isBackendConfigured } from "@/lib/wa-daemon";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const SAFE_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
+/**
+ * Safe image preview proxy for the review drawer. Fetches bytes from the
+ * daemon's `/api/media/:chatJid/:messageId` endpoint (never touching daemon
+ * disk paths directly), enforces `images_enabled`, whitelists safe raster
+ * image MIME types (never SVG), and sets `nosniff` + `default-src 'none'`.
+ */
+export async function GET(request: Request): Promise<NextResponse> {
+  const url = new URL(request.url);
+  const chatJid = url.searchParams.get("chat_jid")?.trim() ?? "";
+  const messageId = url.searchParams.get("message_id")?.trim() ?? "";
+  const fromMeParam = url.searchParams.get("from_me");
+
+  if (!chatJid || !messageId) {
+    return NextResponse.json(
+      { error: "bad_request", message: "chat_jid and message_id are required" },
+      { status: 400 },
+    );
+  }
+  if (process.env.TRIAGE_MOCK === "true" || !isBackendConfigured()) {
+    return NextResponse.json({ error: "not_found", message: "Media unavailable" }, { status: 404 });
+  }
+  if (!readInstanceSettings().images_enabled) {
+    return NextResponse.json({ error: "disabled", message: "Image previews are disabled" }, { status: 404 });
+  }
+
+  const fromMe = fromMeParam === "1" ? 1 : fromMeParam === "0" ? 0 : undefined;
+  const media = await fetchMediaBytes(chatJid, messageId, fromMe);
+  if (!media) {
+    return NextResponse.json({ error: "not_found", message: "Media not found or expired" }, { status: 404 });
+  }
+
+  const contentType = SAFE_IMAGE_MIMES.has(media.mime)
+    ? media.mime === "image/jpg"
+      ? "image/jpeg"
+      : media.mime
+    : "application/octet-stream";
+
+  return new NextResponse(new Uint8Array(media.buffer), {
+    status: 200,
+    headers: {
+      "content-type": contentType,
+      "content-length": String(media.buffer.length),
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'",
+      "cache-control": "private, max-age=3600",
+    },
+  });
+}

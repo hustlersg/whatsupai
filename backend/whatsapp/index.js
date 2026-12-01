@@ -7,6 +7,7 @@ import dotenv from 'dotenv'
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
@@ -14,7 +15,7 @@ import makeWASocket, {
 import pino from 'pino'
 import QRCode from 'qrcode'
 
-import { createStore } from './store.js'
+import { createStore, detectMediaInfo } from './store.js'
 import { startServer } from './server.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -30,19 +31,21 @@ if (!process.env.INSTANCE_ENV && !process.env.SHARED_ENV) {
   dotenv.config({ path: path.join(__dirname, '../../.env'), override: false })
 }
 
-// Per-instance state root (auth/, whatsapp.db). Unset keeps the single-instance
-// in-place layout for backward compatibility.
+// Per-instance state root (auth/, whatsapp.db, media/). Unset keeps the
+// single-instance in-place layout for backward compatibility.
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname
 const AUTH_DIR = path.join(DATA_DIR, 'auth')
+const MEDIA_DIR = path.join(DATA_DIR, 'media')
 const DB_PATH = path.join(DATA_DIR, 'whatsapp.db')
 fs.mkdirSync(DATA_DIR, { recursive: true })
 fs.mkdirSync(AUTH_DIR, { recursive: true })
+fs.mkdirSync(MEDIA_DIR, { recursive: true })
 
 const PORT = Number(process.env.PORT || 3001)
 const PHONE_NUMBER = process.env.WA_PHONE_NUMBER // e.g. 6591234567 — pairing code instead of QR
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
-const store = createStore(DB_PATH)
+const store = createStore(DB_PATH, { mediaDir: MEDIA_DIR })
 const events = new EventEmitter()
 const broadcast = (data) => events.emit('broadcast', data)
 
@@ -171,10 +174,46 @@ async function start() {
     broadcast({ type: 'sync', chats: store.listChats(), saved })
   })
 
-  sock.ev.on('messages.upsert', ({ messages, type }) => {
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
     for (const m of messages) {
       const outcome = store.saveMessage(m)
       if (outcome === 'skipped') continue
+
+      const mediaInfo = detectMediaInfo(m.message)
+      if (mediaInfo?.kind === 'video') {
+        // Video bytes are never downloaded per PLAN.md (caption/placeholder only).
+        store.saveSkippedMedia({
+          chat_jid: m.key.remoteJid,
+          message_id: m.key.id,
+          from_me: m.key.fromMe ? 1 : 0,
+          kind: 'video',
+          mime: mediaInfo.mime,
+          created_at: Number(m.messageTimestamp),
+        })
+      } else if (mediaInfo?.kind === 'image' && process.env.IMAGES_ENABLED !== 'false') {
+        try {
+          const buffer = await downloadMediaMessage(
+            m,
+            'buffer',
+            {},
+            { logger, reuploadRequest: sock.updateMediaMessage },
+          )
+          if (Buffer.isBuffer(buffer) && buffer.length > 0) {
+            store.saveMediaFile({
+              chat_jid: m.key.remoteJid,
+              message_id: m.key.id,
+              from_me: m.key.fromMe ? 1 : 0,
+              kind: 'image',
+              mime: mediaInfo.mime,
+              buffer,
+              created_at: Number(m.messageTimestamp),
+            })
+          }
+        } catch (err) {
+          console.error(`Image download failed for ${m.key.remoteJid}/${m.key.id}:`, err.message)
+        }
+      }
+
       const rec = store.getMessage(m.key.remoteJid, m.key.id, m.key.fromMe ? 1 : 0)
       store.saveChatFromMessage(rec)
       // notify = live or offline-delivered new messages; append = history backfill

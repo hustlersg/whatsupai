@@ -117,7 +117,7 @@ async function saveSettings(request: Request): Promise<NextResponse> {
   let prune: PruneOutcome | undefined;
   let pruneError: string | undefined;
   if (patch.retention_days !== undefined) {
-    const outcome = await pruneDaemonRaw(saved.retention_days);
+    const outcome = await pruneDaemonRaw(saved.retention_days, { persist: true });
     if (outcome.ok) prune = outcome;
     else pruneError = outcome.error;
   }

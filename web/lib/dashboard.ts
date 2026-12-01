@@ -119,10 +119,18 @@ export interface ChatSummary {
   kind: "direct" | "group" | "broadcast" | "other";
 }
 
+export interface ThreadMedia {
+  kind: string;
+  mime: string | null;
+  available: boolean;
+  previewUrl: string | null;
+}
+
 export interface ThreadMessage {
   direction: string;
   content: string;
   created_at: string;
+  media?: ThreadMedia | null;
 }
 
 export const URGENCY_LABELS: Record<number, string> = {

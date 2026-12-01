@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   DEFAULT_MODELS,
   generateStructured,
+  type ImageAttachment,
   resolveLlmTarget,
   type LlmProvider,
 } from "@/lib/llm";
@@ -235,6 +236,8 @@ export interface CallTriageOptions {
   model?: string;
   /** Optional per-chat memory notes, prepended to the prompt (Stage 1 output). */
   memoryContext?: string;
+  /** Optional Base64 image attachments (caller gates on model vision support). */
+  images?: ImageAttachment[];
 }
 
 /**
@@ -286,6 +289,7 @@ export async function callTriageLLM(
     userPrompt,
     maxTokens: 8192,
     supportsStructuredOutputs,
+    images: opts?.images,
   });
 
   return {

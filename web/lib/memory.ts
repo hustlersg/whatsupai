@@ -6,6 +6,7 @@ import {
 } from "@/lib/crm-db";
 import { generateStructured, resolveLlmTarget, type LlmProvider } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
+import { loadVisionAttachments } from "@/lib/vision";
 import type { WaMessage } from "@/lib/wa-daemon";
 
 /**
@@ -258,6 +259,15 @@ function structuredOutputsFor(provider: LlmProvider, model: string): boolean | u
  * silently dropped. When there is nothing new at all and a memory already
  * exists, the existing row is returned WITHOUT any LLM call.
  */
+function hasMemoryContent(m: WaMessage | undefined): boolean {
+  if (!m) return false;
+  if (m.media?.kind === "image") return true;
+  const text = (m.text ?? "").trim();
+  if (!text) return false;
+  if (m.media?.kind === "video" && text === "[video]") return false;
+  return true;
+}
+
 export async function updateChatMemoryStage1(
   chatJid: string,
   messages: WaMessage[],
@@ -268,10 +278,10 @@ export async function updateChatMemoryStage1(
   const existing = getChatMemory(chatJid);
   const watermark = existing?.last_message_ts ?? 0;
 
-  let newMessages = messages.filter((m) => (m.text ?? "").trim().length > 0 && m.timestamp > watermark);
+  let newMessages = messages.filter((m) => hasMemoryContent(m) && m.timestamp > watermark);
   if (newMessages.length === 0) {
     const targetUsable =
-      Boolean(targetMsg?.text?.trim()) &&
+      hasMemoryContent(targetMsg) &&
       (!existing || (targetMsg?.timestamp ?? 0) >= watermark);
     if (targetUsable) {
       newMessages = [targetMsg as WaMessage];
@@ -291,6 +301,13 @@ export async function updateChatMemoryStage1(
       `Current chat memory:\n${serializeExistingMemory(existing)}\n\n` +
       `New messages (earliest first):\n${serializeMessages(newMessages)}`;
     try {
+      const images = await loadVisionAttachments(
+        chatJid,
+        newMessages,
+        targetMsg,
+        target.provider,
+        target.model,
+      );
       const parsed = await generateStructured({
         provider: target.provider,
         model: target.model,
@@ -300,6 +317,7 @@ export async function updateChatMemoryStage1(
         userPrompt,
         maxTokens: 2048,
         supportsStructuredOutputs: structuredOutputsFor(target.provider, target.model),
+        images,
       });
       update = {
         summary: parsed.summary.trim(),

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,24 +7,81 @@ import Database from 'better-sqlite3'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024
+
+const MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+
+/** Unwrap Baileys ephemeral / viewOnce / documentWithCaption wrappers. */
+export function unwrapMessageContent(message) {
+  let cur = message
+  for (let i = 0; i < 4 && cur && typeof cur === 'object'; i++) {
+    if (cur.ephemeralMessage?.message) {
+      cur = cur.ephemeralMessage.message
+    } else if (cur.viewOnceMessage?.message) {
+      cur = cur.viewOnceMessage.message
+    } else if (cur.viewOnceMessageV2?.message) {
+      cur = cur.viewOnceMessageV2.message
+    } else if (cur.viewOnceMessageV2Extension?.message) {
+      cur = cur.viewOnceMessageV2Extension.message
+    } else if (cur.documentWithCaptionMessage?.message) {
+      cur = cur.documentWithCaptionMessage.message
+    } else {
+      break
+    }
+  }
+  return cur
+}
+
+/** Detect image or video media in a WAMessageContent proto (null for text/other). */
+export function detectMediaInfo(message) {
+  const inner = unwrapMessageContent(message)
+  if (!inner || typeof inner !== 'object') return null
+  if (inner.imageMessage) {
+    return {
+      kind: 'image',
+      mime: inner.imageMessage.mimetype || 'image/jpeg',
+    }
+  }
+  if (inner.videoMessage || inner.ptvMessage) {
+    const vid = inner.videoMessage || inner.ptvMessage
+    return {
+      kind: 'video',
+      mime: vid.mimetype || 'video/mp4',
+    }
+  }
+  return null
+}
+
 // Extract displayable text from a WAMessageContent proto
 export function extractText(message) {
-  if (!message) return null
+  const inner = unwrapMessageContent(message)
+  if (!inner) return null
+  if (inner.videoMessage || inner.ptvMessage) {
+    const caption = (inner.videoMessage || inner.ptvMessage)?.caption?.trim()
+    return caption ? `[video] ${caption}` : '[video]'
+  }
+  if (inner.imageMessage) {
+    const caption = inner.imageMessage.caption?.trim()
+    return caption || '[image]'
+  }
   return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
-    message.documentMessage?.caption ||
-    message.documentWithCaptionMessage?.message?.documentMessage?.caption ||
-    message.liveLocationMessage?.caption ||
-    message.contactMessage?.displayName ||
-    (message.reactionMessage ? `reacted ${message.reactionMessage.text}` : null) ||
+    inner.conversation ||
+    inner.extendedTextMessage?.text ||
+    inner.documentMessage?.caption ||
+    inner.liveLocationMessage?.caption ||
+    inner.contactMessage?.displayName ||
+    (inner.reactionMessage ? `reacted ${inner.reactionMessage.text}` : null) ||
     null
   )
 }
 
-// Resolve the raw-proto retention setting. Accepts an explicit override
+// Resolve the raw-proto & media retention setting. Accepts an explicit override
 // (integer >= 0, or 'off') or falls back to the RAW_RETENTION_DAYS env var
 // (default 7). '0', 'off', 'manual', and values <= 0 disable auto-pruning.
 // Returns { enabled: true, days: <int> } or { enabled: false, days: null }.
@@ -40,8 +98,21 @@ export function resolveRetention(value) {
   return Number.isInteger(n) && n > 0 ? { enabled: true, days: n } : { enabled: false, days: null }
 }
 
-export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
+function sanitizeSegment(raw) {
+  const cleaned = String(raw ?? '').replace(/[^A-Za-z0-9._@-]/g, '_')
+  if (!cleaned || cleaned === '.' || cleaned === '..') return '_'
+  return cleaned.slice(0, 160)
+}
+
+function extForMime(mime) {
+  const base = String(mime ?? '').split(';', 1)[0].trim().toLowerCase()
+  return MIME_TO_EXT[base] || 'bin'
+}
+
+export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), options = {}) {
   const db = new Database(dbPath)
+  const mediaDir = path.resolve(options.mediaDir || path.join(path.dirname(dbPath), 'media'))
+  fs.mkdirSync(mediaDir, { recursive: true })
 
   // WAL hygiene for a long-lived daemon: readers never block the writer,
   // lock contention backs off instead of throwing, and the -wal file is
@@ -81,6 +152,23 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
       PRIMARY KEY (chat_jid, id, from_me)
     );
     CREATE INDEX IF NOT EXISTS idx_message_raw_ts ON message_raw (timestamp);
+    CREATE TABLE IF NOT EXISTS media (
+      chat_jid TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      from_me INTEGER NOT NULL DEFAULT 0,
+      kind TEXT NOT NULL,
+      mime TEXT,
+      size_bytes INTEGER,
+      sha256 TEXT,
+      rel_path TEXT,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (chat_jid, message_id, from_me)
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_created_at ON media (created_at);
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `)
 
   // One-time migration for legacy DBs: the protobuf JSON used to live inline
@@ -106,6 +194,17 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
     `),
     getRaw: db.prepare('SELECT raw FROM message_raw WHERE chat_jid = ? AND id = ? AND from_me = ?'),
     pruneRawByTs: db.prepare('DELETE FROM message_raw WHERE timestamp < ?'),
+    upsertMedia: db.prepare(`
+      INSERT OR REPLACE INTO media (chat_jid, message_id, from_me, kind, mime, size_bytes, sha256, rel_path, created_at)
+      VALUES (@chat_jid, @message_id, @from_me, @kind, @mime, @size_bytes, @sha256, @rel_path, @created_at)
+    `),
+    getMedia: db.prepare('SELECT * FROM media WHERE chat_jid = ? AND message_id = ? AND from_me = ?'),
+    getMediaAnyFromMe: db.prepare('SELECT * FROM media WHERE chat_jid = ? AND message_id = ? LIMIT 1'),
+    expiredMedia: db.prepare('SELECT chat_jid, message_id, from_me, rel_path FROM media WHERE created_at < ? AND rel_path IS NOT NULL'),
+    clearMediaPath: db.prepare('UPDATE media SET rel_path = NULL WHERE chat_jid = ? AND message_id = ? AND from_me = ?'),
+    countAvailableMedia: db.prepare('SELECT COUNT(*) AS n FROM media WHERE rel_path IS NOT NULL'),
+    getMeta: db.prepare('SELECT value FROM meta WHERE key = ?'),
+    setMeta: db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)'),
     upsertChat: db.prepare(`
       INSERT INTO chats (jid, name, last_message_text, last_message_ts, updated_at)
       VALUES (@jid, @name, @text, @ts, @ts)
@@ -121,19 +220,71 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
     setChatName: db.prepare('UPDATE chats SET name = COALESCE(?, name) WHERE jid = ?'),
     setStatus: db.prepare('UPDATE messages SET status = ? WHERE chat_jid = ? AND id = ? AND from_me = ?'),
     listChats: db.prepare('SELECT * FROM chats ORDER BY COALESCE(updated_at, last_message_ts, 0) DESC'),
-    latestMessages: db.prepare(
-      'SELECT * FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?'
-    ),
-    messagesAfter: db.prepare(
-      'SELECT * FROM messages WHERE chat_jid = ? AND timestamp > ? ORDER BY timestamp ASC, rowid ASC LIMIT 500'
-    ),
-    getMessage: db.prepare('SELECT * FROM messages WHERE chat_jid = ? AND id = ? AND from_me = ?'),
+    latestMessages: db.prepare(`
+      SELECT m.*, md.kind AS media_kind, md.mime AS media_mime, md.size_bytes AS media_size_bytes, md.rel_path AS media_rel_path
+      FROM messages m
+      LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
+      WHERE m.chat_jid = ?
+      ORDER BY m.timestamp DESC, m.rowid DESC
+      LIMIT ?
+    `),
+    messagesAfter: db.prepare(`
+      SELECT m.*, md.kind AS media_kind, md.mime AS media_mime, md.size_bytes AS media_size_bytes, md.rel_path AS media_rel_path
+      FROM messages m
+      LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
+      WHERE m.chat_jid = ? AND m.timestamp > ?
+      ORDER BY m.timestamp ASC, m.rowid ASC
+      LIMIT 500
+    `),
+    getMessage: db.prepare(`
+      SELECT m.*, md.kind AS media_kind, md.mime AS media_mime, md.size_bytes AS media_size_bytes, md.rel_path AS media_rel_path
+      FROM messages m
+      LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
+      WHERE m.chat_jid = ? AND m.id = ? AND m.from_me = ?
+    `),
     countMessages: db.prepare('SELECT COUNT(*) AS n FROM messages'),
     countRaw: db.prepare('SELECT COUNT(*) AS n FROM message_raw'),
   }
 
+  function resolveMediaFilePath(relPath) {
+    if (!relPath || typeof relPath !== 'string') return null
+    const resolved = path.resolve(mediaDir, relPath)
+    if (!resolved.startsWith(mediaDir + path.sep)) return null
+    return resolved
+  }
+
+  function formatMessageRow(row) {
+    if (!row) return row
+    const { media_kind, media_mime, media_size_bytes, media_rel_path, ...rest } = row
+    if (!media_kind) return rest
+    const absPath = resolveMediaFilePath(media_rel_path)
+    const available = Boolean(absPath && fs.existsSync(absPath))
+    return {
+      ...rest,
+      media: {
+        kind: media_kind,
+        mime: media_mime ?? null,
+        size_bytes: media_size_bytes ?? null,
+        available,
+      },
+    }
+  }
+
+  function effectiveRetention(explicitValue) {
+    if (explicitValue !== undefined && explicitValue !== null && explicitValue !== '') {
+      return resolveRetention(explicitValue)
+    }
+    const persisted = stmts.getMeta.get('retention_days')?.value
+    if (persisted !== undefined) {
+      return resolveRetention(persisted)
+    }
+    return resolveRetention(undefined)
+  }
+
   const store = {
     db,
+    mediaDir,
+    resolveMediaFilePath,
 
     // Store one WAMessage. Returns 'new' | 'replaced' | 'skipped'.
     saveMessage(m) {
@@ -153,7 +304,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
         timestamp: Number(m.messageTimestamp),
         raw: null,
       }
-      const existed = !!store.getMessage(rec.chat_jid, rec.id, rec.from_me)
+      const existed = !!stmts.getMessage.get(rec.chat_jid, rec.id, rec.from_me)
       stmts.insertMessage.run(rec)
       stmts.upsertRaw.run({
         chat_jid: rec.chat_jid,
@@ -180,8 +331,63 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
       }
     },
 
+    saveMediaFile({ chat_jid, message_id, from_me = 0, kind = 'image', mime = 'image/jpeg', buffer, created_at }) {
+      if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+        throw new Error('media buffer is empty')
+      }
+      if (buffer.length > MAX_IMAGE_BYTES) {
+        throw new Error(`media exceeds ${MAX_IMAGE_BYTES} byte limit (${buffer.length} bytes)`)
+      }
+      const safeChat = sanitizeSegment(chat_jid)
+      const safeId = sanitizeSegment(message_id)
+      const ext = extForMime(mime)
+      const relPath = path.join(safeChat, `${safeId}.${ext}`)
+      const absPath = resolveMediaFilePath(relPath)
+      if (!absPath) throw new Error('invalid media path')
+
+      fs.mkdirSync(path.dirname(absPath), { recursive: true })
+      fs.writeFileSync(absPath, buffer)
+      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex')
+      const ts = Number(created_at) || Math.floor(Date.now() / 1000)
+
+      stmts.upsertMedia.run({
+        chat_jid,
+        message_id,
+        from_me: from_me ? 1 : 0,
+        kind,
+        mime,
+        size_bytes: buffer.length,
+        sha256,
+        rel_path: relPath,
+        created_at: ts,
+      })
+      return stmts.getMedia.get(chat_jid, message_id, from_me ? 1 : 0)
+    },
+
+    saveSkippedMedia({ chat_jid, message_id, from_me = 0, kind = 'video', mime = null, created_at }) {
+      const ts = Number(created_at) || Math.floor(Date.now() / 1000)
+      stmts.upsertMedia.run({
+        chat_jid,
+        message_id,
+        from_me: from_me ? 1 : 0,
+        kind,
+        mime,
+        size_bytes: 0,
+        sha256: null,
+        rel_path: null,
+        created_at: ts,
+      })
+    },
+
+    getMediaRecord(chatJid, messageId, fromMe) {
+      if (fromMe === 0 || fromMe === 1 || fromMe === '0' || fromMe === '1') {
+        return stmts.getMedia.get(chatJid, messageId, Number(fromMe)) ?? null
+      }
+      return stmts.getMediaAnyFromMe.get(chatJid, messageId) ?? null
+    },
+
     getMessage(chatJid, id, fromMe) {
-      return stmts.getMessage.get(chatJid, id, fromMe ? 1 : 0)
+      return formatMessageRow(stmts.getMessage.get(chatJid, id, fromMe ? 1 : 0))
     },
 
     setChatName(name, jid) {
@@ -219,10 +425,10 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
 
     getMessages(chatJid, { after, limit = 50 } = {}) {
       if (after) {
-        return stmts.messagesAfter.all(chatJid, after)
+        return stmts.messagesAfter.all(chatJid, after).map(formatMessageRow)
       }
       const rows = stmts.latestMessages.all(chatJid, limit)
-      return rows.reverse()
+      return rows.reverse().map(formatMessageRow)
     },
 
     // For Baileys's getMessage retry hook: returns the stored proto content,
@@ -239,26 +445,47 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
       }
     },
 
-    // Delete message_raw protobufs older than the retention window, then
-    // checkpoint/truncate the WAL and optimize. Pass an explicit integer (days)
-    // or 'off'; with no argument the RAW_RETENTION_DAYS env setting applies.
-    // Returns { deleted, retentionDays } (retentionDays is null when pruning
-    // is disabled).
-    pruneRaw(retentionDays) {
-      const { enabled, days } = resolveRetention(retentionDays)
+    // Delete message_raw protobufs and downloaded media files older than the
+    // retention window, then checkpoint/truncate the WAL and optimize.
+    // Pass an explicit integer (days) or 'off'; with no argument the persisted
+    // meta setting or RAW_RETENTION_DAYS env setting applies.
+    pruneRaw(retentionDays, { persist = false } = {}) {
+      const resolved = effectiveRetention(retentionDays)
+      if (persist && retentionDays !== undefined && retentionDays !== null && retentionDays !== '') {
+        stmts.setMeta.run('retention_days', resolved.enabled ? String(resolved.days) : 'off')
+      }
+      const { enabled, days } = resolved
       let deleted = 0
+      let mediaDeleted = 0
       if (enabled) {
         const cutoff = Math.floor(Date.now() / 1000) - days * 86400
         deleted = stmts.pruneRawByTs.run(cutoff).changes
+        const expired = stmts.expiredMedia.all(cutoff)
+        for (const row of expired) {
+          const absPath = resolveMediaFilePath(row.rel_path)
+          if (absPath) {
+            try {
+              fs.rmSync(absPath, { force: true })
+              const parent = path.dirname(absPath)
+              if (parent !== mediaDir && fs.existsSync(parent) && fs.readdirSync(parent).length === 0) {
+                fs.rmdirSync(parent)
+              }
+            } catch {
+              // Best-effort unlink; still clear rel_path so DB stays consistent.
+            }
+          }
+          stmts.clearMediaPath.run(row.chat_jid, row.message_id, row.from_me)
+          mediaDeleted += 1
+        }
       }
       db.pragma('wal_checkpoint(TRUNCATE)')
       db.pragma('optimize')
-      return { deleted, retentionDays: enabled ? days : null }
+      return { deleted, mediaDeleted, retentionDays: enabled ? days : null }
     },
 
-    // Effective RAW_RETENTION_DAYS value for /api/status (days, or null = off).
+    // Effective retention value for /api/status (days, or null = off).
     rawRetentionDays() {
-      return resolveRetention(undefined).days
+      return effectiveRetention(undefined).days
     },
 
     // Safe live backup: checkpoint + truncate the WAL, then stream a
@@ -275,6 +502,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
         chats: store.listChats().length,
         messages: stmts.countMessages.get().n,
         raw: stmts.countRaw.get().n,
+        media: stmts.countAvailableMedia.get().n,
       }
     },
   }

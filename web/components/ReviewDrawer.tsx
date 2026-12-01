@@ -244,6 +244,29 @@ export default function ReviewDrawer({
                         : "bg-emerald-600 border-emerald-600 text-white ml-auto"
                     }`}
                   >
+                    {m.media?.kind === "image" && m.media.previewUrl && (
+                      <a
+                        href={m.media.previewUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block mb-1.5"
+                      >
+                        <img
+                          src={m.media.previewUrl}
+                          alt="WhatsApp image attachment"
+                          className="max-h-56 w-auto rounded-md border border-slate-200/70 object-contain bg-slate-50"
+                        />
+                      </a>
+                    )}
+                    {m.media?.kind === "image" && !m.media.previewUrl && (
+                      <p
+                        className={`text-[11px] italic mb-1 ${
+                          m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
+                        }`}
+                      >
+                        {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
+                      </p>
+                    )}
                     <p className="whitespace-pre-wrap">{m.content}</p>
                     <p
                       className={`text-[10px] mt-1 ${

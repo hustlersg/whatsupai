@@ -28,8 +28,10 @@ import {
   upsertConversation,
 } from "@/lib/crm-db";
 import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
+import { readInstanceSettings } from "@/lib/settings";
 import {
   ensureTriageWorkerStarted,
+  isTriageableInbound,
   triageInboundMessage,
 } from "@/lib/triage-worker";
 import {
@@ -231,7 +233,7 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
           at: Date.now(),
         });
       }
-    } else if (latest.text?.trim()) {
+    } else if (isTriageableInbound(latest)) {
       // Persisted guard lives inside the worker: already-triaged messages are
       // never re-classified (dismissal sticks forever).
       await triageInboundMessage(chat.jid, latest, messages);
@@ -275,11 +277,31 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
   const chats = await fetchChats();
   if (!chats.some((c) => c.jid === chatJid)) return null;
   const messages = await fetchMessages(chatJid, 100);
-  return messages.map((m) => ({
-    direction: m.from_me === 1 ? "outbound" : "inbound",
-    content: m.text ?? "(media message — text not available)",
-    created_at: new Date(m.timestamp * 1000).toISOString(),
-  }));
+  let imagesEnabled = true;
+  try {
+    imagesEnabled = readInstanceSettings().images_enabled;
+  } catch {
+    imagesEnabled = true;
+  }
+  return messages.map((m) => {
+    const media = m.media
+      ? {
+          kind: m.media.kind,
+          mime: m.media.mime,
+          available: m.media.available,
+          previewUrl:
+            imagesEnabled && m.media.kind === "image" && m.media.available
+              ? `/api/media?chat_jid=${encodeURIComponent(chatJid)}&message_id=${encodeURIComponent(m.id)}&from_me=${m.from_me}`
+              : null,
+        }
+      : null;
+    return {
+      direction: m.from_me === 1 ? "outbound" : "inbound",
+      content: m.text ?? "(media message — text not available)",
+      created_at: new Date(m.timestamp * 1000).toISOString(),
+      media,
+    };
+  });
 }
 
 /** Stage 1 mini-memory for one conversation; null when the chat has none yet. */
