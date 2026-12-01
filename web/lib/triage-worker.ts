@@ -554,8 +554,27 @@ interface DaemonEvent {
  */
 function readEventStream(signal: AbortSignal | null): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
     const url = new URL(`${backendBaseUrl()}/api/events`);
-    const request = http.request(
+    let settled = false;
+    let request: http.ClientRequest;
+    const cleanupAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      cleanupAbort();
+      request?.destroy();
+      workerState().loop.streamOpen = false;
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    request = http.request(
       {
         hostname: url.hostname,
         port: url.port || (url.protocol === "https:" ? 443 : 80),
@@ -565,6 +584,7 @@ function readEventStream(signal: AbortSignal | null): Promise<void> {
       },
       (res) => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          cleanupAbort();
           res.resume();
           reject(new Error(`events stream unavailable (HTTP ${res.statusCode ?? "none"})`));
           return;
@@ -594,12 +614,15 @@ function readEventStream(signal: AbortSignal | null): Promise<void> {
             );
           }
         };
+
         res.on("data", feed);
         res.on("error", (error) => {
+          cleanupAbort();
           workerState().loop.streamOpen = false;
           reject(error);
         });
         res.on("end", () => {
+          cleanupAbort();
           workerState().loop.streamOpen = false;
           // Resolve only after every queued handler has settled, so a burst
           // of events that arrived just before the close is fully processed.
@@ -611,18 +634,10 @@ function readEventStream(signal: AbortSignal | null): Promise<void> {
       },
     );
     request.on("error", (error) => {
+      cleanupAbort();
       workerState().loop.streamOpen = false;
       reject(error);
     });
-    signal?.addEventListener(
-      "abort",
-      () => {
-        request.destroy();
-        workerState().loop.streamOpen = false;
-        resolve();
-      },
-      { once: true },
-    );
     request.end();
   });
 }

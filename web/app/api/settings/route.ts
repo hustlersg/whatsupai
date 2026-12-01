@@ -85,6 +85,10 @@ export async function GET(): Promise<NextResponse> {
       mock: process.env.TRIAGE_MOCK === "true",
       daemonConfigured: isBackendConfigured(),
     },
+    instance: {
+      slug: process.env.INSTANCE_SLUG?.trim() || null,
+      name: process.env.INSTANCE_NAME?.trim() || null,
+    },
   });
 }
 

@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build the dual-mode macOS WhatsUpAI.app bundle into dist/WhatsUpAI.app.
+# Read-only runtime code lives inside Contents/Resources/runtime/; all mutable
+# state (auth/, whatsapp.db, crm.db, media/, shared.env, launcher.json) lives
+# strictly in ~/Library/Application Support/WhatsUpAI/.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WEB_DIR="$ROOT_DIR/web"
+DAEMON_DIR="$ROOT_DIR/backend/whatsapp"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/WhatsUpAI.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+RUNTIME_DIR="$RESOURCES_DIR/runtime"
+
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/whatsupai-app-build.XXXXXX")"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+echo "==> 1/5 Building Next.js standalone bundle..."
+(cd "$WEB_DIR" && npm run build)
+
+STANDALONE_DIR="$WEB_DIR/.next/standalone"
+if [[ ! -f "$STANDALONE_DIR/server.js" ]]; then
+  echo "ERROR: Expected $STANDALONE_DIR/server.js (check output: 'standalone' in web/next.config.ts)" >&2
+  exit 1
+fi
+
+echo "==> 2/5 Staging WhatsUpAI.app bundle structure..."
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RUNTIME_DIR/web/.next" "$RUNTIME_DIR/backend/whatsapp"
+
+# Copy Next.js standalone server + static assets (never copy .env* or .data/).
+rsync -a --delete \
+  --exclude='.env*' \
+  --exclude='.data' \
+  "$STANDALONE_DIR/" "$RUNTIME_DIR/web/"
+mkdir -p "$RUNTIME_DIR/web/.next/static"
+rsync -a --delete "$WEB_DIR/.next/static/" "$RUNTIME_DIR/web/.next/static/"
+if [[ -d "$WEB_DIR/public" ]]; then
+  rsync -a --delete "$WEB_DIR/public/" "$RUNTIME_DIR/web/public/"
+fi
+
+# Copy WhatsApp daemon (read-only code + node_modules; never copy auth/, *.db*, .env*, media/).
+rsync -a --delete \
+  --exclude='auth' \
+  --exclude='media' \
+  --exclude='*.db' \
+  --exclude='*.db-*' \
+  --exclude='.env*' \
+  "$DAEMON_DIR/" "$RUNTIME_DIR/backend/whatsapp/"
+
+cp "$ROOT_DIR/.env.example" "$RUNTIME_DIR/shared.env.example"
+
+echo "==> 3/5 Generating Info.plist and AppIcon.icns..."
+cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>WhatsUpAI</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.whatsupai.launcher</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>WhatsUpAI</string>
+  <key>CFBundleDisplayName</key>
+  <string>WhatsUpAI</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
+# Render crisp icon PNGs via CoreGraphics and pack AppIcon.icns directly
+# (avoids sips/iconutil writing to Darwin user temp dirs outside sandbox).
+ICON_SWIFT="$BUILD_TMP/make_icon.swift"
+cat > "$ICON_SWIFT" <<'SWIFT'
+import Cocoa
+
+func renderPNG(px: Int) -> Data {
+  let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+  )!
+  rep.size = NSSize(width: px, height: px)
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+  let s = CGFloat(px)
+  let pad = s * 0.047
+  let rect = NSRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
+  let path = NSBezierPath(roundedRect: rect, xRadius: s * 0.205, yRadius: s * 0.205)
+  let grad = NSGradient(
+    starting: NSColor(calibratedRed: 0.02, green: 0.59, blue: 0.41, alpha: 1.0),
+    ending: NSColor(calibratedRed: 0.18, green: 0.83, blue: 0.75, alpha: 1.0)
+  )!
+  grad.draw(in: path, angle: 45)
+  let attrs: [NSAttributedString.Key: Any] = [
+    .font: NSFont.systemFont(ofSize: s * 0.55, weight: .bold),
+    .foregroundColor: NSColor.white,
+  ]
+  let str = NSAttributedString(string: "W", attributes: attrs)
+  let strSize = str.size()
+  str.draw(at: NSPoint(x: (s - strSize.width) / 2, y: (s - strSize.height) / 2 - s * 0.01))
+  NSGraphicsContext.restoreGraphicsState()
+  return rep.representation(using: .png, properties: [:])!
+}
+
+func appendBE32(_ data: inout Data, _ value: UInt32) {
+  var be = value.bigEndian
+  withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+}
+
+let chunks: [(String, Int)] = [
+  ("icp4", 16),
+  ("icp5", 32),
+  ("ic11", 32),
+  ("icp6", 64),
+  ("ic12", 64),
+  ("ic07", 128),
+  ("ic13", 256),
+  ("ic08", 256),
+  ("ic14", 512),
+  ("ic09", 512),
+  ("ic10", 1024),
+]
+
+var body = Data()
+for (tag, px) in chunks {
+  let png = renderPNG(px: px)
+  body.append(tag.data(using: .ascii)!)
+  appendBE32(&body, UInt32(8 + png.count))
+  body.append(png)
+}
+
+var icns = Data("icns".data(using: .ascii)!)
+appendBE32(&icns, UInt32(8 + body.count))
+icns.append(body)
+try icns.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+SWIFT
+
+swiftc -module-cache-path "$BUILD_TMP/swift-cache" -framework Cocoa "$ICON_SWIFT" -o "$BUILD_TMP/make_icon"
+"$BUILD_TMP/make_icon" "$RESOURCES_DIR/AppIcon.icns"
+
+echo "==> 4/5 Compiling native Swift launcher..."
+swiftc \
+  -O \
+  -module-cache-path "$BUILD_TMP/swift-cache" \
+  -framework Cocoa \
+  "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+  -o "$MACOS_DIR/WhatsUpAI"
+
+echo "==> 5/5 Ad-hoc signing WhatsUpAI.app..."
+codesign --force --sign - --deep "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+echo "Built: $APP_DIR"

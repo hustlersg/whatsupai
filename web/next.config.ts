@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // `after()` needs the Node.js runtime; nothing exotic beyond that.
+  // Standalone bundle for shared-code multi-instance Linux systemd + macOS .app preview.
+  output: "standalone",
   experimental: {},
 };
 

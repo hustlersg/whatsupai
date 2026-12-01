@@ -19,6 +19,7 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("kanban");
   const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
+  const [instanceLabel, setInstanceLabel] = useState<string | null>(null);
   const refresh = useCallback(async () => {
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
@@ -39,6 +40,16 @@ export default function DashboardPage() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    fetch("/api/health", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { instance?: { name?: string | null; slug?: string | null } } | null) => {
+        const label = body?.instance?.name || body?.instance?.slug || null;
+        if (label) setInstanceLabel(label);
+      })
+      .catch(() => {});
+  }, []);
 
   // Live updates via SSE relay; EventSource auto-reconnects on drop.
   useEffect(() => {
@@ -72,7 +83,7 @@ export default function DashboardPage() {
             <span className="font-bold text-base tracking-tight text-slate-900 flex items-center gap-1.5">
               WhatsUpAI
               <span className="text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider">
-                MVP
+                {instanceLabel ?? "MVP"}
               </span>
             </span>
             <p className="text-xs text-slate-500 font-medium hidden sm:block">
