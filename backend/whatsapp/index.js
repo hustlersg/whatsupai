@@ -19,15 +19,30 @@ import { startServer } from './server.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-// Reuse the repo-root .env so secrets live in one place
-dotenv.config({ path: path.join(__dirname, '../../.env') })
+// Env precedence (override: false — dotenv never clobbers an already-set
+// process.env value, e.g. a systemd EnvironmentFile):
+//   real process.env > INSTANCE_ENV > SHARED_ENV > repo-root .env
+// INSTANCE_ENV (per-number settings) is loaded first so it wins over
+// SHARED_ENV (shared API keys/model defaults) loaded second.
+if (process.env.INSTANCE_ENV) dotenv.config({ path: process.env.INSTANCE_ENV, override: false })
+if (process.env.SHARED_ENV) dotenv.config({ path: process.env.SHARED_ENV, override: false })
+if (!process.env.INSTANCE_ENV && !process.env.SHARED_ENV) {
+  dotenv.config({ path: path.join(__dirname, '../../.env'), override: false })
+}
 
-const AUTH_DIR = path.join(__dirname, 'auth')
+// Per-instance state root (auth/, whatsapp.db). Unset keeps the single-instance
+// in-place layout for backward compatibility.
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname
+const AUTH_DIR = path.join(DATA_DIR, 'auth')
+const DB_PATH = path.join(DATA_DIR, 'whatsapp.db')
+fs.mkdirSync(DATA_DIR, { recursive: true })
+fs.mkdirSync(AUTH_DIR, { recursive: true })
+
 const PORT = Number(process.env.PORT || 3001)
 const PHONE_NUMBER = process.env.WA_PHONE_NUMBER // e.g. 6591234567 — pairing code instead of QR
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' })
-const store = createStore()
+const store = createStore(DB_PATH)
 const events = new EventEmitter()
 const broadcast = (data) => events.emit('broadcast', data)
 
@@ -40,6 +55,8 @@ function getStatus() {
     status: connectionState,
     user: sock?.user?.id || null,
     qr: connectionState === 'waiting_for_link' ? currentQrDataUrl : null,
+    dataDir: DATA_DIR,
+    rawRetentionDays: store.rawRetentionDays(),
     ...store.stats(),
   }
 }
@@ -182,11 +199,26 @@ async function start() {
   })
 }
 
-if (!fs.existsSync(AUTH_DIR)) {
-  fs.mkdirSync(AUTH_DIR, { recursive: true })
-}
-
 startServer({ port: PORT, store, events, sendText, getStatus })
+
+// Raw-proto retention: prune once at startup (if enabled), then every 6 hours.
+// .unref() so the timer never blocks a clean exit.
+const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000
+try {
+  const r = store.pruneRaw()
+  if (r.deleted > 0) console.log(`Raw retention prune: removed ${r.deleted} rows (retention ${r.retentionDays}d)`)
+} catch (err) {
+  console.error('Startup prune failed:', err.message)
+}
+const pruneTimer = setInterval(() => {
+  try {
+    store.pruneRaw()
+  } catch (err) {
+    console.error('Prune failed:', err.message)
+  }
+}, PRUNE_INTERVAL_MS)
+pruneTimer.unref()
+
 start().catch((err) => {
   console.error('Fatal:', err)
   process.exit(1)

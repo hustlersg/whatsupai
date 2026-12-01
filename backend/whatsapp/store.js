@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -22,9 +23,33 @@ export function extractText(message) {
   )
 }
 
+// Resolve the raw-proto retention setting. Accepts an explicit override
+// (integer >= 0, or 'off') or falls back to the RAW_RETENTION_DAYS env var
+// (default 7). '0', 'off', 'manual', and values <= 0 disable auto-pruning.
+// Returns { enabled: true, days: <int> } or { enabled: false, days: null }.
+export function resolveRetention(value) {
+  let v = value
+  if (v === undefined || v === null || v === '') v = process.env.RAW_RETENTION_DAYS
+  if (v === undefined || v === null || v === '') return { enabled: true, days: 7 }
+  if (typeof v === 'number') {
+    return Number.isInteger(v) && v > 0 ? { enabled: true, days: v } : { enabled: false, days: null }
+  }
+  const s = String(v).trim().toLowerCase()
+  if (s === 'off' || s === 'manual') return { enabled: false, days: null }
+  const n = Number(s)
+  return Number.isInteger(n) && n > 0 ? { enabled: true, days: n } : { enabled: false, days: null }
+}
+
 export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
   const db = new Database(dbPath)
+
+  // WAL hygiene for a long-lived daemon: readers never block the writer,
+  // lock contention backs off instead of throwing, and the -wal file is
+  // auto-checkpointed and size-capped.
   db.pragma('journal_mode = WAL')
+  db.pragma('busy_timeout = 5000')
+  db.pragma('wal_autocheckpoint = 1000')
+  db.pragma('journal_size_limit = 67108864')
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS chats (
@@ -47,13 +72,40 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
       PRIMARY KEY (chat_jid, id, from_me)
     );
     CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_jid, timestamp);
+    CREATE TABLE IF NOT EXISTS message_raw (
+      chat_jid TEXT NOT NULL,
+      id TEXT NOT NULL,
+      from_me INTEGER NOT NULL,
+      raw TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      PRIMARY KEY (chat_jid, id, from_me)
+    );
+    CREATE INDEX IF NOT EXISTS idx_message_raw_ts ON message_raw (timestamp);
   `)
+
+  // One-time migration for legacy DBs: the protobuf JSON used to live inline
+  // in messages.raw — copy it into the prunable message_raw side table.
+  const legacyRawCount = db.prepare('SELECT COUNT(*) AS n FROM messages WHERE raw IS NOT NULL').get().n
+  if (legacyRawCount > 0) {
+    db.exec(`
+      INSERT OR IGNORE INTO message_raw (chat_jid, id, from_me, raw, timestamp)
+      SELECT chat_jid, id, from_me, raw, timestamp FROM messages WHERE raw IS NOT NULL;
+      UPDATE messages SET raw = NULL WHERE raw IS NOT NULL;
+    `)
+    console.log(`Migrated ${legacyRawCount} legacy message rows: protobuf raw moved from messages to message_raw`)
+  }
 
   const stmts = {
     insertMessage: db.prepare(`
       INSERT OR REPLACE INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw)
       VALUES (@chat_jid, @id, @from_me, @sender_jid, @push_name, @text, @status, @timestamp, @raw)
     `),
+    upsertRaw: db.prepare(`
+      INSERT OR REPLACE INTO message_raw (chat_jid, id, from_me, raw, timestamp)
+      VALUES (@chat_jid, @id, @from_me, @raw, @timestamp)
+    `),
+    getRaw: db.prepare('SELECT raw FROM message_raw WHERE chat_jid = ? AND id = ? AND from_me = ?'),
+    pruneRawByTs: db.prepare('DELETE FROM message_raw WHERE timestamp < ?'),
     upsertChat: db.prepare(`
       INSERT INTO chats (jid, name, last_message_text, last_message_ts, updated_at)
       VALUES (@jid, @name, @text, @ts, @ts)
@@ -77,6 +129,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
     ),
     getMessage: db.prepare('SELECT * FROM messages WHERE chat_jid = ? AND id = ? AND from_me = ?'),
     countMessages: db.prepare('SELECT COUNT(*) AS n FROM messages'),
+    countRaw: db.prepare('SELECT COUNT(*) AS n FROM message_raw'),
   }
 
   const store = {
@@ -86,6 +139,9 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
     saveMessage(m) {
       if (!m?.key?.remoteJid || !m?.message) return 'skipped'
       if (m.message.protocolMessage || m.message.senderKeyDistributionMessage) return 'skipped'
+      const raw = JSON.stringify(m.message)
+      // messages.raw stays null: the protobuf JSON lives in message_raw so it
+      // can be pruned by retention without touching retained chat history.
       const rec = {
         chat_jid: m.key.remoteJid,
         id: m.key.id,
@@ -95,16 +151,33 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
         text: extractText(m.message),
         status: m.status ?? 0,
         timestamp: Number(m.messageTimestamp),
-        raw: JSON.stringify(m.message),
+        raw: null,
       }
       const existed = !!store.getMessage(rec.chat_jid, rec.id, rec.from_me)
       stmts.insertMessage.run(rec)
+      stmts.upsertRaw.run({
+        chat_jid: rec.chat_jid,
+        id: rec.id,
+        from_me: rec.from_me,
+        raw,
+        timestamp: rec.timestamp,
+      })
       return existed ? 'replaced' : 'new'
     },
 
     // Insert an already-built record (used for outgoing messages we send ourselves)
     saveMessageFromRecord(rec) {
-      stmts.insertMessage.run(rec)
+      const raw = rec.raw ?? null
+      stmts.insertMessage.run({ ...rec, raw: null })
+      if (raw != null) {
+        stmts.upsertRaw.run({
+          chat_jid: rec.chat_jid,
+          id: rec.id,
+          from_me: rec.from_me,
+          raw,
+          timestamp: rec.timestamp,
+        })
+      }
     },
 
     getMessage(chatJid, id, fromMe) {
@@ -152,14 +225,57 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db')) {
       return rows.reverse()
     },
 
-    // For Baileys's getMessage retry hook: returns the stored proto content
+    // For Baileys's getMessage retry hook: returns the stored proto content,
+    // preferring the prunable message_raw side table over legacy messages.raw.
     getMessageContent(chatJid, id, fromMe) {
-      const row = stmts.getMessage.get(chatJid, id, fromMe ? 1 : 0)
-      return row?.raw ? JSON.parse(row.raw) : { conversation: '' }
+      const normalized = fromMe ? 1 : 0
+      let raw = stmts.getRaw.get(chatJid, id, normalized)?.raw ?? null
+      if (raw == null) raw = stmts.getMessage.get(chatJid, id, normalized)?.raw ?? null
+      if (!raw) return { conversation: '' }
+      try {
+        return JSON.parse(raw)
+      } catch {
+        return { conversation: '' }
+      }
+    },
+
+    // Delete message_raw protobufs older than the retention window, then
+    // checkpoint/truncate the WAL and optimize. Pass an explicit integer (days)
+    // or 'off'; with no argument the RAW_RETENTION_DAYS env setting applies.
+    // Returns { deleted, retentionDays } (retentionDays is null when pruning
+    // is disabled).
+    pruneRaw(retentionDays) {
+      const { enabled, days } = resolveRetention(retentionDays)
+      let deleted = 0
+      if (enabled) {
+        const cutoff = Math.floor(Date.now() / 1000) - days * 86400
+        deleted = stmts.pruneRawByTs.run(cutoff).changes
+      }
+      db.pragma('wal_checkpoint(TRUNCATE)')
+      db.pragma('optimize')
+      return { deleted, retentionDays: enabled ? days : null }
+    },
+
+    // Effective RAW_RETENTION_DAYS value for /api/status (days, or null = off).
+    rawRetentionDays() {
+      return resolveRetention(undefined).days
+    },
+
+    // Safe live backup: checkpoint + truncate the WAL, then stream a
+    // consistent snapshot to destPath without blocking the daemon.
+    async backupTo(destPath) {
+      if (fs.existsSync(destPath)) fs.rmSync(destPath)
+      db.pragma('wal_checkpoint(TRUNCATE)')
+      await db.backup(destPath)
+      return destPath
     },
 
     stats() {
-      return { chats: store.listChats().length, messages: stmts.countMessages.get().n }
+      return {
+        chats: store.listChats().length,
+        messages: stmts.countMessages.get().n,
+        raw: stmts.countRaw.get().n,
+      }
     },
   }
 

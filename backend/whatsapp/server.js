@@ -7,6 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export function startServer({ port, store, events, sendText, getStatus }) {
   const clients = new Set()
+  // Loopback only by default — the daemon is never proxied through Caddy.
+  const host = process.env.HOST || '127.0.0.1'
 
   events.on('broadcast', (data) => {
     const payload = `data: ${JSON.stringify(data)}\n\n`
@@ -48,6 +50,30 @@ export function startServer({ port, store, events, sendText, getStatus }) {
       if (pathname === '/api/status') return json(res, 200, getStatus())
       if (pathname === '/api/chats') return json(res, 200, store.listChats())
 
+      if (pathname === '/api/maintenance/prune') {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        let body = ''
+        for await (const chunk of req) body += chunk
+        let retentionDays
+        if (body.trim()) {
+          let parsed
+          try {
+            parsed = JSON.parse(body)
+          } catch {
+            return json(res, 400, { error: 'invalid JSON body' })
+          }
+          retentionDays = parsed?.retentionDays
+        }
+        if (retentionDays !== undefined) {
+          const valid =
+            (typeof retentionDays === 'number' && Number.isInteger(retentionDays) && retentionDays >= 0) ||
+            retentionDays === 'off'
+          if (!valid) return json(res, 400, { error: 'retentionDays must be an integer >= 0 or "off"' })
+        }
+        const result = store.pruneRaw(retentionDays)
+        return json(res, 200, { ok: true, ...result })
+      }
+
       const chatMatch = pathname.match(/^\/api\/chats\/(.+?)\/(messages|send)$/)
       if (chatMatch) {
         const jid = decodeURIComponent(chatMatch[1])
@@ -83,8 +109,8 @@ export function startServer({ port, store, events, sendText, getStatus }) {
     }
   })
 
-  server.listen(port, () => {
-    console.log(`UI + API ready: http://localhost:${port}`)
+  server.listen(port, host, () => {
+    console.log(`UI + API ready: http://${host}:${port}`)
   })
 
   return server
