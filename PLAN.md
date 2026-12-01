@@ -1,68 +1,107 @@
-# PLAN.md — Tap-to-Chat WhatsApp Triage CRM (MVP)
+# PLAN.md — WhatsUpAI Multi-Instance WhatsApp AI Triage & Reply System
 
 ## Problem / Objective
 
-High-touch individual sellers (real estate agents) lose deals to slow, manual WhatsApp handling. We are building a lightweight, software-first "Tap-to-Chat" customer triage system: digital business cards (NFC/QR → `wa.me` deep link with a contextual referral token) feed an AI triage pipeline that classifies, scores, summarizes, and drafts replies — while a human agent always reviews and clicks "Approve & Send" from a web dashboard.
+Managing multiple WhatsApp numbers for a small team creates slow, manual reading and reply bottlenecks. WhatsUpAI connects 2–5 separate WhatsApp numbers on an always-on Linux host (Ubuntu/Debian x64, Node 22+, `systemd`), maintains a rolling per-chat mini-memory, classifies inbound messages, and proposes **2–3 clickable, editable reply options** in a web dashboard—while a human always reviews and clicks **Approve & Send**.
 
-Hard constraints: **strictly human-in-the-loop** (the AI never auto-replies); **$0/month infrastructure** (Vercel Hobby, Supabase Free, GitHub Actions, an existing 24/7 home Ubuntu server); **no Meta WhatsApp Cloud API**, **no paid bridges** (Twilio/Whapi), **no Docker**, **no Meta developer app**.
+Hard constraints: **strictly human-in-the-loop** (the AI never auto-replies); **$0/month infrastructure** (self-hosted Linux + Caddy + SQLite, optional local Ollama, optional future Supabase Free/Vercel Hobby); **no Meta WhatsApp Cloud API**, **no paid bridges** (Twilio/Whapi), **no Docker**, **no Meta developer app**.
+
+---
 
 ## Approach & Implementation Decisions
 
-### Decoupled tiers
-- **Tier 1 — Home Ubuntu daemon (Module 2, KIV):** Node.js + `@whiskeysockets/baileys` (Multi-Device QR link) under native `systemd` (`whatsapp-sync.service`). Strict scope: zero business logic, zero UI, zero LLM keys. Inbound: normalize `messages.upsert` → insert into `messages`. Outbound: subscribe to Supabase Realtime `INSERT` on `outbox` → send over the active socket → set `status='sent'`. Auth state persisted locally in `./auth_session` (gitignored). **Implementation exists on branch `zm/backend-whatsapp`; we keep this spec for later reconciliation and do not rebuild it in this worktree.**
-- **Tier 2 — Supabase (Module 1):** PostgreSQL + RLS + Supabase Realtime. A `pg_net` HTTP POST database webhook fires on `INSERT` to `messages` (inbound only) and calls the Vercel `/api/triage` endpoint with an `x-webhook-secret` header. Supabase may be provisioned directly or via Vercel Marketplace's native Supabase integration — same engine.
-- **Tier 3 — Vercel Hobby / Next.js 15 (Modules 3 & 4):** App Router, TypeScript, Tailwind, shadcn/ui-style components. Public route `/c/[slug]`; triage endpoint `/api/triage`; admin `/dashboard`.
-- **Tier 4 — CI/CD (later):** Vercel deploy on push to main; Supabase CLI migrations in GitHub Actions; daemon sync workflow on `/daemon/**` changes.
+### Deployment Topology (Shared Code, Split Per-Number State)
 
-### Monorepo layout
-`/web` (Next.js app) · `/supabase` (CLI migrations) · `/daemon` (future home for Module 2 reconciliation) · `/docs` (approved UI prototype: `dashboard-preview.html`).
+One read-only copy of the application code serves 2–5 isolated WhatsApp instances. Each WhatsApp number runs its own daemon + Next.js server pair backed by its own `DATA_DIR`:
 
-### Database schema (Module 1)
-Six tables; enums as CHECK constraints or native enum types:
-- `profiles`: `id`, `slug` (unique — public card lookup), `full_name`, `cea_license`, `agency`, `whatsapp_phone`, `listings_json` (JSONB).
-- `contacts`: `id`, `phone` (unique), `display_name`, `sender_role` (`buyer` | `seller` | `tenant` | `landlord` | `co_broke_agent` | `unknown`), `first_ref_tag`, `created_at`, plus an accumulated `persona` JSONB for long-term client profiling.
-- `conversations`: `id`, `contact_id` (FK), `status` (`unprocessed` | `action_needed` | `waiting_on_client` | `closed`), `last_message_at`.
-- `messages`: `id`, `conversation_id` (FK), `phone`, `direction` (`inbound` | `outbound`), `content`, `wa_message_id` (**unique — idempotency**), `created_at`.
-- `triage_records`: `id`, `message_id` (FK, **unique — one triage per message**), `conversation_id` (FK), `category` (`schedule_viewing` | `request_document` | `co_broke_agent` | `price_negotiation` | `listing_inquiry` | `spam_admin`), `urgency_score` (1–5), `extracted_entities` (JSONB), `summary`, `recommended_action`, `draft_reply`, `status` (`pending_approval` | `approved` | `dismissed`), `created_at`.
-- `outbox`: `id`, `conversation_id` (FK), `to_phone`, `message_text`, `status` (`pending` | `sent` | `failed`), `error_log`, `created_at`, `sent_at`.
+- **Common Layer (Linux host):**
+  - **Caddy reverse proxy** (`$0`, TLS + shared per-URL team login, SSE-safe with zero buffering): exposes a portal page (`:8000`) and one dedicated port per WhatsApp number (`:8001`, `:8002`, …) on a single hostname. Separate origins per port keep root-relative client fetches (`/api/*`, `/api/realtime`) isolated with zero `basePath` rewrites.
+  - **Shared secrets (`shared.env`):** holds multi-provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_BASE_URL`) and default model settings. Loaded into the process environment by `systemd` `EnvironmentFile` before each instance's `.env` (instance overrides win; no `.env` files are baked into the Next.js standalone directory).
+  - **Optional local LLM (`Ollama`):** runs on `127.0.0.1:11434` for zero-cost local summarization or drafting.
+- **Per-Number Instance (`DATA_DIR` = `/opt/whatsupai/instances/<slug>/`):**
+  - **Baileys Daemon (`backend/whatsapp/`):** Node 22+ ESM + `@whiskeysockets/baileys` + `better-sqlite3`. Binds strictly to `127.0.0.1:<WA_PORT>` (never proxied through Caddy; initial QR linking uses `WA_PHONE_NUMBER` pairing codes or an SSH tunnel). Strict decoupling rule: zero UI business logic, zero LLM keys. Owns `auth/`, `whatsapp.db`, and `media/`.
+  - **Next.js Web Instance (`web/` with `output: "standalone"`):** Binds `127.0.0.1:<WEB_PORT>` behind Caddy. Owns `crm.db`, the SSE-triggered background triage/memory worker, the multi-provider LLM router, and the `/dashboard` UI.
+- **Dual-Mode macOS `.app` Launcher:**
+  - **Stage 1 (Local Preview):** Starts local Node processes on `localhost` with preview data stored strictly in `~/Library/Application Support/WhatsUpAI/instances/<slug>/` (never inside `.app/Contents/`, which breaks macOS signing and read-only bundles).
+  - **Stage 2 (Thin Client for Linux):** Switches target config to the Linux Caddy portal/URLs with zero local database or daemon running on macOS.
 
-RLS: public read of `profiles` by slug (the NFC card); agent-facing tables readable/writable by authenticated role; service role (daemon + API server) bypasses RLS. Webhook trigger: AFTER INSERT on `messages` WHERE `direction='inbound'` → `pg_net.http_post` to `/api/triage` with `x-webhook-secret`.
+### Storage Architecture & Housekeeping (Two SQLite DBs per Instance)
 
-### Triage flow (Module 3)
-`POST /api/triage` (Vercel, Next.js 15): (1) timing-safe validate `x-webhook-secret` → 401 otherwise; (2) parse webhook payload; (3) return **200 immediately**, defer work to `after()`; (4) background: load message/conversation/contact via Supabase service role → skip if a `triage_records` row already exists for this message (idempotent) → call Claude (`claude-opus-5-5`, official `@anthropic-ai/sdk`, structured output validated against the Zod schema) → upsert `triage_records` → set `conversations.status='action_needed'` → Realtime pushes the card to the dashboard. **Mock mode:** with `TRIAGE_MOCK=true` or no `ANTHROPIC_API_KEY`, return a deterministic, clearly-flagged mock result so the pipeline is demoable with zero spend. Draft replies are warm and non-binding; nothing is ever sent without human approval.
+Keeping `whatsapp.db` (daemon-owned) separate from `crm.db` (web-owned) preserves the daemon/web boundary while eliminating volatile in-memory `Map`s:
 
-### Dashboard (Module 4) — visual spec: `docs/dashboard-preview.html`
-- `/dashboard` Kanban columns: **Action Needed** (AI draft ready, sorted by urgency desc) → **Waiting on Client** (outbox dispatched) → **Scheduled / Handled** → **Spam / Auto-Dismissed**.
-- Slide-over review drawer: accumulated contact persona (top layer) · raw inbound WhatsApp evidence (bottom layer) · structured triage breakdown (category, urgency, entities, recommended action) · editable draft textarea · **Approve & Send** (inserts `outbox` row) · **Dismiss** (marks triage dismissed).
-- **Contact Directory tab** (read-only): every contact with role, first referral tag, accumulated persona, last-active, view-thread shortcut.
-- `/c/[slug]`: mobile-first profile card from `profiles`; listing context chips; CTAs build `https://wa.me/<phone>?text=<prefilled including Ref: #token>` URLs.
+1. **`whatsapp.db` (Daemon-owned):**
+   - `chats` and `messages`: text content and metadata retained indefinitely.
+   - `message_raw`: side table holding Baileys protobuf JSON (including `jpegThumbnail` bytes) for the `getMessage` resend retry hook, pruned automatically after the configurable retention window (default **7 days**).
+   - `media`: metadata index (`message_id`, `chat_jid`, `mime`, `size_bytes`, `sha256`, `rel_path`, `created_at`) pointing to files on disk under `<DATA_DIR>/media/<chat_jid>/<message_id>.<ext>` (never stored as SQLite BLOBs).
+   - WAL hygiene: `journal_mode = WAL`, `wal_autocheckpoint`, `journal_size_limit`, `busy_timeout`, scheduled `wal_checkpoint(TRUNCATE)`, and `VACUUM INTO` for safe live backups.
+2. **`crm.db` (Web-owned, mirroring Supabase schema for optional future cloud sync):**
+   - `contacts`, `conversations`, `triage_records`, `outbox`: aligned 1:1 with the six-table Postgres schema (`supabase/migrations/20261018120000_001_initial_schema.sql`). `triage_records` retains `draft_reply` (primary option) alongside `draft_options_json` (array of 2–3 labeled reply choices).
+   - `chat_memory`: per-chat rolling mini-memory (`conversation_id` PK, `summary`, `facts_json`, `open_commitments`, `tone`, `last_message_ts`, `updated_at`).
+   - `settings`: persisted instance configuration (`memory_provider`, `memory_model`, `draft_provider`, `draft_model`, `asr_provider`, `asr_model`, `retention_days` default `7`, `images_enabled`, `voice_enabled`, `video_ignored` fixed `true`).
+
+### Background Worker, Two-Stage LLM Router & Model Discovery
+
+- **SSE-Triggered Background Worker (Next.js-owned):** Subscribes to the daemon's `/api/events` SSE stream (plus a startup catch-up scan of unanswered direct chats) with a per-message single-flight lock. Inbound messages are processed even when zero browsers are open, and concurrent team browsers never trigger duplicate LLM calls.
+- **Stage 1 — Per-Chat Mini-Memory (`MEMORY_PROVIDER` + `MEMORY_MODEL`):** Reads `[existing chat_memory] + [new messages since last update]` and updates `chat_memory` in `crm.db`.
+- **Stage 2 — Triage & 2–3 Reply Options (`DRAFT_PROVIDER` + `DRAFT_MODEL`):** Reads `[chat_memory] + [recent messages]` and outputs Zod-validated `TriageSchema` (`category`, `urgency`, `extracted_entities`, `summary`, `recommended_action`, and `draft_replies`: 2–3 labeled options such as Direct / Warm / Defer).
+- **Provider & Schema-Dialect Adapter:** Supports Anthropic (`beta.messages.parse` pinned for SDK `0.71.2`), OpenAI (strict mode transforming optional fields to nullable required fields), Gemini (JSON-Schema subset), OpenRouter (capability-gated), and Ollama (`format` schema), plus deterministic heuristic fallback (`TRIAGE_MOCK=true` or unconfigured keys).
+- **Live Model Discovery (`POST /api/models/refresh`):** Queries configured providers server-side using keys from `shared.env` (never exposing keys to the browser), returning model slugs, capability flags (`structured_outputs`, `vision`, `audio`, `context_length`), and per-provider status (`configured` / `missing-key` / `error`), plus manual slug entry fallback.
+
+### Dashboard UX & Media Phasing
+
+- **Review Drawer & Approve Safety:** Displays chat history, editable per-chat mini-memory notes, structured triage extraction, and **2–3 clickable reply option pills** that populate the editable draft textarea before **Approve & Send to WhatsApp**. Approval executes an atomic SQLite compare-and-set (`WHERE id = ? AND status = 'pending_approval'`) returning `409` on double-click or superseded cards, resets the drawer `busy` flag on send failure, and supports **Mark Handled** (`closed`).
+- **Media & Voice Phasing:**
+  1. **Text Core first:** Text messages, per-chat mini-memory, 2–3 reply options, and 7-day `message_raw` retention.
+  2. **Images next:** Daemon downloads images via `downloadMediaMessage` to `<DATA_DIR>/media/` (7-day default retention); Next.js serves previews safely; Node converts images to Base64 natively and attaches image content blocks to Stage 1/2 only when the selected model supports `vision`.
+  3. **Voice ASR after Linux deploy:** Transcribe `.ogg`/Opus voice notes via configured cloud API (OpenAI Whisper or Gemini audio) from Node first, with optional local Linux `faster-whisper` later; feed transcripts into the text pipeline.
+  4. **Video:** Ignored (caption and `[video]` placeholder only).
+
+### Deferred / Low-Priority Cloud Hybrid (Preserved from MVP)
+
+- Public NFC/QR digital card (`/c/[slug]`) and live Supabase Postgres + `pg_net` webhook (`supabase/migrations/20261018120000_001_initial_schema.sql`) remain intact in the repo for optional future cloud sync (`crm.db` mirrors those table names 1:1).
+
+---
 
 ## Testing Decisions
 
-Seam preference: highest, fewest across the codebase (greenfield — no prior test infra exists; the spec §2–§5 is the prior art):
-1. **`cd web && npm run build`** — the single type-contract seam spanning route handler, Zod schema, and UI. A schema/DB drift breaks the build, not production.
-2. **curl against the dev server for `/api/triage`** — two observable contracts: 401 on bad/missing secret; 200-immediate on valid payload (background work observable in server logs / resulting rows). Mock mode makes this testable without LLM spend.
-3. **SQL review + syntax parsing of migrations** (no Docker allowed, so no local Postgres spin-up; applied for real via Supabase CLI when credentials exist).
-4. **Live demo with seeded data** (Stage A acceptance): dashboard against a real or seeded Supabase project — cards appear, drawer shows evidence, Approve & Send inserts an `outbox` row observable in the table browser.
+Seam preference: highest, fewest across the codebase, verified by live demonstration plus automated checks:
 
-A good test here pins the contracts between tiers (secret header, webhook payload shape, Zod ↔ DB columns, outbox state machine) rather than implementation details.
+1. **Syntax & Type-Contract Seam:** `node --check` on all daemon JS files and `cd web && npm run build` (spanning Next.js standalone output, SQLite repositories, Zod schemas, provider adapters, and React UI).
+2. **Multi-Instance Isolation Probe:** Run two daemon + Next.js pairs concurrently with distinct `DATA_DIR`s and loopback ports; verify zero cross-talk (message ingested by Instance A appears only on Instance A's board) and verify daemon ports bind `127.0.0.1` only.
+3. **Persistence, Concurrency & Safety Probes:** Verify dismissed/handled cards survive Next.js restart; verify double-approve and superseded-card approve return `409` with zero duplicate sends; verify background SSE worker triages with zero browsers open and deduplicates concurrent requests.
+4. **Provider & Discovery Contract:** Verify `POST /api/models/refresh` returns live slugs + capability flags without leaking API keys to the browser, and verify `TriageSchema` validates across multiple providers plus heuristic fallback.
+5. **Live Demonstrations (Primary Acceptance Evidence):**
+   - **Stage 1 Checkpoint:** Dual-mode macOS `.app` preview running locally with screenshots and zero console errors.
+   - **Stage 2 Checkpoint:** Linux multi-instance deployment over SSH behind Caddy with shared team login, live SSE updates, and macOS `.app` switched to thin-client mode.
+
+---
 
 ## User Stories / Scope
 
-- As a **prospect**, I tap an NFC card / scan a QR so that I land in WhatsApp with a message pre-populated including `Ref: #Listing-…` and never have to explain context.
-- As a **prospect**, I receive only replies a human agent approved.
-- As an **agent**, I see inbound conversations as urgency-sorted Kanban cards with AI classification, entities, summary, and a suggested draft in seconds.
-- As an **agent**, I open a card to see the full chat history and accumulated contact persona, edit the draft, then Approve & Send — one click into the outbox.
-- As an **agent**, I browse a Contact Directory of everyone who ever tapped or messaged, with their role and accumulated profile.
-- As an **agent**, I share one stable URL (`/c/[slug]`) per listing context; changing listings_json changes the chips without redeploying card art.
+- As an **operator**, I run 2–5 separate WhatsApp numbers on one Linux host from a single shared codebase, each isolated in its own `DATA_DIR` and accessible via its own Caddy-protected URL.
+- As a **teammate**, I open a clean portal or macOS `.app` launcher, log in once per line, see all chats and urgency-sorted triage cards, inspect the chat's rolling mini-memory, click one of **2–3 AI reply options**, lightly edit if needed, and click **Approve & Send**.
+- As an **operator**, I put my provider API keys in one `shared.env`, click **Refresh Models** in Settings to detect available slugs and capabilities, and assign separate models for context summarization (`MEMORY_*`) and reply drafting (`DRAFT_*`).
+- As an **operator**, I configure storage retention (default 7 days) in Settings so `whatsapp.db` and `<DATA_DIR>/media/` stay compact while text history and `chat_memory` persist.
+- As an **operator**, I preview the full workflow locally via the dual-mode macOS `.app` before deploying to Linux over SSH.
 
-**In scope now:** Module 1 (schema + webhook), Module 3 (triage route + Zod + web scaffold), Module 4 (card + dashboard + contact directory).
+**In scope (Tickets T1a → T5b):**
+- **T1a:** Daemon `DATA_DIR`/`HOST`/`PORT`/`INSTANCE_ENV` isolation, `message_raw` 7-day retention + WAL hygiene, Node `>=22` floor.
+- **T1b:** `crm.db` persistence mirroring `PLAN.md` schema, atomic `409` approve guard, `Mark Handled`, drawer `busy` reset.
+- **T1c:** Next.js SSE-triggered background triage worker with startup catch-up and single-flight lock.
+- **T2a:** Multi-provider LLM adapter (Anthropic, OpenAI, Gemini, OpenRouter, Ollama) + schema dialects + 2–3 reply options (`draft_options_json`).
+- **T2b:** Live model discovery (`POST /api/models/refresh`) with capability flags + Settings UI (models, manual slug fallback, retention days).
+- **T3:** Stage 1 per-chat mini-memory pipeline (`chat_memory`) + Stage 2 memory-aware 2–3 reply options + drawer memory view/edit.
+- **T4:** Next.js `output: "standalone"` + dual-mode macOS `.app` preview launcher (**Stage 1 preview checkpoint**).
+- **T5a:** Image download (`downloadMediaMessage`), 7-day disk retention, safe preview route, Node Base64 vision gated by model capability (video skipped).
+- **T6:** Linux portable bundle, `systemd` template (`whatsupai@.service`), Caddyfile (`:8000` portal + `:8001+` shared login), SSH deployment (**Stage 2 Linux checkpoint**).
+- **T5b:** Voice note ASR transcription (cloud API first, optional local Linux `faster-whisper`).
+
+---
 
 ## Out of Scope
 
-- Module 2 daemon implementation in this worktree (KIV on `zm/backend-whatsapp` — spec retained for reconciliation).
-- Targeted Broadcast / batch messaging (needs daemon-side human-paced throttling; deferred with Module 2).
-- Docker, Meta WhatsApp Cloud API / Business Manager verification, paid bridges.
-- Dashboard login/auth hardening (MVP is a single-agent personal tool; keys stay server-side, RLS guards data).
-- GitHub Actions workflows (Tier 4) — wired after the app is demonstrated.
-- Real-WhatsApp end-to-end verification (impossible without the daemon; staged demo substitutes).
+- Public `/c/[slug]` NFC card deployment and live Supabase Postgres sync worker (schema alignment preserved for future sync).
+- Targeted Broadcast / batch messaging (deferred until multi-instance core is proven on Linux).
+- Per-user individual Next.js login accounts and per-person approval audit logs (shared Caddy login covers team access for now).
+- Video file downloading or video LLM processing (captions/placeholders only).
+- Docker, Meta WhatsApp Cloud API / Business Manager verification, and paid bridges.
