@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadCaddyEnv } from './caddy-env.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -20,30 +21,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
  *     --auth-user team \
  *     --auth-hash '$2a$14$...'
  */
-function loadCaddyEnv(envPath) {
-  if (!envPath || !fs.existsSync(envPath)) return {}
-  const out = {}
-  for (const raw of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) continue
-    const eq = line.indexOf('=')
-    if (eq <= 0) continue
-    const k = line.slice(0, eq).trim()
-    let v = line.slice(eq + 1).trim()
-    if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) {
-      v = v.slice(1, -1)
-    } else {
-      const commentIdx = v.indexOf(' #')
-      if (commentIdx >= 0) v = v.slice(0, commentIdx).trim()
-    }
-    if (/[\r\n]/.test(v)) {
-      throw new Error(`Invalid newline in ${envPath} for key ${k}`)
-    }
-    out[k] = v
-  }
-  return out
-}
-
 function parseArgs(argv) {
   const baseDir = process.env.WHATSUPAI_BASE_DIR || '/opt/whatsupai'
   const saved = loadCaddyEnv(path.join(baseDir, 'caddy.env'))
@@ -101,41 +78,42 @@ function authBlock(user, hash) {
   return `  basic_auth {\n    ${user} ${hash}\n  }\n`
 }
 
-const opts = parseArgs(process.argv.slice(2))
-if (opts.tls !== 'off' && (!opts.authUser || !opts.authHash) && !opts.allowNoAuth) {
-  console.error(
-    'ERROR: CADDY_AUTH_USER and CADDY_AUTH_HASH are required when TLS is enabled ' +
-    '(generate hash with `caddy hash-password`, or pass --allow-no-auth / ALLOW_NO_AUTH=1 for local testing).',
-  )
-  process.exit(1)
-}
-if (opts.tls === 'internal' && !opts.host) {
-  console.warn(
-    'WARNING: CADDY_HOST is empty with tls internal — browsers will show a hostname mismatch warning unless CADDY_HOST is set and Caddy internal root CA is trusted.',
-  )
-}
-const raw = fs.existsSync(opts.instances)
-  ? JSON.parse(fs.readFileSync(opts.instances, 'utf8'))
-  : { instances: [] }
-const instances = Array.isArray(raw.instances) ? raw.instances : []
-const portalRoot = opts.portalRoot || opts.portalDir
-
-const seenCaddyPorts = new Set([opts.portalPort])
-for (const inst of instances) {
-  const cp = Number(inst.caddyPort)
-  if (seenCaddyPorts.has(cp)) {
-    console.error(`ERROR: duplicate Caddy port ${cp} (collides with portal :${opts.portalPort} or another instance)`)
+function main() {
+  const opts = parseArgs(process.argv.slice(2))
+  if (opts.tls !== 'off' && (!opts.authUser || !opts.authHash) && !opts.allowNoAuth) {
+    console.error(
+      'ERROR: CADDY_AUTH_USER and CADDY_AUTH_HASH are required when TLS is enabled ' +
+      '(generate hash with `caddy hash-password`, or pass --allow-no-auth / ALLOW_NO_AUTH=1 for local testing).',
+    )
     process.exit(1)
   }
-  seenCaddyPorts.add(cp)
-}
+  if (opts.tls === 'internal' && !opts.host) {
+    console.warn(
+      'WARNING: CADDY_HOST is empty with tls internal — browsers will show a hostname mismatch warning unless CADDY_HOST is set and Caddy internal root CA is trusted.',
+    )
+  }
+  const raw = fs.existsSync(opts.instances)
+    ? JSON.parse(fs.readFileSync(opts.instances, 'utf8'))
+    : { instances: [] }
+  const instances = Array.isArray(raw.instances) ? raw.instances : []
+  const portalRoot = opts.portalRoot || opts.portalDir
 
-// 1. Render portal HTML
-const templatePath = path.join(__dirname, 'portal-template.html')
-const template = fs.readFileSync(templatePath, 'utf8')
-const cardsHtml = instances.length === 0
-  ? '<div class="empty">No WhatsApp instances configured yet. Run <code>add-instance.sh</code> on the host.</div>'
-  : instances.map((inst) => `
+  const seenCaddyPorts = new Set([opts.portalPort])
+  for (const inst of instances) {
+    const cp = Number(inst.caddyPort)
+    if (seenCaddyPorts.has(cp)) {
+      console.error(`ERROR: duplicate Caddy port ${cp} (collides with portal :${opts.portalPort} or another instance)`)
+      process.exit(1)
+    }
+    seenCaddyPorts.add(cp)
+  }
+
+  // 1. Render portal HTML
+  const templatePath = path.join(__dirname, 'portal-template.html')
+  const template = fs.readFileSync(templatePath, 'utf8')
+  const cardsHtml = instances.length === 0
+    ? '<div class="empty">No WhatsApp instances configured yet. Run <code>add-instance.sh</code> on the host.</div>'
+    : instances.map((inst) => `
       <a class="card" href=":${Number(inst.caddyPort)}/dashboard" data-port="${Number(inst.caddyPort)}">
         <div class="title">
           <span>${escHtml(inst.label || inst.slug)}</span>
@@ -145,15 +123,15 @@ const cardsHtml = instances.length === 0
         <div class="cta">Open Triage Dashboard →</div>
       </a>`).join('\n')
 
-fs.mkdirSync(opts.portalDir, { recursive: true })
-fs.writeFileSync(
-  path.join(opts.portalDir, 'index.html'),
-  template.replace('<!--INSTANCE_CARDS-->', cardsHtml),
-)
+  fs.mkdirSync(opts.portalDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(opts.portalDir, 'index.html'),
+    template.replace('<!--INSTANCE_CARDS-->', cardsHtml),
+  )
 
-// 2. Render Caddyfile (portal :8000 + one origin per instance :8001+; daemon ports NEVER exposed)
-const blocks = []
-blocks.push(`# Generated by WhatsUpAI render-caddyfile.mjs — do not edit by hand.
+  // 2. Render Caddyfile (portal :8000 + one origin per instance :8001+; daemon ports NEVER exposed)
+  const blocks = []
+  blocks.push(`# Generated by WhatsUpAI render-caddyfile.mjs — do not edit by hand.
 # Daemon ports (127.0.0.1:310N) are intentionally NOT proxied here.
 
 ${siteAddress(opts.host, opts.portalPort, opts.tls)} {
@@ -162,17 +140,20 @@ ${tlsDirective(opts.tls)}${authBlock(opts.authUser, opts.authHash)}  root * ${po
 }
 `)
 
-for (const inst of instances) {
-  const caddyPort = Number(inst.caddyPort)
-  const webPort = Number(inst.webPort)
-  blocks.push(`${siteAddress(opts.host, caddyPort, opts.tls)} {
+  for (const inst of instances) {
+    const caddyPort = Number(inst.caddyPort)
+    const webPort = Number(inst.webPort)
+    blocks.push(`${siteAddress(opts.host, caddyPort, opts.tls)} {
 ${tlsDirective(opts.tls)}${authBlock(opts.authUser, opts.authHash)}  reverse_proxy 127.0.0.1:${webPort} {
     flush_interval -1
   }
 }
 `)
+  }
+
+  fs.mkdirSync(path.dirname(opts.caddyfile), { recursive: true })
+  fs.writeFileSync(opts.caddyfile, blocks.join('\n'))
+  console.log(`Rendered ${opts.caddyfile} (${instances.length} instance(s)) and ${path.join(opts.portalDir, 'index.html')}`)
 }
 
-fs.mkdirSync(path.dirname(opts.caddyfile), { recursive: true })
-fs.writeFileSync(opts.caddyfile, blocks.join('\n'))
-console.log(`Rendered ${opts.caddyfile} (${instances.length} instance(s)) and ${path.join(opts.portalDir, 'index.html')}`)
+main()

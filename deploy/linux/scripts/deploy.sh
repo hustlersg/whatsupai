@@ -106,7 +106,8 @@ fi
 sudo ln -sfn "$REL_DIR" "$BASE_DIR/current"
 
 if [[ -n "$TMP_CADDYFILE" ]]; then
-  sudo install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile
+  sudo install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile.new
+  sudo mv -f /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
   sudo systemctl reload caddy || sudo systemctl restart caddy
 fi
 

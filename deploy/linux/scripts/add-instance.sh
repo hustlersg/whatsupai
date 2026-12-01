@@ -44,35 +44,20 @@ if [[ -n "$PHONE" && ! "$PHONE" =~ ^[0-9]{6,20}$ ]]; then
   exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CADDY_ENV_MODULE="$SCRIPT_DIR/../caddy/caddy-env.mjs"
 BASE_DIR="${WHATSUPAI_BASE_DIR:-/opt/whatsupai}"
 CURRENT_DIR="$BASE_DIR/current"
 INST_DIR="$BASE_DIR/instances/$SLUG"
 INST_ENV="$INST_DIR/instance.env"
 INSTANCES_JSON="$BASE_DIR/instances.json"
-CADDY_ENV="$BASE_DIR/caddy.env"
 
-node -e '
-  const fs = require("node:fs");
-  const [instancesFile, caddyEnvFile, slug, waPort, webPort, caddyPort] = process.argv.slice(1);
-  let portalPort = Number(process.env.CADDY_PORTAL_PORT || 0);
-  if (!portalPort && fs.existsSync(caddyEnvFile)) {
-    for (const raw of fs.readFileSync(caddyEnvFile, "utf8").split(/\r?\n/)) {
-      const line = raw.trim();
-      if (!line || line.startsWith("#")) continue;
-      const eq = line.indexOf("=");
-      if (eq <= 0) continue;
-      if (line.slice(0, eq).trim() !== "CADDY_PORTAL_PORT") continue;
-      let v = line.slice(eq + 1).trim();
-      if ((v.startsWith("\x27") && v.endsWith("\x27")) || (v.startsWith("\"") && v.endsWith("\""))) {
-        v = v.slice(1, -1);
-      } else {
-        const c = v.indexOf(" #");
-        if (c >= 0) v = v.slice(0, c).trim();
-      }
-      portalPort = Number(v);
-    }
-  }
-  if (!Number.isFinite(portalPort) || portalPort <= 0) portalPort = 8000;
+node --input-type=module -e '
+  import fs from "node:fs";
+  import { pathToFileURL } from "node:url";
+  const [caddyEnvModule, baseDir, instancesFile, slug, waPort, webPort, caddyPort] = process.argv.slice(1);
+  const { resolvePortalPort } = await import(pathToFileURL(caddyEnvModule).href);
+  const portalPort = resolvePortalPort(baseDir);
 
   const wanted = new Set([Number(waPort), Number(webPort), Number(caddyPort)]);
   if (wanted.has(portalPort)) {
@@ -91,7 +76,7 @@ node -e '
       }
     }
   }
-' "$INSTANCES_JSON" "$CADDY_ENV" "$SLUG" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
+' "$CADDY_ENV_MODULE" "$BASE_DIR" "$INSTANCES_JSON" "$SLUG" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/whatsupai-add-instance.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -124,19 +109,23 @@ if [[ -d "$CURRENT_DIR/caddy" ]]; then
     --caddyfile "$TMP_CADDYFILE"
   caddy validate --config "$TMP_CADDYFILE" --adapter caddyfile
   mkdir -p "$CURRENT_DIR/portal"
-  install -m 0644 "$TMP_PORTAL_DIR/index.html" "$CURRENT_DIR/portal/index.html"
-  install -m 0644 "$TMP_INSTANCES" "$INSTANCES_JSON"
+  install -m 0644 "$TMP_PORTAL_DIR/index.html" "$CURRENT_DIR/portal/index.html.new"
+  mv -f "$CURRENT_DIR/portal/index.html.new" "$CURRENT_DIR/portal/index.html"
+  install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile.new
+  mv -f /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
+  install -m 0644 "$TMP_INSTANCES" "${INSTANCES_JSON}.new"
   if id -u whatsupai >/dev/null 2>&1; then
-    chown root:whatsupai "$INSTANCES_JSON"
+    chown root:whatsupai "${INSTANCES_JSON}.new"
   fi
-  install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile
+  mv -f "${INSTANCES_JSON}.new" "$INSTANCES_JSON"
   systemctl reload caddy || systemctl restart caddy
 else
   mkdir -p "$(dirname "$INSTANCES_JSON")"
-  install -m 0644 "$TMP_INSTANCES" "$INSTANCES_JSON"
+  install -m 0644 "$TMP_INSTANCES" "${INSTANCES_JSON}.new"
   if id -u whatsupai >/dev/null 2>&1; then
-    chown root:whatsupai "$INSTANCES_JSON"
+    chown root:whatsupai "${INSTANCES_JSON}.new"
   fi
+  mv -f "${INSTANCES_JSON}.new" "$INSTANCES_JSON"
 fi
 
 mkdir -p "$INST_DIR/auth" "$INST_DIR/media"

@@ -2,8 +2,6 @@ import { getSetting, setSetting } from "./crm-db";
 import { isProviderConfigured, type RealLlmProvider } from "./llm";
 import { sanitizeError } from "./secrets";
 
-export { sanitizeError };
-
 /**
  * Live model discovery (PLAN.md § Background Worker, Two-Stage LLM Router &
  * Model Discovery). `refreshModels()` queries every provider's model list

@@ -170,7 +170,11 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   // Ack immediately; pg_net times out on slow webhooks. Real work runs after
   // the response is flushed.
-  after(() => runTriage(normalized).catch((e) => console.error("[triage] background error:", e)));
+  after(() =>
+    runTriage(normalized).catch((e) =>
+      console.error("[triage] background error:", sanitizeError(e)),
+    ),
+  );
 
   return NextResponse.json({ received: true });
 }
