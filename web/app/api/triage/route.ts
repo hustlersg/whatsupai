@@ -1,7 +1,7 @@
 import { after } from "next/server";
 import { NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
 import { timingSafeEqual } from "crypto";
+import { sanitizeError } from "@/lib/secrets";
 import { supabaseServiceClient } from "@/lib/supabase";
 import {
   callTriageLLM,
@@ -111,17 +111,8 @@ async function runTriage(normalized: NormalizedPayload): Promise<void> {
   try {
     result = await callTriageLLM(contextText, content);
   } catch (error) {
-    // Typed SDK errors most-specific-first, then degrade gracefully:
-    // log and leave untriaged for webhook retry — write nothing partial.
-    if (error instanceof Anthropic.RateLimitError) {
-      console.error("[triage] Claude rate-limited:", error.message);
-    } else if (error instanceof Anthropic.AuthenticationError) {
-      console.error("[triage] Claude auth failed (check ANTHROPIC_API_KEY):", error.message);
-    } else if (error instanceof Anthropic.APIError) {
-      console.error(`[triage] Claude API error ${error.status}:`, error.message);
-    } else {
-      console.error("[triage] triage failed:", error);
-    }
+    // Log sanitized error and leave untriaged for webhook retry — write nothing partial.
+    console.error("[triage] triage failed:", sanitizeError(error));
     return;
   }
 

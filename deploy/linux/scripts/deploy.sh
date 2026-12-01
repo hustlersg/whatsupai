@@ -66,7 +66,31 @@ sudo bash "$REL_DIR/scripts/setup-host.sh" "$REL_DIR"
 node -e "require('$REL_DIR/web/node_modules/better-sqlite3')"
 node -e "require('$REL_DIR/backend/whatsapp/node_modules/better-sqlite3')"
 
-sudo ln -sfn "$REL_DIR" "$BASE_DIR/current"
+# Render and validate Caddyfile BEFORE flipping current symlink or overwriting /etc/caddy/Caddyfile.
+TMP_CADDYFILE=""
+cleanup_tmp() {
+  if [[ -n "$TMP_CADDYFILE" ]]; then
+    rm -f "$TMP_CADDYFILE"
+  fi
+}
+trap cleanup_tmp EXIT
+
+if [[ -f "$BASE_DIR/instances.json" ]]; then
+  TMP_CADDYFILE="$(mktemp /tmp/whatsupai-Caddyfile.XXXXXX)"
+  sudo env \
+    WHATSUPAI_BASE_DIR="$BASE_DIR" \
+    CADDY_TLS="$CADDY_TLS" \
+    CADDY_HOST="$CADDY_HOST" \
+    CADDY_AUTH_USER="$CADDY_AUTH_USER" \
+    CADDY_AUTH_HASH="$CADDY_AUTH_HASH" \
+    ALLOW_NO_AUTH="$ALLOW_NO_AUTH" \
+    node "$REL_DIR/caddy/render-caddyfile.mjs" \
+      --instances "$BASE_DIR/instances.json" \
+      --portal-dir "$REL_DIR/portal" \
+      --portal-root "$BASE_DIR/current/portal" \
+      --caddyfile "$TMP_CADDYFILE"
+  sudo caddy validate --config "$TMP_CADDYFILE" --adapter caddyfile
+fi
 
 # Persist Caddy settings so subsequent add-instance.sh runs preserve TLS + auth.
 if [[ -n "$CADDY_TLS" || -n "$CADDY_HOST" || -n "$CADDY_AUTH_USER" || -n "$CADDY_AUTH_HASH" ]]; then
@@ -79,13 +103,10 @@ CADDYENV
   sudo chmod 0600 "$BASE_DIR/caddy.env"
 fi
 
-# Re-render Caddyfile + portal if instances exist.
-if [[ -f "$BASE_DIR/instances.json" ]]; then
-  sudo WHATSUPAI_BASE_DIR="$BASE_DIR" ALLOW_NO_AUTH="$ALLOW_NO_AUTH" node "$BASE_DIR/current/caddy/render-caddyfile.mjs" \
-    --instances "$BASE_DIR/instances.json" \
-    --portal-dir "$BASE_DIR/current/portal" \
-    --caddyfile /etc/caddy/Caddyfile
-  sudo caddy validate --config /etc/caddy/Caddyfile
+sudo ln -sfn "$REL_DIR" "$BASE_DIR/current"
+
+if [[ -n "$TMP_CADDYFILE" ]]; then
+  sudo install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile
   sudo systemctl reload caddy || sudo systemctl restart caddy
 fi
 

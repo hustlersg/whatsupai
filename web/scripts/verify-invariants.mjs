@@ -154,7 +154,44 @@ async function runPart1() {
   assert.ok(caddyText.includes("basic_auth"), "basic_auth emitted");
   assert.ok(caddyText.includes("flush_interval -1"), "SSE flush_interval -1 emitted");
   assert.ok(!caddyText.includes("3101") && !caddyText.includes("3102"), "daemon ports never exposed");
-  console.log("PASS [Part 1.3]: Caddyfile fail-closed auth, comment stripping, daemon port isolation");
+
+  // 4. Port collision guards in add-instance.sh & render-caddyfile.mjs (CQ-2)
+  const addInstScript = path.join(ROOT_DIR, "deploy/linux/scripts/add-instance.sh");
+  const beforeInstances = fs.readFileSync(instancesJson, "utf8");
+  const dupPort = spawnSync(
+    "bash",
+    [addInstScript, "line3", "Line 3", "3103", "3003", "8001"],
+    { env: { PATH: process.env.PATH, WHATSUPAI_BASE_DIR: caddyDir }, encoding: "utf8" },
+  );
+  assert.notEqual(dupPort.status, 0, "add-instance.sh must reject cross-instance caddyPort collision");
+  const portalPort = spawnSync(
+    "bash",
+    [addInstScript, "line3", "Line 3", "3103", "3003", "8000"],
+    { env: { PATH: process.env.PATH, WHATSUPAI_BASE_DIR: caddyDir }, encoding: "utf8" },
+  );
+  assert.notEqual(portalPort.status, 0, "add-instance.sh must reject portal port 8000 collision");
+  assert.equal(fs.readFileSync(instancesJson, "utf8"), beforeInstances, "instances.json untouched on collision");
+
+  const dupInstancesJson = path.join(caddyDir, "dup-instances.json");
+  fs.writeFileSync(
+    dupInstancesJson,
+    JSON.stringify({
+      instances: [
+        { slug: "line1", label: "Line 1", waPort: 3101, webPort: 3001, caddyPort: 8000 },
+      ],
+    }),
+  );
+  const dupRender = spawnSync(
+    process.execPath,
+    [renderScript, "--instances", dupInstancesJson, "--portal-dir", path.join(caddyDir, "portal"), "--caddyfile", path.join(caddyDir, "Caddyfile.dup")],
+    { env: { PATH: process.env.PATH, WHATSUPAI_BASE_DIR: caddyDir }, encoding: "utf8" },
+  );
+  assert.notEqual(dupRender.status, 0, "render-caddyfile must reject caddyPort colliding with portal port");
+
+  // 5. backup.sh enforces umask 077 (CQ-6)
+  const backupScript = fs.readFileSync(path.join(ROOT_DIR, "deploy/linux/scripts/backup.sh"), "utf8");
+  assert.ok(/\bumask\s+077\b/.test(backupScript), "backup.sh must set umask 077");
+  console.log("PASS [Part 1.3]: Caddyfile fail-closed auth, port collision guards, backup umask 077");
 }
 
 async function runPart2() {
@@ -273,14 +310,46 @@ async function runPart2() {
     assert.equal(p1.sends.length, 1, "exactly one WhatsApp send");
     console.log("PASS [Part 2.2]: atomic 409 double-approve guard");
 
-    // 3. CSRF cross-origin rejection (C2.2)
+    // 3. CSRF cross-origin rejection (C2.2 + CQ-4 X-Forwarded-Host spoof)
     const csrf = await jsonFetch("http://127.0.0.1:4701/api/settings", {
       method: "PUT",
       headers: { "content-type": "text/plain", origin: "https://evil.example" },
       body: JSON.stringify({ retention_days: 1 }),
     });
     assert.equal(csrf.status, 403, "cross-origin state change rejected with 403");
-    console.log("PASS [Part 2.3]: CSRF cross-origin guard returns 403");
+    const csrfSpoof = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: {
+        "content-type": "text/plain",
+        origin: "https://evil.example",
+        "x-forwarded-host": "evil.example",
+      },
+      body: JSON.stringify({ retention_days: 1 }),
+    });
+    assert.equal(csrfSpoof.status, 403, "spoofed X-Forwarded-Host must not bypass CSRF guard");
+    console.log("PASS [Part 2.3]: CSRF cross-origin + X-Forwarded-Host spoof guard returns 403");
+
+    // 4. Per-chat fault isolation in dashboard sweep (CQ-1)
+    const badChat = "6599999999@s.whatsapp.net";
+    p1.store.saveMessage({
+      key: { remoteJid: badChat, id: "m-bad", fromMe: false },
+      pushName: "Broken Chat",
+      messageTimestamp: ts + 1,
+      message: { conversation: "Hello" },
+    });
+    p1.store.saveChatFromMessage(p1.store.getMessage(badChat, "m-bad", 0));
+    const origGetMessages = p1.store.getMessages.bind(p1.store);
+    p1.store.getMessages = (jid, opts) => {
+      if (jid === badChat) throw new Error("simulated sqlite error");
+      return origGetMessages(jid, opts);
+    };
+    const isolated = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.equal(isolated.status, 200, "one failing chat must not 502 the entire dashboard");
+    assert.ok(
+      isolated.body.contacts?.some((c) => c.id === chat1),
+      "healthy chat remains visible when another chat fails",
+    );
+    console.log("PASS [Part 2.4]: dashboard sweep isolates per-chat failures");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

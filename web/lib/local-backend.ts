@@ -23,17 +23,13 @@ import {
   listTriageByStatus,
   listVoiceTranscripts,
   markOutboxFailed,
-  reconcileOutboundMessage,
   updateChatMemoryNotes,
-  upsertContact,
-  upsertConversation,
 } from "@/lib/crm-db";
-import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
+import { notifyLocal } from "@/lib/local-events";
 import { readInstanceSettings } from "@/lib/settings";
 import {
   ensureTriageWorkerStarted,
-  isTriageableInbound,
-  triageInboundMessage,
+  syncAndSweepDirectChats,
 } from "@/lib/triage-worker";
 import {
   type WaChat,
@@ -88,9 +84,6 @@ export {
   notifyLocalEvent,
 } from "@/lib/local-events";
 export type { LocalEventListener } from "@/lib/local-events";
-
-/** Board size cap: triage only this many most-recent chats per load. */
-const MAX_TRIAGED_CHATS = 30;
 
 function contactFromChat(chat: WaChat): DashboardContact {
   const ts = chat.updated_at ?? chat.last_message_ts ?? 0;
@@ -198,57 +191,13 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
   // browsers + an SSE event all coalesce into one LLM call per message.
   ensureTriageWorkerStarted();
 
-  // Persist contacts + conversations so their lifecycle (waiting_on_client,
-  // closed, FK targets for triage/outbox rows) lives in crm.db, not RAM.
-  // display_name only fills a missing name — a persisted push_name survives.
-  for (const chat of directChats) {
-    const createdAt = isoFromTs(chat.last_message_ts ?? chat.updated_at);
-    upsertContact({
-      id: chat.jid,
-      phone: phoneFromJid(chat.jid),
-      display_name: chat.name || null,
-      created_at: createdAt,
-    });
-    upsertConversation({
-      id: chat.jid,
-      contact_id: chat.jid,
-      last_message_at: createdAt,
-      created_at: createdAt,
-    });
-  }
-
-  const slice = directChats.slice(0, MAX_TRIAGED_CHATS);
-  const SWEEP_CONCURRENCY = 5;
-  let sweepIdx = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(SWEEP_CONCURRENCY, slice.length) }, async () => {
-      while (sweepIdx < slice.length) {
-        const chat = slice[sweepIdx];
-        sweepIdx += 1;
-        const messages = await fetchMessages(chat.jid, 10);
-        const latest = messages[messages.length - 1];
-        // Ball is in the agent's court only when the newest message is an
-        // unanswered inbound message; anything else needs no new card.
-        if (!latest) continue;
-        if (latest.from_me === 1) {
-          // An outbound message the worker missed (web process was down) —
-          // reconcile so a pending card the reply already answered is superseded.
-          const changed = reconcileOutboundMessage(chat.jid, isoFromTs(latest.timestamp));
-          if (changed) {
-            notifyLocalEvent("triage", {
-              eventType: "UPDATE",
-              conversationId: chat.jid,
-              at: Date.now(),
-            });
-          }
-        } else if (isTriageableInbound(latest)) {
-          // Persisted guard lives inside the worker: already-triaged messages are
-          // never re-classified (dismissal sticks forever).
-          await triageInboundMessage(chat.jid, latest, messages);
-        }
-      }
-    }),
-  );
+  // Persist contacts + conversations and sweep the most recent chats with
+  // bounded concurrency and per-chat fault isolation (one failing chat never
+  // 502s the entire board).
+  await syncAndSweepDirectChats(directChats, {
+    concurrency: 5,
+    logPrefix: "[dashboard] sweep",
+  });
 
   const pendingRecords = listTriageByStatus(["pending_approval"]);
   const pendingByConv = new Set(pendingRecords.map((r) => r.conversation_id));

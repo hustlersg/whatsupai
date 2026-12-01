@@ -1,6 +1,8 @@
 import { getSetting, setSetting } from "./crm-db";
 import { isProviderConfigured, type RealLlmProvider } from "./llm";
-import { sanitizeError as sanitizeWithSecrets } from "./secrets";
+import { sanitizeError } from "./secrets";
+
+export { sanitizeError };
 
 /**
  * Live model discovery (PLAN.md § Background Worker, Two-Stage LLM Router &
@@ -53,28 +55,6 @@ const OLLAMA_SHOW_TIMEOUT_MS = 3_000;
 const OLLAMA_SHOW_CONCURRENCY = 5;
 const OLLAMA_SHOW_LIMIT = 20;
 const MAX_MODELS_PER_PROVIDER = 300;
-
-// ---- Secret sanitization (never leak keys into errors or payloads) ----
-
-/** Collect every credential value that must never appear in a response. */
-function configuredSecrets(): string[] {
-  return [
-    process.env.ANTHROPIC_API_KEY,
-    process.env.OPENAI_API_KEY,
-    process.env.GEMINI_API_KEY,
-    process.env.OPENROUTER_API_KEY,
-  ].filter((value): value is string => Boolean(value && value.trim().length >= 8));
-}
-
-/**
- * Make a provider error string safe for the browser: replace every
- * configured credential value with `[redacted]` and strip `key=<value>`
- * query parameters (Google/Gemini echoes the request URL — secret included —
- * inside its error bodies). Bounded so a huge HTML error page stays small.
- */
-export function sanitizeError(error: unknown, secrets: string[] = []): string {
-  return sanitizeWithSecrets(error, secrets);
-}
 
 // ---- Shared fetch helpers ----
 
@@ -406,8 +386,6 @@ async function discoverProviderModels(
  * call. The result is persisted into crm.db unless `TRIAGE_MOCK=true`.
  */
 export async function refreshModels(): Promise<ModelDiscoveryResult> {
-  const secrets = configuredSecrets();
-
   const results = await Promise.all(
     REAL_PROVIDERS.map(async (provider) => {
       if (!isProviderConfigured(provider)) {
@@ -429,7 +407,7 @@ export async function refreshModels(): Promise<ModelDiscoveryResult> {
             provider,
             status: "error",
             modelCount: 0,
-            error: sanitizeError(error, secrets),
+            error: sanitizeError(error),
           } as ProviderStatusEntry,
           models: [] as DiscoveredModel[],
         };
@@ -452,7 +430,7 @@ export async function refreshModels(): Promise<ModelDiscoveryResult> {
     } catch (error) {
       console.error(
         "[model-discovery] catalog persistence failed:",
-        error instanceof Error ? error.message : error,
+        sanitizeError(error),
       );
     }
   }

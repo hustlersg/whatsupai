@@ -49,13 +49,38 @@ CURRENT_DIR="$BASE_DIR/current"
 INST_DIR="$BASE_DIR/instances/$SLUG"
 INST_ENV="$INST_DIR/instance.env"
 INSTANCES_JSON="$BASE_DIR/instances.json"
+CADDY_ENV="$BASE_DIR/caddy.env"
 
-if [[ -f "$INSTANCES_JSON" ]]; then
-  node -e '
-    const fs = require("node:fs");
-    const [file, slug, waPort, webPort, caddyPort] = process.argv.slice(1);
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    const wanted = new Set([Number(waPort), Number(webPort), Number(caddyPort)]);
+node -e '
+  const fs = require("node:fs");
+  const [instancesFile, caddyEnvFile, slug, waPort, webPort, caddyPort] = process.argv.slice(1);
+  let portalPort = Number(process.env.CADDY_PORTAL_PORT || 0);
+  if (!portalPort && fs.existsSync(caddyEnvFile)) {
+    for (const raw of fs.readFileSync(caddyEnvFile, "utf8").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      if (line.slice(0, eq).trim() !== "CADDY_PORTAL_PORT") continue;
+      let v = line.slice(eq + 1).trim();
+      if ((v.startsWith("\x27") && v.endsWith("\x27")) || (v.startsWith("\"") && v.endsWith("\""))) {
+        v = v.slice(1, -1);
+      } else {
+        const c = v.indexOf(" #");
+        if (c >= 0) v = v.slice(0, c).trim();
+      }
+      portalPort = Number(v);
+    }
+  }
+  if (!Number.isFinite(portalPort) || portalPort <= 0) portalPort = 8000;
+
+  const wanted = new Set([Number(waPort), Number(webPort), Number(caddyPort)]);
+  if (wanted.has(portalPort)) {
+    console.error(`ERROR: port ${portalPort} is reserved for the Caddy portal`);
+    process.exit(1);
+  }
+  if (fs.existsSync(instancesFile)) {
+    const data = JSON.parse(fs.readFileSync(instancesFile, "utf8"));
     for (const inst of data.instances || []) {
       if (inst.slug === slug) continue;
       for (const [k, v] of [["waPort", inst.waPort], ["webPort", inst.webPort], ["caddyPort", inst.caddyPort]]) {
@@ -65,7 +90,53 @@ if [[ -f "$INSTANCES_JSON" ]]; then
         }
       }
     }
-  ' "$INSTANCES_JSON" "$SLUG" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
+  }
+' "$INSTANCES_JSON" "$CADDY_ENV" "$SLUG" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/whatsupai-add-instance.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+TMP_INSTANCES="$TMP_DIR/instances.json"
+
+node -e '
+const fs = require("node:fs");
+const [srcFile, dstFile, slug, label, waPort, webPort, caddyPort] = process.argv.slice(1);
+const entry = {
+  slug,
+  label,
+  waPort: Number(waPort),
+  webPort: Number(webPort),
+  caddyPort: Number(caddyPort),
+};
+const data = fs.existsSync(srcFile) ? JSON.parse(fs.readFileSync(srcFile, "utf8")) : { instances: [] };
+const list = Array.isArray(data.instances) ? data.instances.filter((x) => x.slug !== entry.slug) : [];
+list.push(entry);
+list.sort((a, b) => a.caddyPort - b.caddyPort);
+fs.writeFileSync(dstFile, JSON.stringify({ instances: list }, null, 2) + "\n");
+' "$INSTANCES_JSON" "$TMP_INSTANCES" "$SLUG" "$LABEL" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
+
+if [[ -d "$CURRENT_DIR/caddy" ]]; then
+  TMP_PORTAL_DIR="$TMP_DIR/portal"
+  TMP_CADDYFILE="$TMP_DIR/Caddyfile"
+  WHATSUPAI_BASE_DIR="$BASE_DIR" node "$CURRENT_DIR/caddy/render-caddyfile.mjs" \
+    --instances "$TMP_INSTANCES" \
+    --portal-dir "$TMP_PORTAL_DIR" \
+    --portal-root "$CURRENT_DIR/portal" \
+    --caddyfile "$TMP_CADDYFILE"
+  caddy validate --config "$TMP_CADDYFILE" --adapter caddyfile
+  mkdir -p "$CURRENT_DIR/portal"
+  install -m 0644 "$TMP_PORTAL_DIR/index.html" "$CURRENT_DIR/portal/index.html"
+  install -m 0644 "$TMP_INSTANCES" "$INSTANCES_JSON"
+  if id -u whatsupai >/dev/null 2>&1; then
+    chown root:whatsupai "$INSTANCES_JSON"
+  fi
+  install -m 0644 "$TMP_CADDYFILE" /etc/caddy/Caddyfile
+  systemctl reload caddy || systemctl restart caddy
+else
+  mkdir -p "$(dirname "$INSTANCES_JSON")"
+  install -m 0644 "$TMP_INSTANCES" "$INSTANCES_JSON"
+  if id -u whatsupai >/dev/null 2>&1; then
+    chown root:whatsupai "$INSTANCES_JSON"
+  fi
 fi
 
 mkdir -p "$INST_DIR/auth" "$INST_DIR/media"
@@ -86,32 +157,6 @@ if [[ -n "$PHONE" ]]; then
 fi
 chown root:whatsupai "$INST_ENV"
 chmod 0640 "$INST_ENV"
-
-node -e '
-const fs = require("node:fs");
-const file = process.argv[1];
-const entry = {
-  slug: process.argv[2],
-  label: process.argv[3],
-  waPort: Number(process.argv[4]),
-  webPort: Number(process.argv[5]),
-  caddyPort: Number(process.argv[6]),
-};
-const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { instances: [] };
-const list = Array.isArray(data.instances) ? data.instances.filter((x) => x.slug !== entry.slug) : [];
-list.push(entry);
-list.sort((a, b) => a.caddyPort - b.caddyPort);
-fs.writeFileSync(file, JSON.stringify({ instances: list }, null, 2) + "\n");
-' "$INSTANCES_JSON" "$SLUG" "$LABEL" "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"
-
-if [[ -d "$CURRENT_DIR/caddy" ]]; then
-  WHATSUPAI_BASE_DIR="$BASE_DIR" node "$CURRENT_DIR/caddy/render-caddyfile.mjs" \
-    --instances "$INSTANCES_JSON" \
-    --portal-dir "$CURRENT_DIR/portal" \
-    --caddyfile /etc/caddy/Caddyfile
-  caddy validate --config /etc/caddy/Caddyfile
-  systemctl reload caddy || systemctl restart caddy
-fi
 
 systemctl enable --now "whatsupai@${SLUG}.target"
 systemctl restart "whatsupai-daemon@${SLUG}.service" "whatsupai-web@${SLUG}.service"

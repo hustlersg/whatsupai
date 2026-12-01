@@ -43,8 +43,8 @@ import {
  * rebuilds and separate server chunks share one worker, one lock, one queue.
  */
 
-// ---- Board size cap (same bound as the dashboard catch-up) ----
-const MAX_TRIAGED_CHATS = 30;
+// ---- Board size cap (shared with dashboard sweep) ----
+export const MAX_TRIAGED_CHATS = 30;
 const CATCH_UP_CONCURRENCY = 3;
 const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15000] as const;
 const MAX_BACKOFF_MS = 15000;
@@ -382,19 +382,18 @@ export function triageInboundMessage(
 
 // ---- Startup catch-up scan ----
 
-async function runCatchUpScan(): Promise<void> {
-  let chats: WaChat[];
-  try {
-    chats = await fetchChats();
-  } catch (error) {
-    console.error(
-      "[triage-worker] catch-up: chats fetch failed:",
-      error instanceof Error ? error.message : error,
-    );
-    return;
-  }
+/**
+ * Upsert contacts/conversations for direct chats and sweep the most recent
+ * `MAX_TRIAGED_CHATS` with bounded concurrency and per-chat fault isolation.
+ * Shared by both the background catch-up scan and `localDashboardPayload`.
+ */
+export async function syncAndSweepDirectChats(
+  directChats: WaChat[],
+  opts?: { concurrency?: number; logPrefix?: string },
+): Promise<void> {
+  const concurrency = Math.max(1, opts?.concurrency ?? CATCH_UP_CONCURRENCY);
+  const logPrefix = opts?.logPrefix ?? "[triage-worker] catch-up";
 
-  const directChats = chats.filter((c) => isDirectChat(c.jid));
   for (const chat of directChats) {
     const createdAt = isoFromTs(chat.last_message_ts ?? chat.updated_at);
     upsertContact({
@@ -414,7 +413,7 @@ async function runCatchUpScan(): Promise<void> {
   const slice = directChats.slice(0, MAX_TRIAGED_CHATS);
   let index = 0;
   const workers = Array.from(
-    { length: Math.min(CATCH_UP_CONCURRENCY, slice.length) },
+    { length: Math.min(concurrency, slice.length) },
     async () => {
       while (index < slice.length) {
         const chat = slice[index];
@@ -440,14 +439,34 @@ async function runCatchUpScan(): Promise<void> {
           }
         } catch (error) {
           console.error(
-            `[triage-worker] catch-up failed for ${chat.jid}:`,
-            error instanceof Error ? error.message : error,
+            `${logPrefix} failed for ${chat.jid}:`,
+            sanitizeError(error),
           );
         }
       }
     },
   );
   await Promise.all(workers);
+}
+
+async function runCatchUpScan(): Promise<void> {
+  if (!isBackendConfigured()) return;
+  let chats: WaChat[];
+  try {
+    chats = await fetchChats();
+  } catch (error) {
+    console.error(
+      "[triage-worker] catch-up: chats fetch failed:",
+      sanitizeError(error),
+    );
+    return;
+  }
+
+  const directChats = chats.filter((c) => isDirectChat(c.jid));
+  await syncAndSweepDirectChats(directChats, {
+    concurrency: CATCH_UP_CONCURRENCY,
+    logPrefix: "[triage-worker] catch-up",
+  });
 }
 
 /**

@@ -29,11 +29,13 @@ export function verifySameOrigin(request: Request): NextResponse | null {
     );
   }
 
+  const trustProxy =
+    process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY?.toLowerCase() === "true";
   const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim().toLowerCase();
   const host = request.headers.get("host")?.trim().toLowerCase();
-  const expectedHosts = [forwardedHost, host].filter((h): h is string => Boolean(h));
+  const expectedHost = trustProxy ? (forwardedHost || host) : host;
 
-  if (expectedHosts.length > 0 && !expectedHosts.includes(originHost)) {
+  if (!expectedHost || originHost !== expectedHost) {
     return NextResponse.json(
       { error: "forbidden", message: "Cross-origin request rejected" },
       { status: 403 },
