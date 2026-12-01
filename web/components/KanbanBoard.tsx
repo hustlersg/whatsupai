@@ -71,13 +71,17 @@ export default function KanbanBoard({
   };
 
   const doAction = useCallback(
-    async (card: DashboardCard, action: "approve" | "dismiss", draftText?: string) => {
+    async (card: DashboardCard, action: "approve" | "dismiss" | "handle", draftText?: string): Promise<void> => {
       setActionError(null);
       try {
         const res = await fetch("/api/triage-action", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ action, triageId: card.triageId, draftText }),
+          body: JSON.stringify(
+            action === "handle"
+              ? { action, conversationId: card.conversationId, triageId: card.triageId }
+              : { action, triageId: card.triageId, draftText },
+          ),
         });
         const body = (await res.json()) as { message?: string };
         if (!res.ok) throw new Error(body.message ?? `Action failed (${res.status})`);
@@ -181,6 +185,7 @@ export default function KanbanBoard({
           onClose={closeDrawer}
           onApprove={(draftText) => doAction(active, "approve", draftText)}
           onDismiss={() => doAction(active, "dismiss")}
+          onHandle={() => doAction(active, "handle")}
         />
       )}
     </section>

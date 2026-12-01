@@ -9,9 +9,18 @@ interface Props {
   threadLoading: boolean;
   error: string | null;
   onClose: () => void;
-  onApprove: (draftText: string) => void;
-  onDismiss: () => void;
+  onApprove: (draftText: string) => void | Promise<void>;
+  onDismiss: () => void | Promise<void>;
+  onHandle: () => void | Promise<void>;
 }
+
+/** Footer pill labels for cards whose actions are no longer available. */
+const STATUS_PILLS: Record<string, { label: string; className: string }> = {
+  approved: { label: "Approved — sent via WhatsApp", className: "bg-emerald-100 text-emerald-800" },
+  dismissed: { label: "Dismissed", className: "bg-slate-200 text-slate-600" },
+  superseded: { label: "Superseded by a newer message", className: "bg-slate-200 text-slate-600" },
+  closed: { label: "Handled", className: "bg-emerald-100 text-emerald-800" },
+};
 
 function entityPills(entities: Record<string, unknown> | null | undefined) {
   if (!entities || typeof entities !== "object") return null;
@@ -41,19 +50,33 @@ export default function ReviewDrawer({
   onClose,
   onApprove,
   onDismiss,
+  onHandle,
 }: Props) {
   const [draft, setDraft] = useState(card.draftReply ?? "");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setDraft(card.draftReply ?? "");
+    setBusy(false);
   }, [card]);
 
-  const run = (fn: () => void) => {
+  // Await the callback so `busy` only clears when the action truly finished
+  // (success or failure) — a send failure keeps the drawer open with the
+  // buttons re-enabled and the error shown.
+  const run = async (fn: () => void | Promise<void>) => {
     if (busy) return;
     setBusy(true);
-    fn();
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const canApproveOrDismiss = card.kind === "triage" && card.status === "pending_approval";
+  const canHandle = card.status === "pending_approval" || card.status === "waiting_on_client";
+  const hasActions = canApproveOrDismiss || canHandle;
+  const statusPill = !hasActions ? STATUS_PILLS[card.status] : null;
 
   return (
     <>
@@ -191,20 +214,40 @@ export default function ReviewDrawer({
             Cancel
           </button>
           <div className="flex items-center gap-2">
-            <button
-              disabled={busy}
-              onClick={() => run(onDismiss)}
-              className="px-3 py-2 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold transition disabled:opacity-50"
-            >
-              Dismiss
-            </button>
-            <button
-              disabled={busy}
-              onClick={() => run(() => onApprove(draft))}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition disabled:opacity-50"
-            >
-              {busy ? "Working…" : "Approve & Send to WhatsApp"}
-            </button>
+            {!hasActions && statusPill && (
+              <span
+                className={`text-xs font-bold px-3 py-1.5 rounded-full ${statusPill.className}`}
+              >
+                {statusPill.label}
+              </span>
+            )}
+            {canApproveOrDismiss && (
+              <>
+                <button
+                  disabled={busy}
+                  onClick={() => run(onDismiss)}
+                  className="px-3 py-2 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold transition disabled:opacity-50"
+                >
+                  Dismiss
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() => run(() => onApprove(draft))}
+                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition disabled:opacity-50"
+                >
+                  {busy ? "Working…" : "Approve & Send to WhatsApp"}
+                </button>
+              </>
+            )}
+            {canHandle && (
+              <button
+                disabled={busy}
+                onClick={() => run(onHandle)}
+                className="px-4 py-2.5 border border-slate-400 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold transition disabled:opacity-50"
+              >
+                Mark Handled
+              </button>
+            )}
           </div>
         </div>
       </aside>

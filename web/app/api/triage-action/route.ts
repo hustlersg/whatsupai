@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
-import { mockState, mockTriageAction } from "@/lib/mock";
+import { mockState, mockTriageAction, notifyListeners } from "@/lib/mock";
 import { isBackendConfigured, localTriageAction } from "@/lib/local-backend";
 import { isServiceRoleConfigured, MISSING_ENV_MESSAGE } from "@/lib/dashboard";
 
@@ -9,46 +9,57 @@ export const dynamic = "force-dynamic";
 
 /**
  * Human-in-the-loop actions from the dashboard drawer.
- * approve: outbox insert → triage approved → conversation waiting_on_client.
- * Only step 1 (outbox insert) is failure-safe: if it fails nothing is sent.
- * Steps 2–3 are NOT transactional — a failure there leaves the outbox row
- * already queued without the triage marked approved. A single Postgres RPC
- * wrapping all three writes is the follow-up that removes this gap.
- * Re-approval guard: a triage that is not `pending_approval` is rejected
- * with 409 BEFORE any write, so a double-approve can never double-send.
+ * approve: outbox insert → daemon send → triage approved (compare-and-set) →
+ * conversation waiting_on_client. Re-approval guard: a triage that is not
+ * `pending_approval` is rejected with 409 BEFORE any write, so a
+ * double-approve can never double-send; an in-flight guard closes the
+ * concurrent double-click window in-process.
+ * dismiss: compare-and-set to `dismissed` (409 when already processed).
+ * handle: Mark Handled — conversation → `closed`, still-pending drafts for
+ * that chat → dismissed. Needs conversationId (or a triageId to resolve it).
  */
 
-interface ApproveBody {
-  action: "approve" | "dismiss";
+interface ActionBody {
+  action: "approve" | "dismiss" | "handle";
   triageId?: string;
+  conversationId?: string;
   draftText?: string;
 }
 
-type ValidApproveBody = ApproveBody & { triageId: string; action: "approve" | "dismiss" };
+type ValidActionBody = ActionBody & { action: "approve" | "dismiss" | "handle" };
 
-async function parseBody(request: Request): Promise<{ body: ValidApproveBody } | { error: NextResponse }> {
-  let body: ApproveBody;
+function badRequest(message: string): { error: NextResponse } {
+  return {
+    error: NextResponse.json({ error: "bad_request", message }, { status: 400 }),
+  };
+}
+
+async function parseBody(request: Request): Promise<{ body: ValidActionBody } | { error: NextResponse }> {
+  let body: ActionBody;
   try {
-    body = (await request.json()) as ApproveBody;
+    body = (await request.json()) as ActionBody;
   } catch {
-    return { error: NextResponse.json(
-      { error: "bad_request", message: "Invalid JSON body" },
-      { status: 400 },
-    ) };
+    return badRequest("Invalid JSON body");
   }
-  if (!body.triageId || (body.action !== "approve" && body.action !== "dismiss")) {
-    return { error: NextResponse.json(
-      { error: "bad_request", message: "action must be approve|dismiss and triageId required" },
-      { status: 400 },
-    ) };
+  if (body.action !== "approve" && body.action !== "dismiss" && body.action !== "handle") {
+    return badRequest("action must be approve|dismiss|handle");
   }
-  if (body.action === "approve" && body.draftText !== undefined && typeof body.draftText !== "string") {
-    return { error: NextResponse.json(
-      { error: "bad_request", message: "draftText must be a string" },
-      { status: 400 },
-    ) };
+  if (body.action !== "handle" && !body.triageId) {
+    return badRequest(`triageId is required for ${body.action}`);
   }
-  return { body: body as ValidApproveBody };
+  if (body.action === "handle" && !body.conversationId && !body.triageId) {
+    return badRequest("handle requires conversationId (or triageId)");
+  }
+  if (body.triageId !== undefined && typeof body.triageId !== "string") {
+    return badRequest("triageId must be a string");
+  }
+  if (body.conversationId !== undefined && typeof body.conversationId !== "string") {
+    return badRequest("conversationId must be a string");
+  }
+  if (body.draftText !== undefined && typeof body.draftText !== "string") {
+    return badRequest("draftText must be a string");
+  }
+  return { body: body as ValidActionBody };
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -57,6 +68,28 @@ export async function POST(request: Request): Promise<NextResponse> {
   const body = parsed.body;
 
   if (process.env.TRIAGE_MOCK === "true") {
+    // Mock-mode "handle": mark the conversation closed and retire its drafts.
+    if (body.action === "handle") {
+      const s = mockState();
+      const conversation = body.conversationId
+        ? s.conversations.find((c) => c.id === body.conversationId)
+        : s.conversations.find((c) => c.id === s.triage.find((t) => t.id === body.triageId)?.conversation_id);
+      if (!conversation) {
+        return NextResponse.json(
+          { error: "not_found", message: "Conversation not found" },
+          { status: 404 },
+        );
+      }
+      conversation.status = "closed";
+      conversation.last_message_at = new Date().toISOString();
+      for (const t of s.triage) {
+        if (t.conversation_id === conversation.id && t.status === "pending_approval") {
+          t.status = "dismissed";
+        }
+      }
+      notifyListeners();
+      return NextResponse.json({ ok: true, action: "handle" });
+    }
     const record = mockState().triage.find((r) => r.id === body.triageId);
     if (!record) {
       return NextResponse.json(
@@ -70,19 +103,30 @@ export async function POST(request: Request): Promise<NextResponse> {
         { status: 409 },
       );
     }
-    const result = mockTriageAction(body.action, body.triageId, body.draftText);
+    const result = mockTriageAction(body.action, body.triageId!, body.draftText);
     if (result.ok) return NextResponse.json({ ok: true, action: body.action });
     return NextResponse.json({ error: "db_error", message: result.message }, { status: result.status });
   }
 
   if (isBackendConfigured()) {
-    // Body already parsed and validated by parseBody() above.
-    const result = await localTriageAction(body.action, body.triageId, body.draftText);
+    const result = await localTriageAction(body.action, {
+      triageId: body.triageId,
+      conversationId: body.conversationId,
+      draftText: body.draftText,
+    });
     if (result.ok) return NextResponse.json({ ok: true, action: body.action });
     return NextResponse.json(
-      { error: result.status === 404 ? "not_found" : "action_failed", message: result.message },
+      {
+        error: result.code ?? (result.status === 404 ? "not_found" : "action_failed"),
+        message: result.message,
+      },
       { status: result.status },
     );
+  }
+
+  if (body.action === "handle") {
+    return badRequest("handle requires the local WhatsApp backend (WA_BACKEND_URL) or TRIAGE_MOCK mode")
+      .error;
   }
 
   if (!isServiceRoleConfigured()) {
@@ -97,7 +141,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   const { data: triage, error: loadError } = await supabase
     .from("triage_records")
     .select("id, conversation_id, status, draft_reply")
-    .eq("id", body.triageId)
+    .eq("id", body.triageId!)
     .maybeSingle();
   if (loadError) {
     return NextResponse.json({ error: "db_error", message: loadError.message }, { status: 500 });
@@ -116,7 +160,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const { error } = await supabase
       .from("triage_records")
       .update({ status: "dismissed" })
-      .eq("id", body.triageId);
+      .eq("id", body.triageId!);
     if (error) {
       return NextResponse.json({ error: "db_error", message: error.message }, { status: 500 });
     }
@@ -155,7 +199,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   const { error: approveError } = await supabase
     .from("triage_records")
     .update({ status: "approved" })
-    .eq("id", body.triageId);
+    .eq("id", body.triageId!);
   if (approveError) {
     console.error("[triage-action] approve update failed (outbox row already inserted):", approveError.message);
     return NextResponse.json({ error: "db_error", message: approveError.message }, { status: 500 });

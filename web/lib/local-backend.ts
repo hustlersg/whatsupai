@@ -11,6 +11,25 @@ import {
   mockTriageResult,
   type TriageResult,
 } from "@/lib/triage";
+import {
+  type ConversationRow,
+  type TriageRow,
+  approveTriageAtomic,
+  dismissTriageAtomic,
+  getContact,
+  getTriageRecord,
+  handleConversationClosed,
+  hasTriageRecord,
+  insertOutbox,
+  insertTriageRecord,
+  listContacts,
+  listConversationsByStatus,
+  listTriageByStatus,
+  markOutboxFailed,
+  supersedePendingForConversation,
+  upsertContact,
+  upsertConversation,
+} from "@/lib/crm-db";
 
 /**
  * Local WhatsApp backend mode: `WA_BACKEND_URL` points at the linked-device
@@ -18,10 +37,10 @@ import {
  * only to the daemon's REST/SSE API — never to its SQLite files — keeping the
  * daemon process boundary intact without Supabase in between.
  *
- * The Supabase schema has no equivalent here, so triage records and
- * conversation statuses live in process memory (module-level Maps survive
- * across requests in a single Next.js server; lost on restart, where they
- * regenerate from each chat's latest unanswered inbound message).
+ * CRM state (contacts, conversations, triage records, outbox) persists in the
+ * web instance's own crm.db (web/lib/crm-db.ts) — dismiss/handle decisions
+ * survive restarts, and a message whose triage record already exists is never
+ * re-triaged.
  */
 
 export interface WaChat {
@@ -91,33 +110,6 @@ export async function sendText(chatJid: string, text: string): Promise<void> {
     throw new BackendSendError(body.error ?? `send failed (${res.status})`);
   }
 }
-
-// ---- In-memory triage + conversation state ----
-
-type LocalTriageStatus = "pending_approval" | "approved" | "dismissed" | "superseded";
-
-interface LocalTriageRecord {
-  id: string; // `${chatJid}|${messageId}` — idempotent per message
-  conversation_id: string; // chat JID
-  status: LocalTriageStatus;
-  category: string;
-  urgency_score: number;
-  extracted_entities: Record<string, unknown> | null;
-  summary: string;
-  recommended_action: string;
-  draft_reply: string;
-  created_at: string;
-  message: string;
-}
-
-interface LocalConversation {
-  id: string; // chat JID
-  status: "waiting_on_client" | "closed";
-  last_message_at: string;
-}
-
-const triageRecords = new Map<string, LocalTriageRecord>();
-const conversations = new Map<string, LocalConversation>();
 
 // JIDs that are not 1:1 human chats never appear on the board — the CRM
 // triages direct contacts. Contacts arrive either as classic phone JIDs
@@ -189,8 +181,8 @@ async function classify(history: WaMessage[], latest: WaMessage): Promise<Triage
 }
 
 function triageCard(
-  record: LocalTriageRecord,
-  contact: DashboardContact | undefined,
+  record: TriageRow,
+  contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
   status: string,
 ): DashboardCard {
   const entities = record.extracted_entities;
@@ -213,14 +205,14 @@ function triageCard(
     summary: record.summary,
     recommendedAction: record.recommended_action,
     draftReply: record.draft_reply,
-    rawMessage: record.message,
+    rawMessage: record.raw_message,
     createdAt: record.created_at,
   };
 }
 
 function conversationCard(
-  conv: LocalConversation,
-  contact: DashboardContact | undefined,
+  conv: ConversationRow,
+  contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
   status: string,
 ): DashboardCard {
   return {
@@ -238,8 +230,25 @@ function conversationCard(
 export async function localDashboardPayload(): Promise<DashboardPayload> {
   const allChats = await fetchChats();
   const directChats = allChats.filter((c) => isDirectChat(c.jid));
-  const contacts = directChats.map(contactFromChat);
-  const byId = new Map(contacts.map((c) => [c.id, c]));
+
+  // Persist contacts + conversations so their lifecycle (waiting_on_client,
+  // closed, FK targets for triage/outbox rows) lives in crm.db, not RAM.
+  for (const chat of directChats) {
+    const activityTs = chat.last_message_ts ?? chat.updated_at ?? 0;
+    const contactCreatedAt = activityTs > 0 ? new Date(activityTs * 1000).toISOString() : new Date().toISOString();
+    upsertContact({
+      id: chat.jid,
+      phone: phoneFromJid(chat.jid),
+      display_name: chat.name || chat.jid,
+      created_at: contactCreatedAt,
+    });
+    upsertConversation({
+      id: chat.jid,
+      contact_id: chat.jid,
+      last_message_at: contactCreatedAt,
+      created_at: contactCreatedAt,
+    });
+  }
 
   for (const chat of directChats.slice(0, MAX_TRIAGED_CHATS)) {
     const messages = await fetchMessages(chat.jid, 10);
@@ -249,58 +258,55 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
     if (!latest || latest.from_me === 1 || !latest.text?.trim()) continue;
 
     const recordId = `${chat.jid}|${latest.id}`;
-    if (triageRecords.has(recordId)) continue;
+    // Persisted guard: a message already triaged (pending, approved,
+    // dismissed, superseded) is never re-triaged — dismissal sticks forever.
+    if (hasTriageRecord(recordId)) continue;
 
     // An older pending card for this chat is stale — the client moved on.
-    for (const existing of triageRecords.values()) {
-      if (existing.conversation_id === chat.jid && existing.status === "pending_approval") {
-        existing.status = "superseded";
-      }
-    }
+    supersedePendingForConversation(chat.jid);
 
     const result = await classify(messages, latest);
-    triageRecords.set(recordId, {
+    insertTriageRecord({
       id: recordId,
+      message_id: latest.id,
       conversation_id: chat.jid,
-      status: "pending_approval",
       category: result.category,
       urgency_score: result.urgency,
       extracted_entities: result.extracted_entities,
       summary: result.summary,
       recommended_action: result.recommended_action,
       draft_reply: result.draft_reply,
+      raw_message: latest.text,
       created_at: new Date(latest.timestamp * 1000).toISOString(),
-      message: latest.text,
     });
   }
 
-  const records = [...triageRecords.values()];
-  const pendingByConv = new Set(
-    records.filter((r) => r.status === "pending_approval").map((r) => r.conversation_id),
-  );
+  const pendingRecords = listTriageByStatus(["pending_approval"]);
+  const pendingByConv = new Set(pendingRecords.map((r) => r.conversation_id));
+  const contactsById = new Map(listContacts().map((c) => [c.id, c]));
+  const contactOf = (conversationId: string) => contactsById.get(conversationId);
 
-  const actionNeeded = records
-    .filter((r) => r.status === "pending_approval")
-    .map((r) => triageCard(r, byId.get(r.conversation_id), "pending_approval"))
+  const actionNeeded = pendingRecords
+    .map((r) => triageCard(r, contactOf(r.conversation_id), "pending_approval"))
     .sort(
       (a, b) => (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt),
     );
-  const dismissed = records
-    .filter((r) => r.status === "dismissed")
-    .map((r) => triageCard(r, byId.get(r.conversation_id), "dismissed"));
-  const waitingOnClient = [...conversations.values()]
-    .filter((c) => c.status === "waiting_on_client" && !pendingByConv.has(c.id))
-    .map((c) => conversationCard(c, byId.get(c.id), "waiting_on_client"));
-  const handled = [...conversations.values()]
-    .filter((c) => c.status === "closed")
-    .map((c) => conversationCard(c, byId.get(c.id), "closed"));
+  const dismissed = listTriageByStatus(["dismissed"]).map((r) =>
+    triageCard(r, contactOf(r.conversation_id), "dismissed"),
+  );
+  const waitingOnClient = listConversationsByStatus(["waiting_on_client"])
+    .filter((c) => !pendingByConv.has(c.id))
+    .map((c) => conversationCard(c, contactOf(c.id), "waiting_on_client"));
+  const handled = listConversationsByStatus(["closed"]).map((c) =>
+    conversationCard(c, contactOf(c.id), "closed"),
+  );
 
   return {
     actionNeeded,
     waitingOnClient,
     handled,
     dismissed,
-    contacts,
+    contacts: directChats.map(contactFromChat),
     chats: allChats.map(chatSummary),
   };
 }
@@ -320,44 +326,137 @@ export interface LocalActionResult {
   ok: boolean;
   status: number;
   message?: string;
+  /** Machine-readable error kind (already_processed, send_failed, …). */
+  code?: string;
 }
 
-export async function localTriageAction(
-  action: "approve" | "dismiss",
-  triageId: string,
-  draftText?: string,
-): Promise<LocalActionResult> {
-  const record = triageRecords.get(triageId);
-  if (!record) return { ok: false, status: 404, message: "Triage record not found" };
+export interface LocalActionInput {
+  triageId?: string;
+  conversationId?: string;
+  draftText?: string;
+}
 
-  if (action === "dismiss") {
-    record.status = "dismissed";
+/** Double-click guard: at most one in-flight approve per record per process. */
+const inFlightApprovals = new Set<string>();
+
+export async function localTriageAction(
+  action: "approve" | "dismiss" | "handle",
+  input: LocalActionInput,
+): Promise<LocalActionResult> {
+  const { triageId, draftText } = input;
+  let conversationId = input.conversationId ?? null;
+
+  if (action === "handle") {
+    if (!conversationId && triageId) {
+      const record = getTriageRecord(triageId);
+      if (!record) return { ok: false, status: 404, message: "Triage record not found" };
+      conversationId = record.conversation_id;
+    }
+    if (!conversationId) {
+      return {
+        ok: false,
+        status: 400,
+        code: "bad_request",
+        message: "handle requires conversationId (or triageId)",
+      };
+    }
+    handleConversationClosed(conversationId, { contactId: conversationId });
     notifyLocal();
     return { ok: true, status: 200 };
   }
 
-  // Approve sends through the daemon FIRST — mirrors the outbox-first rule:
-  // never mark approved unless the message actually went out.
-  try {
-    await sendText(record.conversation_id, draftText ?? record.draft_reply);
-  } catch (error) {
+  if (!triageId) {
+    return { ok: false, status: 400, code: "bad_request", message: `${action} requires triageId` };
+  }
+  const record = getTriageRecord(triageId);
+  if (!record) return { ok: false, status: 404, message: "Triage record not found" };
+  conversationId = record.conversation_id;
+
+  // Idempotency guard BEFORE any write or send: a record that already left
+  // pending_approval (approved / dismissed / superseded) must never act again.
+  if (record.status !== "pending_approval") {
     return {
       ok: false,
-      status: 503,
-      message: error instanceof Error ? error.message : "Send via WhatsApp backend failed",
+      status: 409,
+      code: "already_processed",
+      message: `Triage record already processed (${record.status})`,
     };
   }
-  record.status = "approved";
-  const conv = conversations.get(record.conversation_id) ?? {
-    id: record.conversation_id,
-    status: "waiting_on_client" as const,
-    last_message_at: "",
-  };
-  conv.status = "waiting_on_client";
-  conv.last_message_at = new Date().toISOString();
-  conversations.set(conv.id, conv);
-  notifyLocal();
-  return { ok: true, status: 200 };
+
+  if (action === "dismiss") {
+    // Compare-and-set: only flips when still pending_approval → 409 otherwise.
+    if (!dismissTriageAtomic(triageId)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "already_processed",
+        message: "Triage record already processed",
+      };
+    }
+    notifyLocal();
+    return { ok: true, status: 200 };
+  }
+
+  // Approve. Outbox row FIRST (outbox-first rule: nothing is sent before the
+  // audit row exists), then the daemon send, then one SQLite transaction that
+  // flips the record compare-and-set style, marks the outbox sent, and moves
+  // the chat to waiting_on_client. A failed send leaves the record
+  // pending_approval so the user can simply retry.
+  if (inFlightApprovals.has(triageId)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "already_in_flight",
+      message: "Approval already in progress — wait for the current request to finish",
+    };
+  }
+  inFlightApprovals.add(triageId);
+  try {
+    const text = draftText ?? record.draft_reply ?? "";
+    const toPhone = getContact(conversationId)?.phone ?? conversationId;
+    let outboxId: string;
+    try {
+      outboxId = insertOutbox({
+        conversation_id: conversationId,
+        to_phone: toPhone,
+        message_text: text,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to queue outbox row";
+      console.error("[local] outbox insert failed:", message);
+      return { ok: false, status: 500, code: "db_error", message };
+    }
+
+    try {
+      await sendText(conversationId, text);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Send via WhatsApp backend failed";
+      try {
+        markOutboxFailed(outboxId, message);
+      } catch (dbError) {
+        console.error("[local] failed to record outbox error:", dbError);
+      }
+      // triage_records.status stays pending_approval — retryable.
+      return { ok: false, status: 503, code: "send_failed", message };
+    }
+
+    const outcome = approveTriageAtomic(triageId, outboxId, conversationId);
+    notifyLocal();
+    if (outcome === "conflict") {
+      // The reply itself went out exactly once (this click's send); the
+      // compare-and-set lost, so another path already consumed the record.
+      return {
+        ok: false,
+        status: 409,
+        code: "already_processed",
+        message: "Triage record already processed",
+      };
+    }
+    return { ok: true, status: 200 };
+  } finally {
+    inFlightApprovals.delete(triageId);
+  }
 }
 
 // ---- In-process SSE emitter shared by triage-action and /api/realtime ----

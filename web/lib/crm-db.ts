@@ -1,0 +1,558 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
+
+/**
+ * crm.db — the web instance's own SQLite store (web-owned; the daemon keeps
+ * its whatsapp.db). Table names/columns mirror the Supabase schema
+ * (supabase/migrations/20261018120000_001_initial_schema.sql) so an optional
+ * future cloud-sync can map rows 1:1. JSON columns are stored as TEXT and
+ * parsed at the repository boundary.
+ *
+ * The DB is opened lazily (first repository call) so `next build` never
+ * touches the filesystem. better-sqlite3 is in Next.js 15's default
+ * serverExternalPackages, so it is loaded natively, not bundled.
+ */
+
+export type ConversationStatus =
+  | "unprocessed"
+  | "action_needed"
+  | "waiting_on_client"
+  | "closed";
+
+export type TriageStatus = "pending_approval" | "approved" | "dismissed" | "superseded";
+
+export interface ContactRow {
+  id: string;
+  phone: string | null;
+  display_name: string | null;
+  sender_role: string;
+  first_ref_tag: string | null;
+  persona: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ConversationRow {
+  id: string;
+  contact_id: string;
+  status: ConversationStatus;
+  last_message_at: string;
+  created_at: string;
+}
+
+export interface TriageRow {
+  id: string;
+  message_id: string;
+  conversation_id: string;
+  category: string;
+  urgency_score: number;
+  extracted_entities: Record<string, unknown>;
+  summary: string;
+  recommended_action: string | null;
+  draft_reply: string | null;
+  draft_options: unknown[];
+  raw_message: string | null;
+  status: TriageStatus;
+  created_at: string;
+}
+
+export interface OutboxRow {
+  id: string;
+  conversation_id: string;
+  to_phone: string;
+  message_text: string;
+  status: "pending" | "sent" | "failed";
+  error_log: string | null;
+  created_at: string;
+  sent_at: string | null;
+}
+
+function resolveDbPath(): string {
+  if (process.env.CRM_DB_PATH) return process.env.CRM_DB_PATH;
+  if (process.env.DATA_DIR) return path.join(process.env.DATA_DIR, "crm.db");
+  return path.join(process.cwd(), ".data", "crm.db");
+}
+
+let db: Database.Database | null = null;
+
+export function crmDb(): Database.Database {
+  if (db) return db;
+  const file = resolveDbPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const opened = new Database(file);
+  opened.pragma("journal_mode = WAL");
+  opened.pragma("busy_timeout = 5000");
+  opened.pragma("wal_autocheckpoint = 1000");
+  opened.pragma("journal_size_limit = 67108864");
+  opened.pragma("foreign_keys = ON");
+  opened.exec(SCHEMA);
+  db = opened;
+  return db;
+}
+
+const SCHEMA = `
+create table if not exists contacts (
+  id text primary key,
+  phone text,
+  display_name text,
+  sender_role text not null default 'unknown',
+  first_ref_tag text,
+  persona_json text not null default '{}',
+  created_at text not null
+);
+
+create table if not exists conversations (
+  id text primary key,
+  contact_id text not null references contacts(id) on delete cascade,
+  status text not null default 'unprocessed'
+    check (status in ('unprocessed','action_needed','waiting_on_client','closed')),
+  last_message_at text not null,
+  created_at text not null
+);
+
+create table if not exists triage_records (
+  id text primary key,
+  message_id text not null unique,
+  conversation_id text not null references conversations(id) on delete cascade,
+  category text not null,
+  urgency_score integer not null check (urgency_score between 1 and 5),
+  extracted_entities_json text not null default '{}',
+  summary text not null,
+  recommended_action text,
+  draft_reply text,
+  draft_options_json text not null default '[]',
+  raw_message text,
+  status text not null default 'pending_approval'
+    check (status in ('pending_approval','approved','dismissed','superseded')),
+  created_at text not null
+);
+
+create table if not exists outbox (
+  id text primary key,
+  conversation_id text not null references conversations(id) on delete cascade,
+  to_phone text not null,
+  message_text text not null,
+  status text not null default 'pending' check (status in ('pending','sent','failed')),
+  error_log text,
+  created_at text not null,
+  sent_at text
+);
+
+create table if not exists chat_memory (
+  conversation_id text primary key references conversations(id) on delete cascade,
+  summary text not null default '',
+  facts_json text not null default '{}',
+  open_commitments text not null default '',
+  tone text not null default '',
+  last_message_ts integer not null default 0,
+  updated_at text not null
+);
+
+create table if not exists settings (
+  key text primary key,
+  value text not null,
+  updated_at text not null
+);
+
+create index if not exists idx_triage_status_urgency
+  on triage_records (status, urgency_score desc);
+create index if not exists idx_triage_conversation
+  on triage_records (conversation_id);
+create index if not exists idx_conversations_status_recent
+  on conversations (status, last_message_at desc);
+create index if not exists idx_outbox_status
+  on outbox (status);
+`;
+
+// ---- Row mappers (JSON TEXT columns parsed here, once) ----
+
+function parseJson(text: string | null | undefined): Record<string, unknown> {
+  if (!text) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseJsonArray(text: string | null | undefined): unknown[] {
+  if (!text) return [];
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+interface ContactSqlRow {
+  id: string;
+  phone: string | null;
+  display_name: string | null;
+  sender_role: string;
+  first_ref_tag: string | null;
+  persona_json: string;
+  created_at: string;
+}
+
+interface TriageSqlRow {
+  id: string;
+  message_id: string;
+  conversation_id: string;
+  category: string;
+  urgency_score: number;
+  extracted_entities_json: string;
+  summary: string;
+  recommended_action: string | null;
+  draft_reply: string | null;
+  draft_options_json: string;
+  raw_message: string | null;
+  status: string;
+  created_at: string;
+}
+
+function toContact(row: ContactSqlRow): ContactRow {
+  return {
+    id: row.id,
+    phone: row.phone,
+    display_name: row.display_name,
+    sender_role: row.sender_role,
+    first_ref_tag: row.first_ref_tag,
+    persona: parseJson(row.persona_json),
+    created_at: row.created_at,
+  };
+}
+
+function toTriage(row: TriageSqlRow): TriageRow {
+  return {
+    id: row.id,
+    message_id: row.message_id,
+    conversation_id: row.conversation_id,
+    category: row.category,
+    urgency_score: row.urgency_score,
+    extracted_entities: parseJson(row.extracted_entities_json),
+    summary: row.summary,
+    recommended_action: row.recommended_action,
+    draft_reply: row.draft_reply,
+    draft_options: parseJsonArray(row.draft_options_json),
+    raw_message: row.raw_message,
+    status: row.status as TriageStatus,
+    created_at: row.created_at,
+  };
+}
+
+// ---- Contacts & conversations ----
+
+export interface UpsertContactInput {
+  id: string;
+  phone?: string | null;
+  display_name?: string | null;
+  sender_role?: string;
+  first_ref_tag?: string | null;
+  created_at: string;
+}
+
+export function upsertContact(input: UpsertContactInput): void {
+  crmDb()
+    .prepare(
+      `insert into contacts (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+       values (@id, @phone, @display_name, @sender_role, @first_ref_tag, '{}', @created_at)
+       on conflict(id) do update set
+         phone = coalesce(excluded.phone, contacts.phone),
+         display_name = excluded.display_name,
+         first_ref_tag = coalesce(excluded.first_ref_tag, contacts.first_ref_tag)`,
+    )
+    .run({
+      id: input.id,
+      phone: input.phone ?? null,
+      display_name: input.display_name ?? null,
+      sender_role: input.sender_role ?? "unknown",
+      first_ref_tag: input.first_ref_tag ?? null,
+      created_at: input.created_at,
+    });
+}
+
+export function getContact(id: string): ContactRow | null {
+  const row = crmDb().prepare("select * from contacts where id = ?").get(id) as
+    | ContactSqlRow
+    | undefined;
+  return row ? toContact(row) : null;
+}
+
+export function listContacts(limit = 500): ContactRow[] {
+  const rows = crmDb()
+    .prepare("select * from contacts order by created_at desc limit ?")
+    .all(limit) as ContactSqlRow[];
+  return rows.map(toContact);
+}
+
+export interface UpsertConversationInput {
+  id: string;
+  contact_id: string;
+  status?: ConversationStatus;
+  last_message_at: string;
+  created_at: string;
+}
+
+/**
+ * Insert-or-refresh a conversation. On conflict only last_message_at moves
+ * (forward only — the daemon's clock can be behind a just-approved card),
+ * never the status: waiting_on_client / closed are durable decisions.
+ */
+export function upsertConversation(input: UpsertConversationInput): void {
+  crmDb()
+    .prepare(
+      `insert into conversations (id, contact_id, status, last_message_at, created_at)
+       values (@id, @contact_id, @status, @last_message_at, @created_at)
+       on conflict(id) do update set
+         last_message_at = case
+           when excluded.last_message_at > conversations.last_message_at
+           then excluded.last_message_at
+           else conversations.last_message_at
+         end`,
+    )
+    .run({
+      id: input.id,
+      contact_id: input.contact_id,
+      status: input.status ?? "unprocessed",
+      last_message_at: input.last_message_at,
+      created_at: input.created_at,
+    });
+}
+
+export function getConversation(id: string): ConversationRow | null {
+  const row = crmDb().prepare("select * from conversations where id = ?").get(id) as
+    | (Omit<ConversationRow, "status"> & { status: string })
+    | undefined;
+  return row ? (row as ConversationRow) : null;
+}
+
+export function listConversationsByStatus(statuses: string[], limit = 300): ConversationRow[] {
+  const rows = crmDb()
+    .prepare(
+      `select * from conversations
+       where status in (${statuses.map(() => "?").join(",")})
+       order by last_message_at desc limit ?`,
+    )
+    .all(...statuses, limit) as (Omit<ConversationRow, "status"> & { status: string })[];
+  return rows as ConversationRow[];
+}
+
+/**
+ * Ensure the conversation row exists (self-referencing fallback contact when
+ * no contact row was persisted yet), then set its status. Used by transitions
+ * (approve → waiting_on_client, handle → closed) that must not fail when the
+ * dashboard has not persisted the chat yet.
+ */
+export function setConversationStatus(
+  id: string,
+  status: ConversationStatus,
+  opts?: { contactId?: string; lastMessageAt?: string },
+): void {
+  const now = new Date().toISOString();
+  const contactId = opts?.contactId ?? id;
+  const lastMessageAt = opts?.lastMessageAt ?? now;
+  const database = crmDb();
+  const tx = database.transaction(() => {
+    // Fallback contact/conversation rows only — never clobber persisted names.
+    database
+      .prepare(
+        `insert or ignore into contacts (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(contactId, contactId, now);
+    database
+      .prepare(
+        `insert into conversations (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)
+         on conflict(id) do nothing`,
+      )
+      .run(id, contactId, lastMessageAt, now);
+    database
+      .prepare(
+        "update conversations set status = ?, last_message_at = max(last_message_at, ?) where id = ?",
+      )
+      .run(status, lastMessageAt, id);
+  });
+  tx();
+}
+
+// ---- Triage records ----
+
+export interface InsertTriageInput {
+  id: string;
+  message_id: string;
+  conversation_id: string;
+  category: string;
+  urgency_score: number;
+  extracted_entities?: Record<string, unknown>;
+  summary: string;
+  recommended_action?: string | null;
+  draft_reply?: string | null;
+  draft_options?: unknown[];
+  raw_message?: string | null;
+  created_at: string;
+}
+
+/** Idempotent insert (PK = id); returns false when the id already exists. */
+export function insertTriageRecord(input: InsertTriageInput): boolean {
+  const result = crmDb()
+    .prepare(
+      `insert or ignore into triage_records
+         (id, message_id, conversation_id, category, urgency_score,
+          extracted_entities_json, summary, recommended_action, draft_reply,
+          draft_options_json, raw_message, status, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)`,
+    )
+    .run(
+      input.id,
+      input.message_id,
+      input.conversation_id,
+      input.category,
+      input.urgency_score,
+      JSON.stringify(input.extracted_entities ?? {}),
+      input.summary,
+      input.recommended_action ?? null,
+      input.draft_reply ?? null,
+      JSON.stringify(input.draft_options ?? []),
+      input.raw_message ?? null,
+      input.created_at,
+    );
+  return result.changes === 1;
+}
+
+export function hasTriageRecord(id: string): boolean {
+  return Boolean(crmDb().prepare("select 1 from triage_records where id = ?").get(id));
+}
+
+export function getTriageRecord(id: string): TriageRow | null {
+  const row = crmDb().prepare("select * from triage_records where id = ?").get(id) as
+    | TriageSqlRow
+    | undefined;
+  return row ? toTriage(row) : null;
+}
+
+export function listTriageByStatus(statuses: string[], limit = 300): TriageRow[] {
+  const rows = crmDb()
+    .prepare(
+      `select * from triage_records
+       where status in (${statuses.map(() => "?").join(",")})
+       order by created_at desc limit ?`,
+    )
+    .all(...statuses, limit) as TriageSqlRow[];
+  return rows.map(toTriage);
+}
+
+/** A newer inbound message arrived — older pending drafts for this chat lose their slot. */
+export function supersedePendingForConversation(conversationId: string): void {
+  crmDb()
+    .prepare(
+      `update triage_records set status = 'superseded'
+       where conversation_id = ? and status = 'pending_approval'`,
+    )
+    .run(conversationId);
+}
+
+// ---- Atomic transitions (compare-and-set guards) ----
+
+/**
+ * Approve with a compare-and-set guard. Runs in one transaction:
+ * 1. `update triage_records set status='approved' where id=? and status='pending_approval'`
+ *    — changes===1 means we won the race; 0 means another path already
+ *    processed the record (approved/dismissed/superseded).
+ * 2. outbox row → sent (the send itself already succeeded).
+ * 3. conversation → waiting_on_client.
+ * Returns "approved" or "conflict"; the caller answers 200 or 409.
+ */
+export function approveTriageAtomic(
+  triageId: string,
+  outboxId: string,
+  conversationId: string,
+): "approved" | "conflict" {
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction((): "approved" | "conflict" => {
+    const result = database
+      .prepare(
+        "update triage_records set status = 'approved' where id = ? and status = 'pending_approval'",
+      )
+      .run(triageId);
+    database
+      .prepare("update outbox set status = 'sent', sent_at = ? where id = ?")
+      .run(now, outboxId);
+    setConversationStatus(conversationId, "waiting_on_client", { contactId: conversationId, lastMessageAt: now });
+    return result.changes === 1 ? "approved" : "conflict";
+  });
+  return tx();
+}
+
+/**
+ * Dismiss with the same compare-and-set guard. Returns true when this call
+ * flipped the record; false when it was already processed (→ 409 upstream).
+ */
+export function dismissTriageAtomic(triageId: string): boolean {
+  const result = crmDb()
+    .prepare(
+      "update triage_records set status = 'dismissed' where id = ? and status = 'pending_approval'",
+    )
+    .run(triageId);
+  return result.changes === 1;
+}
+
+/**
+ * Mark Handled: conversation → closed and every still-pending draft for it →
+ * dismissed (leaves Action Needed; the conversation moves to Scheduled/Handled).
+ * Creates the conversation row when it was never persisted.
+ */
+export function handleConversationClosed(
+  conversationId: string,
+  opts?: { contactId?: string },
+): void {
+  setConversationStatus(conversationId, "closed", { contactId: opts?.contactId ?? conversationId });
+  crmDb()
+    .prepare(
+      `update triage_records set status = 'dismissed'
+       where conversation_id = ? and status = 'pending_approval'`,
+    )
+    .run(conversationId);
+}
+
+// ---- Outbox ----
+
+export interface InsertOutboxInput {
+  conversation_id: string;
+  to_phone: string;
+  message_text: string;
+}
+
+/** Queue the reply BEFORE sending (outbox-first rule). Returns the row id. */
+export function insertOutbox(input: InsertOutboxInput): string {
+  const id = randomUUID();
+  crmDb()
+    .prepare(
+      `insert into outbox (id, conversation_id, to_phone, message_text, status, created_at)
+       values (?, ?, ?, ?, 'pending', ?)`,
+    )
+    .run(id, input.conversation_id, input.to_phone, input.message_text, new Date().toISOString());
+  return id;
+}
+
+export function markOutboxSent(id: string): void {
+  crmDb()
+    .prepare("update outbox set status = 'sent', sent_at = ? where id = ?")
+    .run(new Date().toISOString(), id);
+}
+
+export function markOutboxFailed(id: string, errorLog: string): void {
+  crmDb()
+    .prepare("update outbox set status = 'failed', error_log = ? where id = ?")
+    .run(errorLog.slice(0, 2000), id);
+}
+
+export function getOutboxRow(id: string): OutboxRow | null {
+  return (crmDb().prepare("select * from outbox where id = ?").get(id) as OutboxRow | undefined) ?? null;
+}
