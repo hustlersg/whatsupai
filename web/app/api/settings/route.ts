@@ -1,0 +1,140 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
+import { getCachedModelCatalog } from "@/lib/model-discovery";
+import {
+  pruneDaemonRaw,
+  readInstanceSettings,
+  resolveTargetPreview,
+  writeInstanceSettings,
+  type PruneOutcome,
+  type ResolvedTargetPreview,
+} from "@/lib/settings";
+import { isBackendConfigured } from "@/lib/wa-daemon";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+/**
+ * Instance settings API backing the dashboard Settings panel. The response is
+ * built from provider CONFIGURATION facts (`isProviderConfigured`,
+ * `DEFAULT_MODELS`) and the discovered-model catalog — never from
+ * credentials, so `GET`/`PUT` leak zero API keys by construction.
+ */
+
+// ---- Zod validation (PUT/POST body) ----
+
+const providerOrAuto = z
+  .string()
+  .refine((value) => value === "" || isLlmProvider(value), {
+    message: `provider must be "" (auto-detect) or one of: ${LLM_PROVIDERS.join(", ")}`,
+  });
+
+const settingsPatchSchema = z
+  .object({
+    memory_provider: providerOrAuto,
+    memory_model: z.string().max(200),
+    draft_provider: providerOrAuto,
+    draft_model: z.string().max(200),
+    asr_provider: providerOrAuto,
+    asr_model: z.string().max(200),
+    retention_days: z.number().int().min(0).max(3650),
+    images_enabled: z.boolean(),
+    voice_enabled: z.boolean(),
+    // Accepted for payload compatibility but ALWAYS persisted as true —
+    // video bytes are skipped per PLAN.md (captions/placeholders only).
+    video_ignored: z.boolean(),
+  })
+  .strict()
+  .partial();
+
+type SettingsPatch = z.infer<typeof settingsPatchSchema>;
+
+interface SaveResponse {
+  ok: true;
+  settings: ReturnType<typeof readInstanceSettings>;
+  resolved: { memory: ResolvedTargetPreview; draft: ResolvedTargetPreview };
+  prune?: PruneOutcome;
+  pruneError?: string;
+}
+
+function badRequest(message: string): NextResponse {
+  return NextResponse.json({ error: "bad_request", message }, { status: 400 });
+}
+
+export async function GET(): Promise<NextResponse> {
+  const settings = readInstanceSettings();
+  const providers = Object.fromEntries(
+    LLM_PROVIDERS.map((provider) => [
+      provider,
+      {
+        configured: isProviderConfigured(provider),
+        defaultModel: provider === "mock" ? "mock" : DEFAULT_MODELS[provider],
+      },
+    ]),
+  );
+  return NextResponse.json({
+    settings,
+    resolved: {
+      memory: resolveTargetPreview("memory"),
+      draft: resolveTargetPreview("draft"),
+    },
+    providers,
+    catalog: getCachedModelCatalog(),
+    mode: {
+      mock: process.env.TRIAGE_MOCK === "true",
+      daemonConfigured: isBackendConfigured(),
+    },
+  });
+}
+
+async function saveSettings(request: Request): Promise<NextResponse> {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return badRequest("Invalid JSON body");
+  }
+  const parsed = settingsPatchSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+      .join("; ");
+    return badRequest(issues);
+  }
+  const patch = parsed.data as SettingsPatch;
+  // video_ignored is accepted in the payload for compatibility but never
+  // written from client input — writeInstanceSettings forces it to true.
+  const { video_ignored: _ignored, ...persistedPatch } = patch;
+  const saved = writeInstanceSettings(persistedPatch);
+
+  // Retention changes are applied to the daemon immediately (best effort) —
+  // a failed prune still saves the setting and is reported via pruneError.
+  let prune: PruneOutcome | undefined;
+  let pruneError: string | undefined;
+  if (patch.retention_days !== undefined) {
+    const outcome = await pruneDaemonRaw(saved.retention_days);
+    if (outcome.ok) prune = outcome;
+    else pruneError = outcome.error;
+  }
+
+  const body: SaveResponse = {
+    ok: true,
+    settings: saved,
+    resolved: {
+      memory: resolveTargetPreview("memory"),
+      draft: resolveTargetPreview("draft"),
+    },
+  };
+  if (prune !== undefined) body.prune = prune;
+  if (pruneError !== undefined) body.pruneError = pruneError;
+  return NextResponse.json(body);
+}
+
+export async function PUT(request: Request): Promise<NextResponse> {
+  return saveSettings(request);
+}
+
+export async function POST(request: Request): Promise<NextResponse> {
+  return saveSettings(request);
+}

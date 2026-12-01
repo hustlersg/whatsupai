@@ -1,0 +1,224 @@
+import { getAllSettings, setSettings } from "./crm-db";
+import { resolveLlmTarget } from "./llm";
+import { backendBaseUrl, isBackendConfigured } from "./wa-daemon";
+
+/**
+ * Instance settings (PLAN.md § Storage Architecture — `crm.db` settings
+ * table). Backing store:
+ *
+ * - live mode: the `settings` key/value table in crm.db (the LLM router reads
+ *   `draft_provider`/`draft_model`/`memory_*` from the very same keys via
+ *   `getAllSettings`, so a save applies to the next message with no restart);
+ * - `TRIAGE_MOCK=true`: an in-memory `globalThis` store — mock mode never
+ *   creates or touches crm.db on disk.
+ *
+ * All values are stored as strings and coerced at the read boundary; booleans
+ * default true (`"false"` is the only false spelling) so a missing key never
+ * silently disables images/voice.
+ */
+
+export interface InstanceSettings {
+  memory_provider: string; // "" = auto-detect, or LlmProvider
+  memory_model: string; // "" = provider default
+  draft_provider: string;
+  draft_model: string;
+  asr_provider: string;
+  asr_model: string;
+  retention_days: number; // integer >= 0, default 7 (0 = off/manual)
+  images_enabled: boolean; // default true
+  voice_enabled: boolean; // default true
+  video_ignored: true; // fixed true per PLAN.md — video bytes are never read
+}
+
+export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
+  memory_provider: "",
+  memory_model: "",
+  draft_provider: "",
+  draft_model: "",
+  asr_provider: "",
+  asr_model: "",
+  retention_days: 7,
+  images_enabled: true,
+  voice_enabled: true,
+  video_ignored: true,
+};
+
+const SETTINGS_KEYS = [
+  "memory_provider",
+  "memory_model",
+  "draft_provider",
+  "draft_model",
+  "asr_provider",
+  "asr_model",
+  "retention_days",
+  "images_enabled",
+  "voice_enabled",
+  "video_ignored",
+] as const;
+
+/** Retention is clamped to 0..3650 days so a bad write can't disable pruning forever. */
+const MAX_RETENTION_DAYS = 3650;
+
+// ---- Mock-mode in-memory store (never touches disk) ----
+
+const MOCK_SETTINGS_STORE_KEY = Symbol.for("whatsupai.instanceSettingsStore");
+
+function mockSettingsStore(): Record<string, string> {
+  const globalRef = globalThis as unknown as Record<symbol, Record<string, string> | undefined>;
+  let store = globalRef[MOCK_SETTINGS_STORE_KEY];
+  if (!store) {
+    store = {};
+    globalRef[MOCK_SETTINGS_STORE_KEY] = store;
+  }
+  return store;
+}
+
+function isMockMode(): boolean {
+  return process.env.TRIAGE_MOCK === "true";
+}
+
+function rawSettings(): Record<string, string> {
+  if (isMockMode()) return { ...mockSettingsStore() };
+  try {
+    return getAllSettings();
+  } catch {
+    // crm.db unavailable (read-only fs) — env-only behavior.
+    return {};
+  }
+}
+
+// ---- Coercion ----
+
+function parseRetention(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") {
+    return DEFAULT_INSTANCE_SETTINGS.retention_days;
+  }
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_RETENTION_DAYS
+    ? parsed
+    : DEFAULT_INSTANCE_SETTINGS.retention_days;
+}
+
+function coerceSettings(raw: Record<string, string>): InstanceSettings {
+  return {
+    memory_provider: raw.memory_provider ?? DEFAULT_INSTANCE_SETTINGS.memory_provider,
+    memory_model: raw.memory_model ?? DEFAULT_INSTANCE_SETTINGS.memory_model,
+    draft_provider: raw.draft_provider ?? DEFAULT_INSTANCE_SETTINGS.draft_provider,
+    draft_model: raw.draft_model ?? DEFAULT_INSTANCE_SETTINGS.draft_model,
+    asr_provider: raw.asr_provider ?? DEFAULT_INSTANCE_SETTINGS.asr_provider,
+    asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
+    retention_days: parseRetention(raw.retention_days),
+    images_enabled: raw.images_enabled !== "false",
+    voice_enabled: raw.voice_enabled !== "false",
+    video_ignored: true,
+  };
+}
+
+/** Read the full effective settings (defaults merged with persisted values). */
+export function readInstanceSettings(): InstanceSettings {
+  return coerceSettings(rawSettings());
+}
+
+/**
+ * Merge a validated patch into the persisted settings and return the full
+ * effective result. `video_ignored` is always forced true — video bytes are
+ * skipped per PLAN.md and the field is not operator-writable.
+ */
+export function writeInstanceSettings(patch: Partial<InstanceSettings>): InstanceSettings {
+  const next: InstanceSettings = {
+    ...readInstanceSettings(),
+    ...patch,
+    video_ignored: true,
+  };
+  const values: Record<string, string> = {};
+  for (const key of SETTINGS_KEYS) {
+    const value = next[key];
+    values[key] = typeof value === "number" || typeof value === "boolean" ? String(value) : value;
+  }
+  if (isMockMode()) {
+    Object.assign(mockSettingsStore(), values);
+  } else {
+    setSettings(values);
+  }
+  return next;
+}
+
+// ---- Resolved-target preview (never throws on GET /api/settings) ----
+
+export interface ResolvedTargetPreview {
+  provider: string;
+  model: string;
+  /** Present when resolution failed (e.g. provider selected but key missing). */
+  error?: string;
+}
+
+/**
+ * Resolve the effective LLM target for a role exactly as the triage worker
+ * would — but instead of throwing when the selected provider lacks
+ * credentials, return what was requested plus the reason, so the Settings
+ * UI can show the misconfiguration instead of a 500.
+ */
+export function resolveTargetPreview(role: "memory" | "draft"): ResolvedTargetPreview {
+  try {
+    const target = resolveLlmTarget(role);
+    return { provider: target.provider, model: target.model };
+  } catch (error) {
+    const upper = role === "draft" ? "DRAFT" : "MEMORY";
+    const raw = rawSettings();
+    return {
+      provider:
+        (raw[`${role}_provider`] || process.env[`${upper}_PROVIDER`] || "").trim() || "auto-detect",
+      model:
+        (raw[`${role}_model`] || process.env[`${upper}_MODEL`] || "").trim() || "(provider default)",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+// ---- Daemon retention pruning ----
+
+export interface PruneOutcome {
+  ok: boolean;
+  deleted?: number;
+  retentionDays?: number | null;
+  error?: string;
+}
+
+/**
+ * Forward a retention prune to the WhatsApp daemon's
+ * `/api/maintenance/prune`. `0` forwards as `"off"` (manual mode). Mock mode
+ * short-circuits with a fake success (no daemon, no network); a missing or
+ * unreachable daemon returns `ok: false` with a sanitized error for the
+ * caller to surface as `pruneError`.
+ */
+export async function pruneDaemonRaw(retentionDays?: number): Promise<PruneOutcome> {
+  if (isMockMode()) {
+    const days = retentionDays ?? readInstanceSettings().retention_days;
+    return { ok: true, deleted: 0, retentionDays: days === 0 ? null : days };
+  }
+  if (!isBackendConfigured()) {
+    return { ok: false, error: "WhatsApp daemon is not configured (set WA_BACKEND_URL)" };
+  }
+  const days = retentionDays ?? readInstanceSettings().retention_days;
+  try {
+    const res = await fetch(`${backendBaseUrl()}/api/maintenance/prune`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ retentionDays: days === 0 ? "off" : days }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const body = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: false, error: `daemon prune failed (HTTP ${res.status}): ${body}` };
+    }
+    const data = (await res.json()) as { ok?: boolean; deleted?: number; retentionDays?: number | null };
+    return {
+      ok: true,
+      deleted: typeof data.deleted === "number" ? data.deleted : 0,
+      retentionDays: data.retentionDays ?? null,
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}

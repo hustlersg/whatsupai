@@ -10,8 +10,9 @@ import type {
 import KanbanBoard from "@/components/KanbanBoard";
 import ContactDirectory from "@/components/ContactDirectory";
 import AllChats from "@/components/AllChats";
+import SettingsPanel from "@/components/SettingsPanel";
 
-type Tab = "kanban" | "chats" | "contacts";
+type Tab = "kanban" | "chats" | "contacts" | "settings";
 
 export default function DashboardPage() {
   const [payload, setPayload] = useState<DashboardPayload | null>(null);
@@ -151,6 +152,16 @@ export default function DashboardPage() {
               {payload?.contacts.length ?? 0}
             </span>
           </button>
+          <button
+            onClick={() => setTab("settings")}
+            className={`px-4 py-3 font-semibold border-b-2 flex items-center gap-2 transition ${
+              tab === "settings"
+                ? "border-emerald-600 text-emerald-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            Settings
+          </button>
         </div>
         <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2">
           <span>
@@ -166,8 +177,11 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* CONTENT */}
-      {error ? (
+      {/* CONTENT — Settings renders even when the board itself is unconfigured:
+          it is where operators fix provider/model/retention configuration. */}
+      {tab === "settings" ? (
+        <SettingsPanel />
+      ) : error ? (
         <main className="flex-1 overflow-y-auto p-6">
           <div className="max-w-2xl mx-auto bg-white border border-amber-200 rounded-2xl p-6 shadow-sm">
             <h2 className="font-bold text-slate-900 mb-2">Dashboard not configured</h2>

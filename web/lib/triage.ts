@@ -5,6 +5,7 @@ import {
   resolveLlmTarget,
   type LlmProvider,
 } from "@/lib/llm";
+import { getModelCapabilities } from "@/lib/model-discovery";
 
 /**
  * Triage structured-output schema. Enum values mirror the
@@ -259,6 +260,16 @@ export async function callTriageLLM(
   }
   if (target.provider === "mock") return mockTriageResult(latestContent);
 
+  // Capability flags from the discovered-model catalog (Settings → Refresh
+  // Models). A missing catalog or unknown slug degrades to adapter defaults —
+  // a catalog miss must never fail a triage.
+  let supportsStructuredOutputs: boolean | undefined;
+  try {
+    supportsStructuredOutputs = getModelCapabilities(target.provider, target.model)?.structured_outputs;
+  } catch {
+    supportsStructuredOutputs = undefined;
+  }
+
   const memorySection = opts?.memoryContext?.trim()
     ? `\n\nPer-chat memory notes (Stage 1):\n${opts.memoryContext.trim()}\n`
     : "";
@@ -274,6 +285,7 @@ export async function callTriageLLM(
     systemPrompt: TRIAGE_SYSTEM_PROMPT,
     userPrompt,
     maxTokens: 8192,
+    supportsStructuredOutputs,
   });
 
   return {
