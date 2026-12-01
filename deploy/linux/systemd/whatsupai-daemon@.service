@@ -1,0 +1,30 @@
+[Unit]
+Description=WhatsUpAI WhatsApp Baileys Daemon (%i)
+After=network-online.target
+Wants=network-online.target
+PartOf=whatsupai@%i.target
+
+[Service]
+Type=simple
+User=whatsupai
+Group=whatsupai
+WorkingDirectory=/opt/whatsupai/current/backend/whatsapp
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=DATA_DIR=/opt/whatsupai/instances/%i
+Environment=SHARED_ENV=/opt/whatsupai/shared.env
+Environment=INSTANCE_ENV=/opt/whatsupai/instances/%i/instance.env
+EnvironmentFile=/opt/whatsupai/shared.env
+EnvironmentFile=/opt/whatsupai/instances/%i/instance.env
+ExecStart=/bin/sh -c 'export PORT="${WA_PORT:?WA_PORT must be set in instance.env}"; exec node index.js'
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/whatsupai/instances/%i
+
+[Install]
+WantedBy=whatsupai@%i.target

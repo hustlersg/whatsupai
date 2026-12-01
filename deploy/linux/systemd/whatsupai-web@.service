@@ -1,0 +1,31 @@
+[Unit]
+Description=WhatsUpAI Next.js Triage Web Server (%i)
+After=network-online.target whatsupai-daemon@%i.service
+Wants=whatsupai-daemon@%i.service
+PartOf=whatsupai@%i.target
+
+[Service]
+Type=simple
+User=whatsupai
+Group=whatsupai
+WorkingDirectory=/opt/whatsupai/current/web
+Environment=NODE_ENV=production
+Environment=HOSTNAME=127.0.0.1
+Environment=DATA_DIR=/opt/whatsupai/instances/%i
+Environment=SHARED_ENV=/opt/whatsupai/shared.env
+Environment=INSTANCE_ENV=/opt/whatsupai/instances/%i/instance.env
+Environment=NEXT_TELEMETRY_DISABLED=1
+EnvironmentFile=/opt/whatsupai/shared.env
+EnvironmentFile=/opt/whatsupai/instances/%i/instance.env
+ExecStart=/bin/sh -c 'export PORT="${WEB_PORT:?WEB_PORT must be set in instance.env}"; exec node server.js'
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/whatsupai/instances/%i
+
+[Install]
+WantedBy=whatsupai@%i.target

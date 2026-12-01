@@ -1,0 +1,7 @@
+[Unit]
+Description=WhatsUpAI Instance Stack (%i)
+Requires=whatsupai-daemon@%i.service whatsupai-web@%i.service
+After=whatsupai-daemon@%i.service whatsupai-web@%i.service
+
+[Install]
+WantedBy=multi-user.target
