@@ -4,7 +4,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { timingSafeEqual } from "crypto";
 import { supabaseServiceClient } from "@/lib/supabase";
 import {
-  callClaudeTriage,
+  callTriageLLM,
   mockTriageResult,
   type TriageResult,
 } from "@/lib/triage";
@@ -105,10 +105,11 @@ async function runTriage(normalized: NormalizedPayload): Promise<void> {
   const contextText =
     history?.map((m) => `${m.direction}: ${m.content}`).join("\n") || content;
 
-  // Mock mode already returned above, so this path always calls Claude.
+  // Mock mode already returned above, so this path always calls the
+  // configured LLM provider (multi-provider router; re-reads settings).
   let result: TriageResult;
   try {
-    result = await callClaudeTriage(contextText, content);
+    result = await callTriageLLM(contextText, content);
   } catch (error) {
     // Typed SDK errors most-specific-first, then degrade gracefully:
     // log and leave untriaged for webhook retry — write nothing partial.
@@ -132,7 +133,8 @@ async function runTriage(normalized: NormalizedPayload): Promise<void> {
     extracted_entities: result.extracted_entities,
     summary: result.summary,
     recommended_action: result.recommended_action,
-    draft_reply: result.draft_reply,
+    // Supabase schema keeps only the primary option (no draft_options_json).
+    draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
     status: "pending_approval",
   });
   if (insertError) {

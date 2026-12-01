@@ -6,7 +6,7 @@ import {
   upsertContact,
   upsertConversation,
 } from "@/lib/crm-db";
-import { callClaudeTriage, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
+import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
 import { notifyLocalEvent } from "@/lib/local-events";
 import {
   type WaChat,
@@ -130,7 +130,7 @@ async function classifyMessage(
     .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
     .join("\n");
   try {
-    return await callClaudeTriage(contextText, targetMsg.text ?? "");
+    return await callTriageLLM(contextText, targetMsg.text ?? "");
   } catch (error) {
     console.error(
       "[triage-worker] LLM triage failed; falling back to heuristics:",
@@ -184,7 +184,8 @@ async function triagePipeline(
       extracted_entities: result.extracted_entities,
       summary: result.summary,
       recommended_action: result.recommended_action,
-      draft_reply: result.draft_reply,
+      draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
+      draft_options: result.draft_replies,
       raw_message: targetMsg.text,
       created_at: createdAt,
     };

@@ -678,3 +678,44 @@ export function markOutboxFailed(id: string, errorLog: string): void {
 export function getOutboxRow(id: string): OutboxRow | null {
   return (crmDb().prepare("select * from outbox where id = ?").get(id) as OutboxRow | undefined) ?? null;
 }
+
+// ---- Settings (key/value store backing the multi-instance LLM router) ----
+
+/** Read one setting; null when absent. Never throws on missing key. */
+export function getSetting(key: string): string | null {
+  const row = crmDb()
+    .prepare("select value from settings where key = ?")
+    .get(key) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+/** Upsert one setting (insert or update, refreshing updated_at). */
+export function setSetting(key: string, value: string): void {
+  crmDb()
+    .prepare(
+      `insert into settings (key, value, updated_at) values (?, ?, ?)
+       on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .run(key, value, new Date().toISOString());
+}
+
+export function deleteSetting(key: string): void {
+  crmDb().prepare("delete from settings where key = ?").run(key);
+}
+
+/** All settings as a plain record (empty object when the table is empty). */
+export function getAllSettings(): Record<string, string> {
+  const rows = crmDb()
+    .prepare("select key, value from settings")
+    .all() as { key: string; value: string }[];
+  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+}
+
+/** Upsert many settings in one transaction (atomic batch). */
+export function setSettings(entries: Record<string, string>): void {
+  if (Object.keys(entries).length === 0) return;
+  const database = crmDb();
+  database.transaction(() => {
+    for (const [key, value] of Object.entries(entries)) setSetting(key, value);
+  })();
+}

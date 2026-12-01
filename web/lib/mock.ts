@@ -1,4 +1,4 @@
-import type { ChatSummary, DashboardCard, DashboardContact, DashboardPayload, ThreadMessage } from "@/lib/dashboard";
+import type { ChatSummary, DashboardCard, DashboardContact, DashboardPayload, DraftOption, ThreadMessage } from "@/lib/dashboard";
 import type { TriageResult } from "@/lib/triage";
 
 /**
@@ -27,6 +27,7 @@ interface MockTriageRecord {
   summary: string;
   recommended_action: string;
   draft_reply: string;
+  draft_options: DraftOption[];
   created_at: string;
   message: string;
 }
@@ -84,6 +85,9 @@ export function makeContacts(): DashboardContact[] {
   ];
 }
 
+const opts = (...pairs: [label: string, text: string][]): DraftOption[] =>
+  pairs.map(([label, text]) => ({ label, text }));
+
 function triageRecord(
   id: string,
   conversationId: string,
@@ -96,7 +100,10 @@ function triageRecord(
   refTag: string | null,
   minutesAgo: number,
   message = summary,
+  options?: DraftOption[],
 ): MockTriageRecord {
+  const draftOptions: DraftOption[] =
+    options && options.length > 0 ? options : opts(["Direct", draft]);
   return {
     id,
     conversation_id: conversationId,
@@ -107,10 +114,13 @@ function triageRecord(
     summary,
     recommended_action: action,
     draft_reply: draft,
+    draft_options: draftOptions,
     created_at: iso(minutesAgo),
     message,
   };
 }
+
+const SPAM_DECLINE = "Thanks for your message, but this number is not taking loan promotions. Please remove me from your list — appreciate it!";
 
 function makeTriage(): MockTriageRecord[] {
   return [
@@ -126,6 +136,11 @@ function makeTriage(): MockTriageRecord[] {
       "M1-001",
       8,
       "Hi, can I view the Marina One 2BR this Saturday around 3pm?",
+      opts(
+        ["Direct", "Hi Dave, Saturday 3pm works for the Marina One viewing — I'll meet you at the lobby. Could you reply to confirm so I can hold the slot?"],
+        ["Warm", "Hi Dave! Great to hear from you — Saturday 3pm is looking good for Marina One. I'll reserve both the 2BR and 3BR stacks so you can compare. See you at the lobby!"],
+        ["Defer", "Hi Dave, thanks for reaching out! Let me double-check the Saturday 3pm slot with the owner and confirm with you by tomorrow morning."],
+      ),
     ),
     triageRecord(
       "t-marcus",
@@ -139,6 +154,11 @@ function makeTriage(): MockTriageRecord[] {
       "MID-0812",
       25,
       "Hello, is the Midtown Modern 3BR still available? What's the PSF like now?",
+      opts(
+        ["Direct", "Hi Marcus, thanks for reaching out! Midtown Modern 3BR is available — I'll send over the latest factsheet with pricing shortly."],
+        ["Warm", "Hi Marcus! Yes, the Midtown Modern 3BR is still available. I'll send the latest factsheet with PSF and pricing — and let me know if you'd like to arrange a viewing too."],
+        ["Defer", "Hi Marcus, thanks for your interest! Pricing was just reviewed this week — I'll send you the updated factsheet with the current PSF by end of day."],
+      ),
     ),
     triageRecord(
       "t-spam",
@@ -148,10 +168,14 @@ function makeTriage(): MockTriageRecord[] {
       3,
       "Bulk loan-promotion broadcast; no property intent.",
       "Dismiss — no genuine listing intent.",
-      "Thanks for your message, but this number is not taking loan promotions.",
+      "Thanks for your message, but this number is not taking loan promotions. Please remove me from your list — appreciate it!",
       null,
       40,
       "Congratulations! You qualify for our lowest-rate home loan. Reply YES to proceed.",
+      opts(
+        ["Polite Decline", SPAM_DECLINE],
+        ["No Reply (Dismiss)", ""],
+      ),
     ),
     triageRecord(
       "t-raymond",
@@ -165,6 +189,11 @@ function makeTriage(): MockTriageRecord[] {
       "AMB-1102",
       55,
       "Could you send me the Amber Park floor plan? Also when does the renovation finish?",
+      opts(
+        ["Direct", "Hi Raymond, I'll send the Amber Park floor plan over — renovation is due to complete end of next month. Anything else I can help with?"],
+        ["Warm", "Hi Raymond! Of course — sending the Amber Park floor plan now. Renovation wraps up end of next month, so it's a great time to plan a viewing around then."],
+        ["Defer", "Hi Raymond, sure thing — I want to confirm the latest floor plan version with the developer first. I'll send it over with the renovation timeline by today."],
+      ),
     ),
     triageRecord(
       "t-randall",
@@ -174,10 +203,14 @@ function makeTriage(): MockTriageRecord[] {
       1,
       "Group-chat forwarded promo flyer; admin noise.",
       "Dismiss — no genuine listing intent.",
-      "Thanks for your message, but this number is not taking loan promotions.",
+      SPAM_DECLINE,
       null,
       90,
       "Forwarded: LAST CHANCE to book your dream home!!!",
+      opts(
+        ["Polite Decline", SPAM_DECLINE],
+        ["No Reply (Dismiss)", ""],
+      ),
     ),
   ];
 }
@@ -255,6 +288,7 @@ function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
     summary: row.summary,
     recommendedAction: row.recommended_action,
     draftReply: row.draft_reply,
+    draftOptions: row.draft_options?.length ? row.draft_options : null,
     rawMessage: row.message,
     createdAt: row.created_at,
   };
@@ -423,6 +457,7 @@ export function addMockTriagedMessage(
     summary: result.summary,
     recommended_action: result.recommended_action,
     draft_reply: result.draft_reply,
+    draft_options: result.draft_replies ?? [],
     created_at: nowIso,
     message: content,
   });

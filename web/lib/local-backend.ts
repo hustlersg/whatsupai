@@ -2,6 +2,7 @@ import {
   type DashboardCard,
   type DashboardContact,
   type DashboardPayload,
+  type DraftOption,
   type ThreadMessage,
 } from "@/lib/dashboard";
 import {
@@ -96,6 +97,25 @@ function contactFromChat(chat: WaChat): DashboardContact {
   };
 }
 
+/** Guard for persisted JSON options — tolerate drift, keep only valid pairs. */
+function isDraftOption(value: unknown): value is DraftOption {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    typeof (value as Record<string, unknown>).label === "string" &&
+    typeof (value as Record<string, unknown>).text === "string"
+  );
+}
+
+/** Normalize `draft_options_json` into card pills; fall back to draft_reply. */
+function draftOptionsFromRecord(record: TriageRow): DraftOption[] | null {
+  const valid = Array.isArray(record.draft_options)
+    ? record.draft_options.filter(isDraftOption)
+    : [];
+  if (valid.length > 0) return valid;
+  return record.draft_reply ? [{ label: "Suggested", text: record.draft_reply }] : null;
+}
+
 function triageCard(
   record: TriageRow,
   contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
@@ -121,6 +141,7 @@ function triageCard(
     summary: record.summary,
     recommendedAction: record.recommended_action,
     draftReply: record.draft_reply,
+    draftOptions: draftOptionsFromRecord(record),
     rawMessage: record.raw_message,
     createdAt: record.created_at,
   };

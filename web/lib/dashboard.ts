@@ -59,6 +59,12 @@ export interface DashboardContact {
   created_at: string;
 }
 
+/** One labeled reply choice rendered as a clickable pill in the drawer. */
+export interface DraftOption {
+  label: string;
+  text: string;
+}
+
 export interface DashboardCard {
   kind: "triage" | "conversation";
   // triage card fields
@@ -75,6 +81,8 @@ export interface DashboardCard {
   summary?: string | null;
   recommendedAction?: string | null;
   draftReply?: string | null;
+  /** 2–3 labeled reply choices (null/absent → single draft_reply fallback). */
+  draftOptions?: DraftOption[] | null;
   rawMessage?: string | null;
   createdAt: string;
 }

@@ -52,11 +52,11 @@ export default function ReviewDrawer({
   onDismiss,
   onHandle,
 }: Props) {
-  const [draft, setDraft] = useState(card.draftReply ?? "");
+  const [draft, setDraft] = useState(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setDraft(card.draftReply ?? "");
+    setDraft(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
     setBusy(false);
   }, [card]);
 
@@ -77,6 +77,9 @@ export default function ReviewDrawer({
   const canHandle = card.status === "pending_approval" || card.status === "waiting_on_client";
   const hasActions = canApproveOrDismiss || canHandle;
   const statusPill = !hasActions ? STATUS_PILLS[card.status] : null;
+  const draftOptions = (card.draftOptions ?? []).filter(
+    (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
+  );
 
   return (
     <>
@@ -195,6 +198,35 @@ export default function ReviewDrawer({
             >
               Suggested WhatsApp Draft Reply (editable)
             </label>
+            {draftOptions.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {draftOptions.map((opt, i) => {
+                  const selected = draft === opt.text;
+                  return (
+                    <button
+                      key={`${opt.label}-${i}`}
+                      type="button"
+                      title={opt.text || "(no reply — dismiss)"}
+                      onClick={() => setDraft(opt.text)}
+                      className={`flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border text-xs font-semibold transition ${
+                        selected
+                          ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
+                          : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400 hover:text-emerald-700"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <span
+                        className={`max-w-[200px] truncate font-normal ${
+                          selected ? "text-emerald-100" : "text-slate-400"
+                        }`}
+                      >
+                        {opt.text ? opt.text.slice(0, 60) : "(no reply)"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <textarea
               id="drawer-draft"
               rows={4}

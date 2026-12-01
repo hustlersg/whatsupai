@@ -1,0 +1,588 @@
+import { z } from "zod";
+import Anthropic from "@anthropic-ai/sdk";
+import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { getAllSettings } from "./crm-db";
+
+/**
+ * Multi-provider LLM adapter (PLAN.md § Background Worker, Two-Stage LLM
+ * Router & Model Discovery). One Zod schema in, provider-native structured
+ * output out — every provider path ends in `schema.parse(...)` so callers
+ * only ever see schema-valid values.
+ *
+ * Provider resolution precedence (per role):
+ *   crm.db settings (`draft_provider`/`draft_model`, `memory_provider`/…)
+ *   → env (`DRAFT_PROVIDER`/`DRAFT_MODEL`, `MEMORY_*`)
+ *   → auto-detect first configured provider
+ *   → "mock" (deterministic heuristics, zero spend).
+ *
+ * A provider explicitly selected in settings/env WITHOUT its credentials is
+ * an error (`generateStructured` throws) — the worker then falls back to
+ * heuristics and logs it, instead of silently pretending to call a provider.
+ * Settings are re-read on every message, so switching providers/models from
+ * the Settings UI takes effect immediately, no restart.
+ */
+
+export const LLM_PROVIDERS = ["anthropic", "openai", "gemini", "openrouter", "ollama", "mock"] as const;
+
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
+export type RealLlmProvider = Exclude<LlmProvider, "mock">;
+
+export const DEFAULT_MODELS: Record<RealLlmProvider, string> = {
+  anthropic: "claude-opus-5-5",
+  openai: "gpt-4o-mini",
+  gemini: "gemini-2.5-flash",
+  openrouter: "openai/gpt-4o-mini",
+  ollama: "llama3.2",
+};
+
+/** The env var that carries each provider's credentials (for error hints). */
+export const PROVIDER_ENV_KEYS: Record<RealLlmProvider, string> = {
+  anthropic: "ANTHROPIC_API_KEY",
+  openai: "OPENAI_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+  ollama: "OLLAMA_BASE_URL",
+};
+
+export function isLlmProvider(value: string): value is LlmProvider {
+  return (LLM_PROVIDERS as readonly string[]).includes(value);
+}
+
+export function isProviderConfigured(provider: LlmProvider): boolean {
+  switch (provider) {
+    case "anthropic":
+      return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+    case "openai":
+      return Boolean(process.env.OPENAI_API_KEY?.trim());
+    case "gemini":
+      return Boolean(process.env.GEMINI_API_KEY?.trim());
+    case "openrouter":
+      return Boolean(process.env.OPENROUTER_API_KEY?.trim());
+    case "ollama":
+      return Boolean(process.env.OLLAMA_BASE_URL?.trim());
+    case "mock":
+      return true;
+  }
+}
+
+/** Configured real providers in canonical order (auto-detect picks the first). */
+export function listConfiguredProviders(): RealLlmProvider[] {
+  const all: RealLlmProvider[] = ["anthropic", "openai", "gemini", "openrouter", "ollama"];
+  return all.filter((p) => isProviderConfigured(p));
+}
+
+// ---- Provider target resolution ----
+
+export type LlmRole = "draft" | "memory";
+
+function readSettingsSafe(): Record<string, string> {
+  try {
+    return getAllSettings();
+  } catch {
+    // crm.db unavailable (e.g. read-only fs) — fall back to env-only routing.
+    return {};
+  }
+}
+
+/**
+ * Resolve the provider + model for a role, reading crm.db settings fresh on
+ * every call (settings UI changes apply to the very next message). Throws a
+ * clear error only when a provider was EXPLICITLY selected (settings or env)
+ * but its credentials are missing — never on auto-detection.
+ */
+export function resolveLlmTarget(role: LlmRole): { provider: LlmProvider; model: string } {
+  if (process.env.TRIAGE_MOCK === "true") return { provider: "mock", model: "mock" };
+
+  const upper = role === "draft" ? "DRAFT" : "MEMORY";
+  const settings = readSettingsSafe();
+  const settingProvider = (settings[`${role}_provider`] ?? "").trim();
+  const settingModel = (settings[`${role}_model`] ?? "").trim();
+  const envProvider = (process.env[`${upper}_PROVIDER`] ?? "").trim();
+  const envModel = (process.env[`${upper}_MODEL`] ?? "").trim();
+
+  const explicitProvider = settingProvider || envProvider;
+  let provider: LlmProvider;
+  if (explicitProvider) {
+    if (!isLlmProvider(explicitProvider)) {
+      throw new Error(`Unknown LLM provider "${explicitProvider}" configured for role "${role}"`);
+    }
+    if (explicitProvider !== "mock" && !isProviderConfigured(explicitProvider)) {
+      throw new Error(
+        `LLM provider "${explicitProvider}" selected for ${role} but its credentials are missing ` +
+          `(set ${PROVIDER_ENV_KEYS[explicitProvider]})`,
+      );
+    }
+    provider = explicitProvider;
+  } else {
+    provider = listConfiguredProviders()[0] ?? "mock";
+  }
+
+  if (provider === "mock") return { provider: "mock", model: "mock" };
+
+  // Model precedence: settings → env → TRIAGE_MODEL (draft/anthropic legacy) → default.
+  let model = settingModel || envModel;
+  if (!model && role === "draft" && provider === "anthropic") {
+    model = (process.env.TRIAGE_MODEL ?? "").trim();
+  }
+  if (!model) model = DEFAULT_MODELS[provider];
+
+  return { provider, model };
+}
+
+// ---- Schema dialect transformers ----
+
+type JsonSchemaNode = Record<string, unknown>;
+
+const PRIMITIVE_TYPES = new Set(["string", "number", "integer", "boolean"]);
+
+function cloneNode(node: unknown): unknown {
+  return JSON.parse(JSON.stringify(node));
+}
+
+/** Remove top-level JSON-Schema meta keys a dialect doesn't accept. */
+function stripKeys(node: JsonSchemaNode, keys: string[]): JsonSchemaNode {
+  for (const key of keys) delete node[key];
+  return node;
+}
+
+/**
+ * Inline `$defs`/`$ref` so dialects without reference support (Gemini, Ollama)
+ * never see them. `reused: "inline"` already avoids refs for reused schemas;
+ * this is the defensive path for recursive zod schemas. Non-recursive schemas
+ * terminate; a cycle returns the ref target once (guarded by `expanding`).
+ */
+function inlineRefs(node: unknown, defs: Record<string, unknown> | undefined, expanding: unknown[]): unknown {
+  if (Array.isArray(node)) return node.map((n) => inlineRefs(n, defs, expanding));
+  if (!node || typeof node !== "object") return node;
+  const obj = node as JsonSchemaNode;
+  if (typeof obj.$ref === "string" && defs) {
+    const name = obj.$ref.split("/").pop() ?? "";
+    const target = defs[name];
+    if (target && typeof target === "object" && !expanding.includes(target)) {
+      expanding.push(target);
+      const resolved = inlineRefs(target, defs, expanding);
+      expanding.pop();
+      return resolved;
+    }
+  }
+  const out: JsonSchemaNode = {};
+  for (const [key, value] of Object.entries(obj)) {
+    out[key] = inlineRefs(value, defs, expanding);
+  }
+  return out;
+}
+
+/** Shared zod → plain JSON-Schema conversion (draft 2020-12, no refs, no $schema). */
+function toJSONSchemaPlain(zodSchema: z.ZodType<unknown>): JsonSchemaNode {
+  const raw = cloneNode(z.toJSONSchema(zodSchema, { reused: "inline" })) as JsonSchemaNode;
+  const defs = (raw.$defs ?? raw.definitions) as Record<string, unknown> | undefined;
+  const inlined = inlineRefs(stripKeys(raw, ["$schema"]), defs, []) as JsonSchemaNode;
+  return stripKeys(inlined, ["$defs", "definitions"]);
+}
+
+/**
+ * OpenAI strict mode: every property MUST be in `required`, and optional
+ * fields become nullable instead. Primitive-typed props turn into
+ * `type: [t, "null"]`; enum/object/array props wrap in `anyOf: [T, null]`.
+ */
+export function toOpenAIStrictSchema(zodSchema: z.ZodType<unknown>): JsonSchemaNode {
+  const strictify = (node: unknown): JsonSchemaNode => {
+    if (Array.isArray(node)) {
+      return node.map(strictify) as unknown as JsonSchemaNode;
+    }
+    if (!node || typeof node !== "object") return node as JsonSchemaNode;
+    const obj = node as JsonSchemaNode;
+    for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"] as const) {
+      if (Array.isArray(obj[key])) obj[key] = (obj[key] as unknown[]).map(strictify);
+    }
+    if (obj.type === "array" && obj.items) obj.items = strictify(obj.items);
+    if (obj.type === "object" && obj.properties && typeof obj.properties === "object") {
+      const originallyRequired = new Set(
+        Array.isArray(obj.required) ? (obj.required as string[]) : [],
+      );
+      const properties: Record<string, JsonSchemaNode> = {};
+      for (const [key, prop] of Object.entries(obj.properties as Record<string, unknown>)) {
+        const strictProp = strictify(prop);
+        properties[key] = originallyRequired.has(key) ? strictProp : nullableStrict(strictProp);
+      }
+      obj.properties = properties;
+      obj.required = Object.keys(properties);
+      obj.additionalProperties = false;
+    }
+    return obj;
+  };
+  return strictify(toJSONSchemaPlain(zodSchema));
+}
+
+function nullableStrict(prop: JsonSchemaNode): JsonSchemaNode {
+  // Primitive leaf types use the type-array form; enums/objects/arrays/anyOf
+  // need the anyOf wrapper (OpenAI strict mode rejects `[t,"null"]` there).
+  if (
+    typeof prop.type === "string" &&
+    PRIMITIVE_TYPES.has(prop.type) &&
+    !("enum" in prop) &&
+    !("anyOf" in prop)
+  ) {
+    return { ...prop, type: [prop.type, "null"] };
+  }
+  return { anyOf: [prop, { type: "null" }] };
+}
+
+/**
+ * OpenAI strict mode returns explicit `null` for omitted optional fields.
+ * Zod `.optional()` accepts missing keys, NOT null — walk parsed JSON and
+ * drop null-valued object properties (recursing through arrays) so the
+ * schema parses. Null array items are kept (nullable element schemas accept
+ * them; non-nullable ones failed strict-mode generation anyway).
+ */
+export function stripNullsForZod(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripNullsForZod);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val === null) continue; // omit — lets .optional() fields parse
+      out[key] = stripNullsForZod(val);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Gemini `responseSchema` (OpenAPI 3.0 subset): no `$schema`, no
+ * `additionalProperties`/`propertyNames`, no `$ref` (inlined above),
+ * `const` → `enum`, and `type: [t, "null"]` / `anyOf: [T, null]` collapse to
+ * `{ ...T, nullable: true }`. `required` keeps only originally-required keys
+ * (zod already emits exactly those).
+ */
+export function toGeminiSchema(zodSchema: z.ZodType<unknown>): JsonSchemaNode {
+  const walk = (node: unknown): JsonSchemaNode => {
+    if (Array.isArray(node)) return node.map(walk) as unknown as JsonSchemaNode;
+    if (!node || typeof node !== "object") return node as JsonSchemaNode;
+    let obj = node as JsonSchemaNode;
+
+    // Nullable unions first: anyOf [T, {type:"null"}] → {...T, nullable:true}
+    const anyOfList: unknown = obj.anyOf;
+    if (Array.isArray(anyOfList) && anyOfList.length === 2) {
+      const [a, b] = anyOfList;
+      const isNullBranch = (n: unknown): boolean =>
+        Boolean(n) && typeof n === "object" &&
+        (n as JsonSchemaNode).type === "null" &&
+        Object.keys(n as JsonSchemaNode).length === 1;
+      const valueBranch = isNullBranch(a) ? b : isNullBranch(b) ? a : null;
+      if (valueBranch && typeof valueBranch === "object" && (isNullBranch(a) || isNullBranch(b))) {
+        const merged: JsonSchemaNode = { ...(walk(valueBranch) as JsonSchemaNode), nullable: true };
+        obj = merged;
+      } else {
+        obj.anyOf = anyOfList.map(walk);
+      }
+    } else if (Array.isArray(anyOfList)) {
+      obj.anyOf = anyOfList.map(walk);
+    }
+
+    stripKeys(obj, ["$schema", "additionalProperties", "propertyNames"]);
+
+    if (Array.isArray(obj.oneOf)) obj.oneOf = (obj.oneOf as unknown[]).map(walk);
+    if (Array.isArray(obj.allOf)) obj.allOf = (obj.allOf as unknown[]).map(walk);
+    if (obj.type === "array" && obj.items) obj.items = walk(obj.items);
+
+    if (obj.type === "object" && obj.properties && typeof obj.properties === "object") {
+      const properties: Record<string, JsonSchemaNode> = {};
+      for (const [key, prop] of Object.entries(obj.properties as Record<string, unknown>)) {
+        properties[key] = walk(prop);
+      }
+      obj.properties = properties;
+      if (Array.isArray(obj.required)) {
+        // required keys must all exist in properties (zod guarantees this).
+        obj.required = (obj.required as string[]).filter((k) => k in properties);
+      }
+    }
+
+    if (Array.isArray(obj.type)) {
+      // type: [t, "null"] → type: t, nullable: true
+      const types = obj.type as string[];
+      const nullable = types.includes("null");
+      const realType = types.find((t) => t !== "null");
+      obj.type = realType ?? "null";
+      if (nullable) obj.nullable = true;
+    }
+
+    // `const` is not in Gemini's subset → single-value enum.
+    if ("const" in obj && !Array.isArray(obj.enum)) {
+      obj.enum = [obj.const];
+      delete obj.const;
+    }
+    return obj;
+  };
+  return walk(toJSONSchemaPlain(zodSchema));
+}
+
+/** Ollama structured-output `format`: plain JSON schema, no `$schema`, refs inlined. */
+export function toOllamaSchema(zodSchema: z.ZodType<unknown>): JsonSchemaNode {
+  return toJSONSchemaPlain(zodSchema);
+}
+
+// ---- Structured generation ----
+
+export interface GenerateStructuredOptions<T> {
+  provider: RealLlmProvider;
+  model: string;
+  schema: z.ZodType<T>;
+  schemaName: string;
+  systemPrompt: string;
+  userPrompt: string;
+  maxTokens?: number;
+  /**
+   * OpenRouter only: set false for models whose router doesn't support
+   * OpenAI-style `response_format.json_schema` — falls back to
+   * `json_object` + schema-in-prompt.
+   */
+  supportsStructuredOutputs?: boolean;
+}
+
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Extract a JSON value from a possibly-fence-wrapped / prose-wrapped string. */
+export function parseJsonLoose(text: string): unknown {
+  let candidate = text.trim();
+  const fence = candidate.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/);
+  if (fence) candidate = fence[1].trim();
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    // Model added prose around the JSON — slice the outermost object.
+    const first = candidate.indexOf("{");
+    const last = candidate.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      return JSON.parse(candidate.slice(first, last + 1));
+    }
+    throw new Error(`provider returned invalid JSON: ${text.slice(0, 200)}`);
+  }
+}
+
+async function assertOk(res: Response, provider: string): Promise<void> {
+  if (res.ok) return;
+  const body = await res.text().catch(() => "");
+  throw new Error(`${provider} request failed (HTTP ${res.status}): ${body.slice(0, 500) || "(no body)"}`);
+}
+
+function parseMessageJson(raw: unknown, schema: z.ZodType<unknown>, provider: string): unknown {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${provider} returned no message content`);
+  }
+  return schema.parse(stripNullsForZod(parseJsonLoose(raw)));
+}
+
+async function callAnthropic<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  // The SDK client honors ANTHROPIC_API_KEY and ANTHROPIC_BASE_URL.
+  const client = new Anthropic();
+  const response = await client.beta.messages.parse({
+    model: opts.model,
+    max_tokens: opts.maxTokens ?? 4096,
+    system: opts.systemPrompt,
+    messages: [{ role: "user", content: opts.userPrompt }],
+    output_format: betaZodOutputFormat(opts.schema),
+  });
+  if (response.stop_reason === "refusal") {
+    throw new Error("Anthropic refused the triage request (stop_reason=refusal)");
+  }
+  if (!response.parsed_output) {
+    throw new Error("Anthropic returned no parsed_output");
+  }
+  return opts.schema.parse(response.parsed_output);
+}
+
+interface ChatCompletionResponse {
+  choices?: { message?: { content?: string | null } }[];
+}
+
+async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  const baseUrl = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: opts.model,
+      messages: [
+        { role: "system", content: opts.systemPrompt },
+        { role: "user", content: opts.userPrompt },
+      ],
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: opts.schemaName,
+          strict: true,
+          schema: toOpenAIStrictSchema(opts.schema),
+        },
+      },
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await assertOk(res, "OpenAI");
+  const body = (await res.json()) as ChatCompletionResponse;
+  return opts.schema.parse(parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenAI")) as T;
+}
+
+interface GeminiResponse {
+  candidates?: { content?: { parts?: { text?: string }[] } }[];
+}
+
+async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  const baseUrl = (
+    process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta"
+  ).replace(/\/+$/, "");
+  const url =
+    `${baseUrl}/models/${encodeURIComponent(opts.model)}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+      contents: [{ role: "user", parts: [{ text: opts.userPrompt }] }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: toGeminiSchema(opts.schema),
+      },
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await assertOk(res, "Gemini");
+  const body = (await res.json()) as GeminiResponse;
+  const parts = body.candidates?.[0]?.content?.parts ?? [];
+  const text = parts.map((p) => p.text ?? "").join("");
+  if (!text.trim()) throw new Error("Gemini returned no candidate text");
+  return opts.schema.parse(stripNullsForZod(parseJsonLoose(text))) as T;
+}
+
+async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  const baseUrl = (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  const structured = async (): Promise<T> => {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: opts.model,
+        messages: [
+          { role: "system", content: opts.systemPrompt },
+          { role: "user", content: opts.userPrompt },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: opts.schemaName,
+            strict: true,
+            schema: toOpenAIStrictSchema(opts.schema),
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    await assertOk(res, "OpenRouter");
+    const body = (await res.json()) as ChatCompletionResponse;
+    return opts.schema.parse(
+      parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter"),
+    ) as T;
+  };
+
+  // Capability-gated: structured outputs first, json_object + schema-in-prompt
+  // fallback when the caller disabled it or the router rejects response_format.
+  if (opts.supportsStructuredOutputs !== false) {
+    try {
+      return await structured();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const rejectedResponseFormat =
+        message.includes("HTTP 400") ||
+        /response_format|json_schema|not supported/i.test(message);
+      if (!rejectedResponseFormat) throw error;
+      console.error(
+        "[llm] OpenRouter rejected json_schema response_format; retrying with json_object:",
+        message.slice(0, 300),
+      );
+    }
+  }
+
+  const schemaHint =
+    `\n\nRespond with ONLY a JSON object (no markdown fences) matching this JSON schema:\n` +
+    JSON.stringify(toOpenAIStrictSchema(opts.schema));
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: opts.model,
+      messages: [
+        { role: "system", content: opts.systemPrompt + schemaHint },
+        { role: "user", content: opts.userPrompt },
+      ],
+      response_format: { type: "json_object" },
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await assertOk(res, "OpenRouter");
+  const body = (await res.json()) as ChatCompletionResponse;
+  return opts.schema.parse(
+    parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter"),
+  ) as T;
+}
+
+interface OllamaResponse {
+  message?: { content?: string | null };
+}
+
+async function callOllama<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  const baseUrl = (process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: opts.model,
+      stream: false,
+      format: toOllamaSchema(opts.schema),
+      messages: [
+        { role: "system", content: opts.systemPrompt },
+        { role: "user", content: opts.userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await assertOk(res, "Ollama");
+  const body = (await res.json()) as OllamaResponse;
+  return opts.schema.parse(
+    parseMessageJson(body.message?.content, opts.schema, "Ollama"),
+  ) as T;
+}
+
+/**
+ * Run ONE structured generation on the given provider. Validates the result
+ * with `schema.parse` before returning, so callers only ever see schema-valid
+ * values; throws descriptive errors on non-2xx / invalid output.
+ */
+export async function generateStructured<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
+  if (!isProviderConfigured(opts.provider)) {
+    throw new Error(
+      `LLM provider "${opts.provider}" is not configured (missing ${PROVIDER_ENV_KEYS[opts.provider]})`,
+    );
+  }
+  switch (opts.provider) {
+    case "anthropic":
+      return callAnthropic(opts);
+    case "openai":
+      return callOpenAI(opts);
+    case "gemini":
+      return callGemini(opts);
+    case "openrouter":
+      return callOpenRouter(opts);
+    case "ollama":
+      return callOllama(opts);
+  }
+  throw new Error(`Unsupported LLM provider: ${opts.provider as string}`);
+}
