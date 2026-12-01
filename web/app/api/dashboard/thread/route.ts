@@ -1,17 +1,18 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
-import { mockThreadMessages } from "@/lib/mock";
-import { isBackendConfigured, localThreadMessages } from "@/lib/local-backend";
+import { mockChatMemory, mockThreadMessages } from "@/lib/mock";
+import { isBackendConfigured, localChatMemory, localThreadMessages } from "@/lib/local-backend";
 import {
   isServiceRoleConfigured,
   MISSING_ENV_MESSAGE,
+  type ChatMemorySummary,
   type ThreadMessage,
 } from "@/lib/dashboard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** Message history for the review drawer. */
+/** Message history + Stage 1 mini-memory for the review drawer. */
 export async function GET(request: Request): Promise<NextResponse> {
   const conversationId = new URL(request.url).searchParams.get("conversation_id");
   if (!conversationId) {
@@ -29,7 +30,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         { status: 404 },
       );
     }
-    return NextResponse.json({ messages });
+    return NextResponse.json({ messages, memory: mockChatMemory(conversationId) });
   }
   if (isBackendConfigured()) {
     try {
@@ -40,7 +41,8 @@ export async function GET(request: Request): Promise<NextResponse> {
           { status: 404 },
         );
       }
-      return NextResponse.json({ messages });
+      const memory = localChatMemory(conversationId);
+      return NextResponse.json({ messages, memory });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown backend error";
       console.error("[thread] WhatsApp backend fetch failed:", message);
@@ -67,5 +69,9 @@ export async function GET(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "db_error", message: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ messages: (data ?? []) as ThreadMessage[] });
+  // chat_memory lives in crm.db only — Supabase mode has no memory yet.
+  return NextResponse.json({
+    messages: (data ?? []) as ThreadMessage[],
+    memory: null as ChatMemorySummary | null,
+  });
 }

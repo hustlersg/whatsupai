@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DashboardCard, ThreadMessage } from "@/lib/dashboard";
+import type { ChatMemorySummary, DashboardCard, ThreadMessage } from "@/lib/dashboard";
 import ReviewDrawer from "@/components/ReviewDrawer";
 import Card from "@/components/Card";
 
@@ -37,6 +37,7 @@ export default function KanbanBoard({
   const activeConvRef = useRef<string | null>(null);
   const [thread, setThread] = useState<ThreadMessage[]>([]);
   const [threadLoading, setThreadLoading] = useState(false);
+  const [memory, setMemory] = useState<ChatMemorySummary | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const openDrawer = useCallback((card: DashboardCard) => {
@@ -45,12 +46,19 @@ export default function KanbanBoard({
     setActionError(null);
     setThread([]);
     setThreadLoading(true);
+    setMemory(card.memory ?? null);
     fetch(`/api/dashboard/thread?conversation_id=${encodeURIComponent(card.conversationId)}`)
       .then(async (res) => {
         if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
-        const body = (await res.json()) as { messages: ThreadMessage[] };
+        const body = (await res.json()) as {
+          messages: ThreadMessage[];
+          memory?: ChatMemorySummary | null;
+        };
         // Stale guard: a late response for card A must not overwrite card B.
-        if (activeConvRef.current === card.conversationId) setThread(body.messages);
+        if (activeConvRef.current === card.conversationId) {
+          setThread(body.messages);
+          setMemory(body.memory ?? card.memory ?? null);
+        }
       })
       .catch((e) => setActionError(e instanceof Error ? e.message : "Thread load failed"))
       .finally(() => setThreadLoading(false));
@@ -181,6 +189,11 @@ export default function KanbanBoard({
           card={active}
           thread={thread}
           threadLoading={threadLoading}
+          memory={memory}
+          onMemorySaved={(updated) => {
+            setMemory(updated);
+            onChanged();
+          }}
           error={actionError}
           onClose={closeDrawer}
           onApprove={(draftText) => doAction(active, "approve", draftText)}

@@ -4,21 +4,26 @@ import {
   type DashboardPayload,
   type DraftOption,
   type ThreadMessage,
+  type ChatMemorySummary,
 } from "@/lib/dashboard";
 import {
+  type ChatMemoryRow,
   type ConversationRow,
   type TriageRow,
   approveTriageAtomic,
   dismissTriageAtomic,
+  getChatMemory,
   getContact,
   getTriageRecord,
   handleConversationClosed,
   insertOutbox,
+  listChatMemories,
   listContacts,
   listConversationsByStatus,
   listTriageByStatus,
   markOutboxFailed,
   reconcileOutboundMessage,
+  updateChatMemoryNotes,
   upsertContact,
   upsertConversation,
 } from "@/lib/crm-db";
@@ -116,10 +121,24 @@ function draftOptionsFromRecord(record: TriageRow): DraftOption[] | null {
   return record.draft_reply ? [{ label: "Suggested", text: record.draft_reply }] : null;
 }
 
+/** Browser-safe projection of a crm.db chat_memory row. */
+function toChatMemorySummary(row: ChatMemoryRow): ChatMemorySummary {
+  return {
+    conversationId: row.conversation_id,
+    summary: row.summary,
+    facts: row.facts,
+    open_commitments: row.open_commitments,
+    tone: row.tone,
+    last_message_ts: row.last_message_ts,
+    updated_at: row.updated_at,
+  };
+}
+
 function triageCard(
   record: TriageRow,
   contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
   status: string,
+  memory: ChatMemorySummary | null,
 ): DashboardCard {
   const entities = record.extracted_entities;
   const refTag =
@@ -144,6 +163,7 @@ function triageCard(
     draftOptions: draftOptionsFromRecord(record),
     rawMessage: record.raw_message,
     createdAt: record.created_at,
+    memory,
   };
 }
 
@@ -151,6 +171,7 @@ function conversationCard(
   conv: ConversationRow,
   contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
   status: string,
+  memory: ChatMemorySummary | null,
 ): DashboardCard {
   return {
     kind: "conversation",
@@ -161,6 +182,7 @@ function conversationCard(
     senderRole: contact?.sender_role ?? null,
     refTag: null,
     createdAt: conv.last_message_at,
+    memory,
   };
 }
 
@@ -220,21 +242,24 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
   const pendingByConv = new Set(pendingRecords.map((r) => r.conversation_id));
   const contactsById = new Map(listContacts().map((c) => [c.id, c]));
   const contactOf = (conversationId: string) => contactsById.get(conversationId);
+  const memoryByConv = new Map(listChatMemories().map((m) => [m.conversation_id, toChatMemorySummary(m)]));
+  const memoryOf = (conversationId: string): ChatMemorySummary | null =>
+    memoryByConv.get(conversationId) ?? null;
 
   const actionNeeded = pendingRecords
-    .map((r) => triageCard(r, contactOf(r.conversation_id), "pending_approval"))
+    .map((r) => triageCard(r, contactOf(r.conversation_id), "pending_approval", memoryOf(r.conversation_id)))
     .sort(
       (a, b) => (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt),
     );
   const dismissed = listTriageByStatus(["dismissed"]).map((r) =>
-    triageCard(r, contactOf(r.conversation_id), "dismissed"),
+    triageCard(r, contactOf(r.conversation_id), "dismissed", memoryOf(r.conversation_id)),
   );
   const waitingOnClient = listConversationsByStatus(["waiting_on_client"])
     .filter((c) => !pendingByConv.has(c.id))
-    .map((c) => conversationCard(c, contactOf(c.id), "waiting_on_client"));
+    .map((c) => conversationCard(c, contactOf(c.id), "waiting_on_client", memoryOf(c.id)));
   const handled = listConversationsByStatus(["closed"])
     .filter((c) => !pendingByConv.has(c.id))
-    .map((c) => conversationCard(c, contactOf(c.id), "closed"));
+    .map((c) => conversationCard(c, contactOf(c.id), "closed", memoryOf(c.id)));
 
   return {
     actionNeeded,
@@ -255,6 +280,33 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
     content: m.text ?? "(media message — text not available)",
     created_at: new Date(m.timestamp * 1000).toISOString(),
   }));
+}
+
+/** Stage 1 mini-memory for one conversation; null when the chat has none yet. */
+export function localChatMemory(conversationId: string): ChatMemorySummary | null {
+  const row = getChatMemory(conversationId);
+  return row ? toChatMemorySummary(row) : null;
+}
+
+export interface ChatMemoryPatch {
+  summary?: string;
+  facts?: Record<string, string>;
+  open_commitments?: string;
+  tone?: string;
+}
+
+/**
+ * Persist a human memory edit from the review drawer (`last_message_ts` is
+ * deliberately preserved — see updateChatMemoryNotes) and nudge SSE listeners
+ * so open dashboards re-read the board.
+ */
+export function localUpdateChatMemory(
+  conversationId: string,
+  patch: ChatMemoryPatch,
+): ChatMemorySummary {
+  const row = updateChatMemoryNotes(conversationId, patch);
+  notifyLocal();
+  return toChatMemorySummary(row);
 }
 
 export interface LocalActionResult {

@@ -1,12 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { DashboardCard, ThreadMessage } from "@/lib/dashboard";
+import type { ChatMemorySummary, DashboardCard, ThreadMessage } from "@/lib/dashboard";
 
 interface Props {
   card: DashboardCard;
   thread: ThreadMessage[];
   threadLoading: boolean;
+  memory: ChatMemorySummary | null;
+  /** Called after a successful PUT /api/memory with the persisted memory. */
+  onMemorySaved: (memory: ChatMemorySummary) => void | Promise<void>;
   error: string | null;
   onClose: () => void;
   onApprove: (draftText: string) => void | Promise<void>;
@@ -46,6 +49,8 @@ export default function ReviewDrawer({
   card,
   thread,
   threadLoading,
+  memory,
+  onMemorySaved,
   error,
   onClose,
   onApprove,
@@ -80,6 +85,99 @@ export default function ReviewDrawer({
   const draftOptions = (card.draftOptions ?? []).filter(
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
   );
+
+  // ---- Per-chat mini-memory (Stage 1) view + edit ----
+  const [memoryEditing, setMemoryEditing] = useState(false);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [memorySavedFlash, setMemorySavedFlash] = useState(false);
+  const [memSummary, setMemSummary] = useState("");
+  const [memCommitments, setMemCommitments] = useState("");
+  const [memTone, setMemTone] = useState("");
+  const [memFacts, setMemFacts] = useState<{ key: string; value: string }[]>([]);
+
+  const dash = (value: string | undefined): string =>
+    value && value.trim() && value.trim() !== "-" ? value.trim() : "";
+
+  // Re-sync the edit form whenever the memory snapshot changes (drawer open,
+  // thread fetch, or a successful save).
+  useEffect(() => {
+    setMemSummary(memory?.summary ?? "");
+    setMemCommitments(dash(memory?.open_commitments));
+    setMemTone(dash(memory?.tone));
+    setMemFacts(
+      Object.entries(memory?.facts ?? {}).map(([key, value]) => ({ key, value: String(value) })),
+    );
+    setMemoryEditing(false);
+    setMemoryError(null);
+  }, [memory]);
+
+  // A different card always clears the saved flash and edit mode.
+  useEffect(() => {
+    setMemorySavedFlash(false);
+    setMemoryEditing(false);
+  }, [card]);
+
+  const memoryFactEntries = Object.entries(memory?.facts ?? {}).filter(
+    ([key, value]) => key.trim() && String(value).trim(),
+  );
+  const memoryEmpty =
+    !memory ||
+    (!memory.summary.trim() &&
+      memoryFactEntries.length === 0 &&
+      !memory.open_commitments.trim() &&
+      !memory.tone.trim());
+
+  const cancelMemoryEdit = () => {
+    setMemoryEditing(false);
+    setMemoryError(null);
+    setMemSummary(memory?.summary ?? "");
+    setMemCommitments(dash(memory?.open_commitments));
+    setMemTone(dash(memory?.tone));
+    setMemFacts(
+      Object.entries(memory?.facts ?? {}).map(([key, value]) => ({ key, value: String(value) })),
+    );
+  };
+
+  const saveMemory = async (): Promise<void> => {
+    if (memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      const facts: Record<string, string> = {};
+      for (const row of memFacts) {
+        const key = row.key.trim();
+        if (!key) continue;
+        facts[key] = row.value.trim();
+      }
+      const res = await fetch("/api/memory", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          conversationId: card.conversationId,
+          summary: memSummary,
+          facts,
+          open_commitments: memCommitments,
+          tone: memTone,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        memory?: ChatMemorySummary;
+        message?: string;
+      };
+      if (!res.ok || !body.memory) {
+        throw new Error(body.message ?? `Memory save failed (${res.status})`);
+      }
+      setMemoryEditing(false);
+      setMemorySavedFlash(true);
+      window.setTimeout(() => setMemorySavedFlash(false), 2500);
+      await onMemorySaved(body.memory);
+    } catch (e) {
+      setMemoryError(e instanceof Error ? e.message : "Memory save failed");
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
 
   return (
     <>
@@ -157,6 +255,177 @@ export default function ReviewDrawer({
                     </p>
                   </div>
                 ))
+              )}
+            </div>
+          </section>
+
+          {/* Per-chat mini-memory (Stage 1) */}
+          <section>
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  Per-Chat Mini-Memory
+                </span>
+                {memorySavedFlash && (
+                  <span className="text-[11px] font-bold text-emerald-700">Saved.</span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => (memoryEditing ? cancelMemoryEdit() : setMemoryEditing(true))}
+                className="text-[11px] font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition"
+              >
+                {memoryEditing ? "Cancel Edit" : "Edit Notes"}
+              </button>
+            </div>
+            <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-4 space-y-2.5 text-xs">
+              {memoryEditing ? (
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="memory-summary" className="text-slate-400 text-[11px] block font-semibold">
+                      Summary
+                    </label>
+                    <textarea
+                      id="memory-summary"
+                      rows={2}
+                      value={memSummary}
+                      onChange={(e) => setMemSummary(e.target.value)}
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="memory-tone" className="text-slate-400 text-[11px] block font-semibold">
+                      Tone
+                    </label>
+                    <input
+                      id="memory-tone"
+                      value={memTone}
+                      onChange={(e) => setMemTone(e.target.value)}
+                      placeholder="direct / warm / urgent…"
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="memory-commitments" className="text-slate-400 text-[11px] block font-semibold">
+                      Open Commitments
+                    </label>
+                    <textarea
+                      id="memory-commitments"
+                      rows={2}
+                      value={memCommitments}
+                      onChange={(e) => setMemCommitments(e.target.value)}
+                      placeholder="e.g. send floor plan; confirm Sat 3pm viewing"
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                  </div>
+                  <div>
+                    <span className="text-slate-400 text-[11px] block font-semibold">Facts (key: value)</span>
+                    <div className="mt-1 space-y-1.5">
+                      {memFacts.map((row, i) => (
+                        <div key={i} className="flex items-center gap-1.5">
+                          <input
+                            value={row.key}
+                            onChange={(e) =>
+                              setMemFacts((rows) =>
+                                rows.map((r, j) => (j === i ? { ...r, key: e.target.value } : r)),
+                              )
+                            }
+                            placeholder="key"
+                            className="w-1/3 bg-white border border-slate-300 rounded-lg p-1.5 text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                          />
+                          <input
+                            value={row.value}
+                            onChange={(e) =>
+                              setMemFacts((rows) =>
+                                rows.map((r, j) => (j === i ? { ...r, value: e.target.value } : r)),
+                              )
+                            }
+                            placeholder="value"
+                            className="flex-1 bg-white border border-slate-300 rounded-lg p-1.5 text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setMemFacts((rows) => rows.filter((_, j) => j !== i))}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                            aria-label="Remove fact"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setMemFacts((rows) => [...rows, { key: "", value: "" }])}
+                        className="text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
+                      >
+                        + Add Fact
+                      </button>
+                    </div>
+                  </div>
+                  {memoryError && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2">
+                      {memoryError}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={memoryBusy}
+                      onClick={() => void saveMemory()}
+                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold transition disabled:opacity-50"
+                    >
+                      {memoryBusy ? "Saving…" : "Save Memory"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={memoryBusy}
+                      onClick={cancelMemoryEdit}
+                      className="px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-slate-600 rounded-lg text-[11px] font-semibold transition disabled:opacity-50"
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              ) : memoryEmpty ? (
+                <p className="text-slate-500 italic">No memory notes yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {memory?.summary?.trim() && (
+                    <div>
+                      <span className="text-slate-400 text-[11px] block">Summary:</span>
+                      <p className="font-medium text-slate-800 mt-0.5">{memory.summary}</p>
+                    </div>
+                  )}
+                  {memoryFactEntries.length > 0 && (
+                    <div>
+                      <span className="text-slate-400 text-[11px] block">Facts:</span>
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        {memoryFactEntries.map(([key, value]) => (
+                          <span
+                            key={key}
+                            className="bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium"
+                          >
+                            {key}: {String(value)}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {memory?.open_commitments?.trim() && (
+                    <div>
+                      <span className="text-slate-400 text-[11px] block">Open commitments:</span>
+                      <p className="font-medium text-slate-800 mt-0.5">{memory.open_commitments}</p>
+                    </div>
+                  )}
+                  {memory?.tone?.trim() && (
+                    <div>
+                      <span className="text-slate-400 text-[11px] block">Tone:</span>
+                      <span className="inline-block bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium mt-0.5">
+                        {memory.tone}
+                      </span>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </section>

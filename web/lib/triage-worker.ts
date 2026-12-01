@@ -1,3 +1,4 @@
+import http from "node:http";
 import {
   type InsertTriageInput,
   hasTriageRecord,
@@ -7,6 +8,7 @@ import {
   upsertConversation,
 } from "@/lib/crm-db";
 import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
+import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { notifyLocalEvent } from "@/lib/local-events";
 import {
   type WaChat,
@@ -121,16 +123,22 @@ export function getTriageWorkerStatus(): TriageWorkerStatus {
 
 // ---- LLM classification (mock-aware, heuristic fallback) ----
 
+/**
+ * Stage 2: triage the target message with the chat's Stage 1 memory notes
+ * prepended (`memoryContext`). Mock mode and LLM failures fall back to
+ * deterministic heuristics so a card always lands.
+ */
 async function classifyMessage(
   history: WaMessage[],
   targetMsg: WaMessage,
+  memoryContext?: string,
 ): Promise<TriageResult> {
   if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
   const contextText = history
     .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
     .join("\n");
   try {
-    return await callTriageLLM(contextText, targetMsg.text ?? "");
+    return await callTriageLLM(contextText, targetMsg.text ?? "", { memoryContext });
   } catch (error) {
     console.error(
       "[triage-worker] LLM triage failed; falling back to heuristics:",
@@ -173,7 +181,27 @@ async function triagePipeline(
       created_at: createdAt,
     });
 
-    const result = await classifyMessage(history, targetMsg);
+    // Stage 1 context: when only the fallback single-message history is
+    // available, top it up with the daemon's latest messages so the memory
+    // update sees real context. Never blocks triage on a fetch failure.
+    let stageHistory = history;
+    if (stageHistory.length <= 1) {
+      try {
+        const fetched = await fetchMessages(chatJid, 20);
+        if (fetched.length > stageHistory.length) stageHistory = fetched;
+      } catch (error) {
+        console.error(
+          "[triage-worker] Stage 1 history top-up failed:",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+
+    // Stage 1 — per-chat mini-memory update (heuristic fallback inside).
+    const memory = await updateChatMemoryStage1(chatJid, stageHistory, targetMsg);
+
+    // Stage 2 — memory-aware triage with 2–3 labeled reply options.
+    const result = await classifyMessage(stageHistory, targetMsg, formatMemoryForPrompt(memory));
 
     const input: InsertTriageInput = {
       id: targetRecordId,
@@ -226,7 +254,8 @@ async function runTriageTask(
     let history = prefetchedHistory ?? [];
     if (history.length === 0) {
       try {
-        history = await fetchMessages(chatJid, 10);
+        // 20 messages so Stage 1's first memory update sees real context.
+        history = await fetchMessages(chatJid, 20);
       } catch (error) {
         console.error(
           "[triage-worker] history fetch failed:",
@@ -509,45 +538,93 @@ interface DaemonEvent {
   message?: WaMessage;
 }
 
-/** Read one SSE session to completion. Throws on connect failure/stream error. */
-async function readEventStream(signal: AbortSignal | null): Promise<void> {
-  const res = await fetch(`${backendBaseUrl()}/api/events`, {
-    headers: { accept: "text/event-stream" },
-    cache: "no-store",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`events stream unavailable (HTTP ${res.status})`);
-  }
-  workerState().loop.streamOpen = true;
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        let payload: DaemonEvent | null = null;
-        try {
-          payload = JSON.parse(trimmed.slice(5).trim()) as DaemonEvent;
-        } catch {
-          continue;
+/**
+ * Read one SSE session to completion. Throws on connect failure/stream error.
+ *
+ * Uses `node:http` instead of `fetch` ON PURPOSE: Next.js patches the global
+ * fetch for its caching/instrumentation layer, and inside the server runtime
+ * that patch terminates long-lived SSE response bodies almost immediately
+ * (observed as undici's `TypeError: terminated` right after the daemon's
+ * hello event). A raw http request bypasses the patch and keeps the stream
+ * open for the worker's lifetime.
+ *
+ * Events are handled strictly in order: each parsed payload is appended to a
+ * promise chain, so a slow handler (LLM call) back-pressures the queue exactly
+ * like the previous read-loop did.
+ */
+function readEventStream(signal: AbortSignal | null): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const url = new URL(`${backendBaseUrl()}/api/events`);
+    const request = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port || (url.protocol === "https:" ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: { accept: "text/event-stream" },
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          reject(new Error(`events stream unavailable (HTTP ${res.statusCode ?? "none"})`));
+          return;
         }
-        if (!payload?.type) continue;
-        await handleDaemonEvent(payload);
-      }
-    }
-  } finally {
-    workerState().loop.streamOpen = false;
-    void reader.cancel().catch(() => {});
-  }
+        workerState().loop.streamOpen = true;
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let chain: Promise<void> = Promise.resolve();
+        const feed = (chunk: Buffer | string): void => {
+          buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            let payload: DaemonEvent | null = null;
+            try {
+              payload = JSON.parse(trimmed.slice(5).trim()) as DaemonEvent;
+            } catch {
+              continue;
+            }
+            if (!payload?.type) continue;
+            chain = chain.then(
+              () => handleDaemonEvent(payload as DaemonEvent),
+              () => undefined,
+            );
+          }
+        };
+        res.on("data", feed);
+        res.on("error", (error) => {
+          workerState().loop.streamOpen = false;
+          reject(error);
+        });
+        res.on("end", () => {
+          workerState().loop.streamOpen = false;
+          // Resolve only after every queued handler has settled, so a burst
+          // of events that arrived just before the close is fully processed.
+          chain.then(
+            () => resolve(),
+            () => resolve(),
+          );
+        });
+      },
+    );
+    request.on("error", (error) => {
+      workerState().loop.streamOpen = false;
+      reject(error);
+    });
+    signal?.addEventListener(
+      "abort",
+      () => {
+        request.destroy();
+        workerState().loop.streamOpen = false;
+        resolve();
+      },
+      { once: true },
+    );
+    request.end();
+  });
 }
 
 async function runWorkerLoop(state: TriageWorkerState): Promise<void> {
@@ -555,12 +632,14 @@ async function runWorkerLoop(state: TriageWorkerState): Promise<void> {
   while (state.loop.running && !state.loop.abort?.signal.aborted) {
     const signal = state.loop.abort?.signal ?? null;
     state.loop.sessionHadEvents = false;
+    let lastError: string | null = null;
     try {
       await readEventStream(signal);
-      state.loop.lastError = null;
+      lastError = "eof";
     } catch (error) {
       if (signal?.aborted) break;
-      state.loop.lastError = error instanceof Error ? error.message : String(error);
+      lastError = error instanceof Error ? error.message : String(error);
+      state.loop.lastError = lastError;
     }
     if (!state.loop.running || signal?.aborted) break;
 
@@ -568,7 +647,7 @@ async function runWorkerLoop(state: TriageWorkerState): Promise<void> {
     const delay = BACKOFF_STEPS_MS[Math.min(backoffIndex, BACKOFF_STEPS_MS.length - 1)];
     backoffIndex = Math.min(backoffIndex + 1, BACKOFF_STEPS_MS.length - 1);
     console.error(
-      `[triage-worker] SSE stream ended; reconnecting in ${delay}ms (attempt ${state.loop.reconnects})`,
+      `[triage-worker] SSE stream ended (${lastError}); reconnecting in ${delay}ms (attempt ${state.loop.reconnects})`,
     );
     await sleep(delay, signal);
     // A session that actually delivered events resets the backoff schedule.

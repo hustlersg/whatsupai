@@ -68,6 +68,17 @@ export interface OutboxRow {
   sent_at: string | null;
 }
 
+/** One per-chat rolling mini-memory row (Stage 1 output; PLAN.md § chat_memory). */
+export interface ChatMemoryRow {
+  conversation_id: string;
+  summary: string;
+  facts: Record<string, string>;
+  open_commitments: string;
+  tone: string;
+  last_message_ts: number;
+  updated_at: string;
+}
+
 function resolveDbPath(): string {
   if (process.env.CRM_DB_PATH) return process.env.CRM_DB_PATH;
   if (process.env.DATA_DIR) return path.join(process.env.DATA_DIR, "crm.db");
@@ -215,6 +226,16 @@ interface TriageSqlRow {
   created_at: string;
 }
 
+interface ChatMemorySqlRow {
+  conversation_id: string;
+  summary: string;
+  facts_json: string;
+  open_commitments: string;
+  tone: string;
+  last_message_ts: number;
+  updated_at: string;
+}
+
 function toContact(row: ContactSqlRow): ContactRow {
   return {
     id: row.id,
@@ -243,6 +264,15 @@ function toTriage(row: TriageSqlRow): TriageRow {
     status: row.status as TriageStatus,
     created_at: row.created_at,
   };
+}
+
+/** Tolerant facts reader: coerces any parsed JSON object to a string record. */
+function toFacts(parsed: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(parsed)
+      .filter(([key]) => key.trim().length > 0)
+      .map(([key, value]) => [key, value === null || value === undefined ? "" : String(value)]),
+  );
 }
 
 // ---- Contacts & conversations ----
@@ -677,6 +707,159 @@ export function markOutboxFailed(id: string, errorLog: string): void {
 
 export function getOutboxRow(id: string): OutboxRow | null {
   return (crmDb().prepare("select * from outbox where id = ?").get(id) as OutboxRow | undefined) ?? null;
+}
+
+// ---- Chat memory (Stage 1 per-chat rolling mini-memory) ----
+
+function toChatMemory(row: ChatMemorySqlRow): ChatMemoryRow {
+  return {
+    conversation_id: row.conversation_id,
+    summary: row.summary,
+    facts: toFacts(parseJson(row.facts_json)),
+    open_commitments: row.open_commitments,
+    tone: row.tone,
+    last_message_ts: row.last_message_ts,
+    updated_at: row.updated_at,
+  };
+}
+
+export function getChatMemory(conversationId: string): ChatMemoryRow | null {
+  const row = crmDb()
+    .prepare("select * from chat_memory where conversation_id = ?")
+    .get(conversationId) as ChatMemorySqlRow | undefined;
+  return row ? toChatMemory(row) : null;
+}
+
+export function listChatMemories(): ChatMemoryRow[] {
+  const rows = crmDb()
+    .prepare("select * from chat_memory order by updated_at desc")
+    .all() as ChatMemorySqlRow[];
+  return rows.map(toChatMemory);
+}
+
+export interface UpsertChatMemoryInput {
+  conversation_id: string;
+  summary: string;
+  facts: Record<string, string>;
+  open_commitments: string;
+  tone: string;
+  last_message_ts: number;
+}
+
+/**
+ * Persist a Stage 1 memory update. In one transaction:
+ * 1. fallback contact + conversation rows when missing (insert or ignore —
+ *    never clobbers an existing contact name or conversation status);
+ * 2. upsert the memory row, moving `last_message_ts` FORWARD ONLY
+ *    (`max(existing, excluded)`) — a clock-skewed message can never rewind
+ *    the incremental-memory watermark and re-process old messages.
+ */
+export function upsertChatMemory(input: UpsertChatMemoryInput): ChatMemoryRow {
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction(() => {
+    database
+      .prepare(
+        `insert or ignore into contacts
+           (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now);
+    database
+      .prepare(
+        `insert or ignore into conversations
+           (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now, now);
+    database
+      .prepare(
+        `insert into chat_memory
+           (conversation_id, summary, facts_json, open_commitments, tone, last_message_ts, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?)
+         on conflict(conversation_id) do update set
+           summary = excluded.summary,
+           facts_json = excluded.facts_json,
+           open_commitments = excluded.open_commitments,
+           tone = excluded.tone,
+           last_message_ts = max(chat_memory.last_message_ts, excluded.last_message_ts),
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.conversation_id,
+        input.summary,
+        JSON.stringify(input.facts ?? {}),
+        input.open_commitments,
+        input.tone,
+        input.last_message_ts,
+        now,
+      );
+  });
+  tx();
+  const row = getChatMemory(input.conversation_id);
+  if (!row) throw new Error(`chat_memory upsert failed for ${input.conversation_id}`);
+  return row;
+}
+
+/**
+ * Human drawer edit (manual memory notes). Merges ONLY the provided fields
+ * over the existing row and creates the row (with fallback contact +
+ * conversation, `last_message_ts` = 0) when missing. `last_message_ts` is
+ * deliberately NEVER moved here — a human edit must not skip future inbound
+ * messages (watermark jumped ahead) nor re-process old ones (rewound).
+ */
+export function updateChatMemoryNotes(
+  conversationId: string,
+  patch: { summary?: string; facts?: Record<string, string>; open_commitments?: string; tone?: string },
+): ChatMemoryRow {
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction((): ChatMemoryRow => {
+    database
+      .prepare(
+        `insert or ignore into contacts
+           (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(conversationId, conversationId, now);
+    database
+      .prepare(
+        `insert or ignore into conversations
+           (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)`,
+      )
+      .run(conversationId, conversationId, now, now);
+    const existing = getChatMemory(conversationId);
+    const summary = patch.summary ?? existing?.summary ?? "";
+    const facts = patch.facts ?? existing?.facts ?? {};
+    const openCommitments = patch.open_commitments ?? existing?.open_commitments ?? "";
+    const tone = patch.tone ?? existing?.tone ?? "";
+    database
+      .prepare(
+        `insert into chat_memory
+           (conversation_id, summary, facts_json, open_commitments, tone, last_message_ts, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?)
+         on conflict(conversation_id) do update set
+           summary = excluded.summary,
+           facts_json = excluded.facts_json,
+           open_commitments = excluded.open_commitments,
+           tone = excluded.tone,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        conversationId,
+        summary,
+        JSON.stringify(facts),
+        openCommitments,
+        tone,
+        existing?.last_message_ts ?? 0,
+        now,
+      );
+    const row = getChatMemory(conversationId);
+    if (!row) throw new Error(`chat_memory update failed for ${conversationId}`);
+    return row;
+  });
+  return tx();
 }
 
 // ---- Settings (key/value store backing the multi-instance LLM router) ----

@@ -1,5 +1,7 @@
-import type { ChatSummary, DashboardCard, DashboardContact, DashboardPayload, DraftOption, ThreadMessage } from "@/lib/dashboard";
+import type { ChatMemorySummary, ChatSummary, DashboardCard, DashboardContact, DashboardPayload, DraftOption, ThreadMessage } from "@/lib/dashboard";
 import type { TriageResult } from "@/lib/triage";
+import { mockMemoryUpdate } from "@/lib/memory";
+import type { WaMessage } from "@/lib/wa-daemon";
 
 /**
  * Demo/mock backend: `TRIAGE_MOCK=true` (and Supabase absent) swaps the
@@ -7,6 +9,7 @@ import type { TriageResult } from "@/lib/triage";
  * full approve/dismiss loop can be demoed with zero external services.
  * Note: `next start` is single-process, so a module-level Map is durable
  * enough for a demo. Not for production use — writes are lost on restart.
+ * Memory lives in the same RAM store — mock mode never touches crm.db.
  */
 
 interface MockConversation {
@@ -242,11 +245,65 @@ function makeThreads(): Record<string, ThreadMessage[]> {
   };
 }
 
+function makeMemories(): Record<string, ChatMemorySummary> {
+  const memory = (
+    conversationId: string,
+    summary: string,
+    facts: Record<string, string>,
+    open_commitments: string,
+    tone: string,
+    minutesAgo: number,
+  ): ChatMemorySummary => ({
+    conversationId,
+    summary,
+    facts,
+    open_commitments,
+    tone,
+    last_message_ts: Math.floor((now - minutesAgo * 60_000) / 1000),
+    updated_at: iso(minutesAgo),
+  });
+  return {
+    "conv-dave": memory(
+      "conv-dave",
+      "Dave Lim: interested in Marina One Residences; wants 2BR (also open to 3BR); asked to view Saturday 3pm.",
+      { name: "Dave Lim", property: "Marina One Residences", bedrooms: "2BR", viewing_time: "saturday 3pm" },
+      "confirm Sat 3pm viewing slot",
+      "direct",
+      8,
+    ),
+    "conv-marcus": memory(
+      "conv-marcus",
+      "Marcus Chen: asking availability and PSF at Midtown Modern 3BR.",
+      { name: "Marcus Chen", property: "Midtown Modern", bedrooms: "3BR" },
+      "-",
+      "curious",
+      25,
+    ),
+    "conv-raymond": memory(
+      "conv-raymond",
+      "Raymond Tan: waiting on Amber Park floor plan and renovation completion date.",
+      { name: "Raymond Tan", property: "Amber Park" },
+      "send floor plan; confirm renovation end date",
+      "practical",
+      50,
+    ),
+    "conv-spam": memory(
+      "conv-spam",
+      "FIFO Blaster: bulk loan-promotion broadcast; no property intent.",
+      { name: "FIFO Blaster" },
+      "-",
+      "spammy",
+      40,
+    ),
+  };
+}
+
 export interface MockState {
   contacts: DashboardContact[];
   conversations: MockConversation[];
   triage: MockTriageRecord[];
   threads: Record<string, ThreadMessage[]>;
+  memories: Record<string, ChatMemorySummary>;
   seq: number;
 }
 
@@ -259,6 +316,7 @@ export function mockState(): MockState {
       conversations: makeConversations(),
       triage: makeTriage(),
       threads: makeThreads(),
+      memories: makeMemories(),
       seq: 0,
     };
   }
@@ -266,7 +324,8 @@ export function mockState(): MockState {
 }
 
 function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
-  const conversation = mockState().conversations.find((c) => c.id === row.conversation_id);
+  const s = mockState();
+  const conversation = s.conversations.find((c) => c.id === row.conversation_id);
   const contact = conversation?.contact ?? null;
   const entities = row.extracted_entities;
   const refTag =
@@ -291,6 +350,7 @@ function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
     draftOptions: row.draft_options?.length ? row.draft_options : null,
     rawMessage: row.message,
     createdAt: row.created_at,
+    memory: s.memories[row.conversation_id] ?? null,
   };
 }
 
@@ -333,6 +393,7 @@ export function mockDashboardPayload(): DashboardPayload {
       senderRole: r.contact.sender_role,
       refTag: null,
       createdAt: r.last_message_at,
+      memory: s.memories[r.id] ?? null,
     }));
   const handled = s.conversations
     .filter((r) => r.status === "closed")
@@ -345,6 +406,7 @@ export function mockDashboardPayload(): DashboardPayload {
       senderRole: r.contact.sender_role,
       refTag: null,
       createdAt: r.last_message_at,
+      memory: s.memories[r.id] ?? null,
     }));
   return { actionNeeded, waitingOnClient, handled, dismissed, contacts: s.contacts, chats: mockChats() };
 }
@@ -358,6 +420,41 @@ export function mockThreadMessages(conversationId: string): ThreadMessage[] | nu
   const triage = s.triage.find((r) => r.conversation_id === conversationId);
   if (!triage) return null;
   return [{ direction: "inbound", content: triage.message, created_at: triage.created_at }];
+}
+
+// ---- Per-chat mini-memory (RAM-only — mock mode never touches crm.db) ----
+
+/** Memory notes for one conversation; null when the chat has none yet. */
+export function mockChatMemory(conversationId: string): ChatMemorySummary | null {
+  return mockState().memories[conversationId] ?? null;
+}
+
+export interface MockChatMemoryPatch {
+  summary?: string;
+  facts?: Record<string, string>;
+  open_commitments?: string;
+  tone?: string;
+}
+
+/** Human drawer edit in RAM: merges provided fields, `last_message_ts` preserved. */
+export function mockUpdateChatMemory(
+  conversationId: string,
+  patch: MockChatMemoryPatch,
+): ChatMemorySummary {
+  const s = mockState();
+  const existing = s.memories[conversationId];
+  const updated: ChatMemorySummary = {
+    conversationId,
+    summary: patch.summary ?? existing?.summary ?? "",
+    facts: patch.facts ?? existing?.facts ?? {},
+    open_commitments: patch.open_commitments ?? existing?.open_commitments ?? "",
+    tone: patch.tone ?? existing?.tone ?? "",
+    last_message_ts: existing?.last_message_ts ?? 0,
+    updated_at: new Date().toISOString(),
+  };
+  s.memories[conversationId] = updated;
+  notifyListeners();
+  return updated;
 }
 
 /** Mirrors the real approve/dismiss flow, then notifies SSE listeners. */
@@ -409,8 +506,10 @@ export function notifyListeners(): void {
 /**
  * Mock-mode equivalent of the real runTriage Supabase writes: appends the
  * triaged message into the fixture store (new conversation + triage record),
- * bumps the conversation to action_needed, and fires the SSE listeners so the
- * dashboard refreshes. Mirrors /api/dashboard's read model.
+ * bumps the conversation to action_needed, updates the per-chat mini-memory
+ * (mockMemoryUpdate — the same heuristic Stage 1 falls back to), and fires
+ * the SSE listeners so the dashboard refreshes. Mirrors /api/dashboard's read
+ * model.
  */
 export function addMockTriagedMessage(
   messageId: string,
@@ -420,6 +519,7 @@ export function addMockTriagedMessage(
 ): void {
   const s = mockState();
   const nowIso = new Date().toISOString();
+  const nowTs = Math.floor(Date.now() / 1000);
   let conversation = s.conversations.find((c) => c.id === conversationId);
   if (!conversation) {
     conversation = {
@@ -447,6 +547,44 @@ export function addMockTriagedMessage(
       { direction: "inbound", content, created_at: nowIso },
     ];
   }
+
+  // Stage 1 equivalent: merge the new inbound into the chat's mini-memory.
+  const existingMemory = s.memories[conversationId] ?? null;
+  const existingRow = existingMemory
+    ? {
+        conversation_id: existingMemory.conversationId,
+        summary: existingMemory.summary,
+        facts: existingMemory.facts,
+        open_commitments: existingMemory.open_commitments,
+        tone: existingMemory.tone,
+        last_message_ts: existingMemory.last_message_ts,
+        updated_at: existingMemory.updated_at,
+      }
+    : null;
+  const newMessages: WaMessage[] = [
+    {
+      chat_jid: conversationId,
+      id: messageId,
+      from_me: 0,
+      sender_jid: null,
+      push_name: null,
+      text: content,
+      status: 0,
+      timestamp: nowTs,
+      raw: null,
+    },
+  ];
+  const update = mockMemoryUpdate(existingRow, newMessages);
+  s.memories[conversationId] = {
+    conversationId,
+    summary: update.summary,
+    facts: update.facts,
+    open_commitments: update.open_commitments,
+    tone: update.tone,
+    last_message_ts: Math.max(existingRow?.last_message_ts ?? 0, nowTs),
+    updated_at: nowIso,
+  };
+
   s.triage.push({
     id: messageId,
     conversation_id: conversationId,

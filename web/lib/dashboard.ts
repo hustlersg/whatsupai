@@ -65,6 +65,17 @@ export interface DraftOption {
   text: string;
 }
 
+/** Browser-safe projection of a chat's Stage 1 mini-memory (crm.db chat_memory). */
+export interface ChatMemorySummary {
+  conversationId: string;
+  summary: string;
+  facts: Record<string, string>;
+  open_commitments: string;
+  tone: string;
+  last_message_ts: number;
+  updated_at: string;
+}
+
 export interface DashboardCard {
   kind: "triage" | "conversation";
   // triage card fields
@@ -85,6 +96,8 @@ export interface DashboardCard {
   draftOptions?: DraftOption[] | null;
   rawMessage?: string | null;
   createdAt: string;
+  /** Stage 1 per-chat mini-memory (mock + local-backend modes; null in Supabase mode). */
+  memory?: ChatMemorySummary | null;
 }
 
 export interface DashboardPayload {
