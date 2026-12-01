@@ -21,10 +21,19 @@ ExecStart=/bin/sh -c 'export PORT="${WEB_PORT:?WEB_PORT must be set in instance.
 Restart=always
 RestartSec=3
 TimeoutStopSec=15
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
 ReadWritePaths=/opt/whatsupai/instances/%i
 
 [Install]

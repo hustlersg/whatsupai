@@ -22,6 +22,18 @@ fi
 
 SSH_PORT="${SSH_PORT:-22}"
 BASE_DIR="${WHATSUPAI_BASE_DIR:-/opt/whatsupai}"
+CADDY_TLS="${CADDY_TLS:-internal}"
+CADDY_HOST="${CADDY_HOST:-}"
+CADDY_AUTH_USER="${CADDY_AUTH_USER:-}"
+CADDY_AUTH_HASH="${CADDY_AUTH_HASH:-}"
+ALLOW_NO_AUTH="${ALLOW_NO_AUTH:-0}"
+
+if [[ "$CADDY_TLS" != "off" && ( -z "$CADDY_AUTH_USER" || -z "$CADDY_AUTH_HASH" ) && "$ALLOW_NO_AUTH" != "1" ]]; then
+  echo "ERROR: CADDY_AUTH_USER and CADDY_AUTH_HASH are required when CADDY_TLS=$CADDY_TLS." >&2
+  echo "Generate a hash with: caddy hash-password --plaintext 'your-team-password'" >&2
+  exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 TARBALL="$ROOT_DIR/dist/whatsupai-linux-bundle.tar.gz"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -32,7 +44,7 @@ echo "==> Uploading bundle to $SSH_TARGET..."
 scp -P "$SSH_PORT" "$TARBALL" "$SSH_TARGET:/tmp/whatsupai-linux-bundle-${STAMP}.tar.gz"
 
 echo "==> Installing release $STAMP on $SSH_TARGET..."
-ssh -p "$SSH_PORT" "$SSH_TARGET" bash -s -- "$STAMP" "$BASE_DIR" "${CADDY_TLS:-internal}" "${CADDY_HOST:-}" "${CADDY_AUTH_USER:-}" "${CADDY_AUTH_HASH:-}" <<'REMOTE'
+ssh -p "$SSH_PORT" "$SSH_TARGET" bash -s -- "$STAMP" "$BASE_DIR" "$CADDY_TLS" "$CADDY_HOST" "$CADDY_AUTH_USER" "$CADDY_AUTH_HASH" "$ALLOW_NO_AUTH" <<'REMOTE'
 set -euo pipefail
 STAMP="$1"
 BASE_DIR="$2"
@@ -40,6 +52,7 @@ CADDY_TLS="$3"
 CADDY_HOST="$4"
 CADDY_AUTH_USER="$5"
 CADDY_AUTH_HASH="$6"
+ALLOW_NO_AUTH="$7"
 
 TAR="/tmp/whatsupai-linux-bundle-${STAMP}.tar.gz"
 REL_DIR="$BASE_DIR/releases/$STAMP"
@@ -68,7 +81,7 @@ fi
 
 # Re-render Caddyfile + portal if instances exist.
 if [[ -f "$BASE_DIR/instances.json" ]]; then
-  sudo WHATSUPAI_BASE_DIR="$BASE_DIR" node "$BASE_DIR/current/caddy/render-caddyfile.mjs" \
+  sudo WHATSUPAI_BASE_DIR="$BASE_DIR" ALLOW_NO_AUTH="$ALLOW_NO_AUTH" node "$BASE_DIR/current/caddy/render-caddyfile.mjs" \
     --instances "$BASE_DIR/instances.json" \
     --portal-dir "$BASE_DIR/current/portal" \
     --caddyfile /etc/caddy/Caddyfile

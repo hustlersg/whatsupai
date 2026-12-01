@@ -52,7 +52,7 @@ rsync -a --delete \
   --exclude='.env*' \
   "$DAEMON_DIR/" "$RUNTIME_DIR/backend/whatsapp/"
 
-cp "$ROOT_DIR/.env.example" "$RUNTIME_DIR/shared.env.example"
+cp "$ROOT_DIR/deploy/linux/shared.env.example" "$RUNTIME_DIR/shared.env.example"
 
 echo "==> 3/5 Generating Info.plist and AppIcon.icns..."
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'

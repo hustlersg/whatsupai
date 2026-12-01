@@ -11,6 +11,7 @@ import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "
 import { resolveLlmTarget } from "@/lib/llm";
 import { enrichMessagesWithTranscripts } from "@/lib/asr";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
+import { sanitizeError } from "@/lib/secrets";
 import { loadVisionAttachments } from "@/lib/vision";
 import { notifyLocalEvent } from "@/lib/local-events";
 import {
@@ -176,7 +177,7 @@ async function classifyMessage(
   } catch (error) {
     console.error(
       "[triage-worker] LLM triage failed; falling back to heuristics:",
-      error instanceof Error ? error.message : error,
+      sanitizeError(error),
     );
     return mockTriageResult(targetMsg.text ?? "");
   }

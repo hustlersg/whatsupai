@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifySameOrigin } from "@/lib/csrf";
 import { refreshModels } from "@/lib/model-discovery";
 
 export const runtime = "nodejs";
@@ -12,7 +13,10 @@ export const dynamic = "force-dynamic";
  * values redacted, `?key=…` stripped). In mock mode the catalog is computed
  * but NOT persisted, so `TRIAGE_MOCK=true` never creates crm.db.
  */
-export async function POST(): Promise<NextResponse> {
+export async function POST(request: Request): Promise<NextResponse> {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
   try {
     const result = await refreshModels();
     return NextResponse.json(result);

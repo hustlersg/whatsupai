@@ -51,7 +51,7 @@ cp "$LINUX_DIR/systemd/"* "$BUNDLE_DIR/systemd/"
 cp "$LINUX_DIR/caddy/"* "$BUNDLE_DIR/caddy/"
 cp "$LINUX_DIR/scripts/"* "$BUNDLE_DIR/scripts/"
 chmod +x "$BUNDLE_DIR/scripts/"*.sh "$BUNDLE_DIR/caddy/render-caddyfile.mjs"
-cp "$ROOT_DIR/.env.example" "$BUNDLE_DIR/shared.env.example"
+cp "$LINUX_DIR/shared.env.example" "$BUNDLE_DIR/shared.env.example"
 
 echo "==> 3/4 Verifying Linux x64 native prebuilds and bundle hygiene..."
 for prebuild in \

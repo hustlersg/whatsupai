@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
 import { mockState, mockTriageAction, notifyListeners } from "@/lib/mock";
 import { isBackendConfigured, localTriageAction } from "@/lib/local-backend";
+import { verifySameOrigin } from "@/lib/csrf";
 import { isServiceRoleConfigured, MISSING_ENV_MESSAGE } from "@/lib/dashboard";
 
 export const runtime = "nodejs";
@@ -63,6 +64,9 @@ async function parseBody(request: Request): Promise<{ body: ValidActionBody } | 
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
   const parsed = await parseBody(request);
   if ("error" in parsed) return parsed.error;
   const body = parsed.body;
@@ -157,12 +161,20 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   if (body.action === "dismiss") {
-    const { error } = await supabase
+    const { data: dismissedRows, error } = await supabase
       .from("triage_records")
       .update({ status: "dismissed" })
-      .eq("id", body.triageId!);
+      .eq("id", body.triageId!)
+      .eq("status", "pending_approval")
+      .select("id");
     if (error) {
       return NextResponse.json({ error: "db_error", message: error.message }, { status: 500 });
+    }
+    if (!dismissedRows || dismissedRows.length === 0) {
+      return NextResponse.json(
+        { error: "already_processed", message: "Triage record already processed" },
+        { status: 409 },
+      );
     }
     return NextResponse.json({ ok: true, action: "dismiss" });
   }
@@ -183,7 +195,25 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  // 1. Outbox insert FIRST — if this fails, state stays untouched.
+  // 1. Atomic compare-and-set FIRST so concurrent double-clicks cannot both
+  // insert into outbox and double-send.
+  const { data: claimedRows, error: approveError } = await supabase
+    .from("triage_records")
+    .update({ status: "approved" })
+    .eq("id", body.triageId!)
+    .eq("status", "pending_approval")
+    .select("id");
+  if (approveError) {
+    return NextResponse.json({ error: "db_error", message: approveError.message }, { status: 500 });
+  }
+  if (!claimedRows || claimedRows.length === 0) {
+    return NextResponse.json(
+      { error: "already_processed", message: "Triage record already processed" },
+      { status: 409 },
+    );
+  }
+
+  // 2. Outbox insert — if this fails, roll back the claim so the user can retry.
   const { error: outboxError } = await supabase.from("outbox").insert({
     conversation_id: triage.conversation_id,
     to_phone: contact.phone,
@@ -192,17 +222,12 @@ export async function POST(request: Request): Promise<NextResponse> {
   });
   if (outboxError) {
     console.error("[triage-action] outbox insert failed:", outboxError.message);
+    await supabase
+      .from("triage_records")
+      .update({ status: "pending_approval" })
+      .eq("id", body.triageId!)
+      .eq("status", "approved");
     return NextResponse.json({ error: "db_error", message: outboxError.message }, { status: 500 });
-  }
-
-  // 2. Mark triage approved.
-  const { error: approveError } = await supabase
-    .from("triage_records")
-    .update({ status: "approved" })
-    .eq("id", body.triageId!);
-  if (approveError) {
-    console.error("[triage-action] approve update failed (outbox row already inserted):", approveError.message);
-    return NextResponse.json({ error: "db_error", message: approveError.message }, { status: 500 });
   }
 
   // 3. Move the conversation to waiting_on_client.

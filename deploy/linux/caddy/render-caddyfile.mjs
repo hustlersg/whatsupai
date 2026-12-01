@@ -32,6 +32,12 @@ function loadCaddyEnv(envPath) {
     let v = line.slice(eq + 1).trim()
     if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) {
       v = v.slice(1, -1)
+    } else {
+      const commentIdx = v.indexOf(' #')
+      if (commentIdx >= 0) v = v.slice(0, commentIdx).trim()
+    }
+    if (/[\r\n]/.test(v)) {
+      throw new Error(`Invalid newline in ${envPath} for key ${k}`)
     }
     out[k] = v
   }
@@ -50,6 +56,7 @@ function parseArgs(argv) {
     portalPort: Number(process.env.CADDY_PORTAL_PORT || saved.CADDY_PORTAL_PORT || 8000),
     authUser: process.env.CADDY_AUTH_USER || saved.CADDY_AUTH_USER || '',
     authHash: process.env.CADDY_AUTH_HASH || saved.CADDY_AUTH_HASH || '',
+    allowNoAuth: process.env.ALLOW_NO_AUTH === '1',
   }
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i]
@@ -62,6 +69,7 @@ function parseArgs(argv) {
     else if (k === '--portal-port' && v) { out.portalPort = Number(v); i++ }
     else if (k === '--auth-user' && v !== undefined) { out.authUser = v; i++ }
     else if (k === '--auth-hash' && v !== undefined) { out.authHash = v; i++ }
+    else if (k === '--allow-no-auth') { out.allowNoAuth = true }
   }
   return out
 }
@@ -92,6 +100,18 @@ function authBlock(user, hash) {
 }
 
 const opts = parseArgs(process.argv.slice(2))
+if (opts.tls !== 'off' && (!opts.authUser || !opts.authHash) && !opts.allowNoAuth) {
+  console.error(
+    'ERROR: CADDY_AUTH_USER and CADDY_AUTH_HASH are required when TLS is enabled ' +
+    '(generate hash with `caddy hash-password`, or pass --allow-no-auth / ALLOW_NO_AUTH=1 for local testing).',
+  )
+  process.exit(1)
+}
+if (opts.tls === 'internal' && !opts.host) {
+  console.warn(
+    'WARNING: CADDY_HOST is empty with tls internal — browsers will show a hostname mismatch warning unless CADDY_HOST is set and Caddy internal root CA is trusted.',
+  )
+}
 const raw = fs.existsSync(opts.instances)
   ? JSON.parse(fs.readFileSync(opts.instances, 'utf8'))
   : { instances: [] }

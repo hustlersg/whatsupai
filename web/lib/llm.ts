@@ -2,6 +2,7 @@ import { z } from "zod";
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { getAllSettings } from "./crm-db";
+import { sanitizeError } from "./secrets";
 
 /**
  * Multi-provider LLM adapter (PLAN.md § Background Worker, Two-Stage LLM
@@ -370,7 +371,8 @@ export function parseJsonLoose(text: string): unknown {
 async function assertOk(res: Response, provider: string): Promise<void> {
   if (res.ok) return;
   const body = await res.text().catch(() => "");
-  throw new Error(`${provider} request failed (HTTP ${res.status}): ${body.slice(0, 500) || "(no body)"}`);
+  const safeBody = sanitizeError(body || "(no body)");
+  throw new Error(`${provider} request failed (HTTP ${res.status}): ${safeBody}`);
 }
 
 function parseMessageJson(raw: unknown, schema: z.ZodType<unknown>, provider: string): unknown {
@@ -620,17 +622,21 @@ export async function generateStructured<T>(opts: GenerateStructuredOptions<T>):
       `LLM provider "${opts.provider}" is not configured (missing ${PROVIDER_ENV_KEYS[opts.provider]})`,
     );
   }
-  switch (opts.provider) {
-    case "anthropic":
-      return callAnthropic(opts);
-    case "openai":
-      return callOpenAI(opts);
-    case "gemini":
-      return callGemini(opts);
-    case "openrouter":
-      return callOpenRouter(opts);
-    case "ollama":
-      return callOllama(opts);
+  try {
+    switch (opts.provider) {
+      case "anthropic":
+        return await callAnthropic(opts);
+      case "openai":
+        return await callOpenAI(opts);
+      case "gemini":
+        return await callGemini(opts);
+      case "openrouter":
+        return await callOpenRouter(opts);
+      case "ollama":
+        return await callOllama(opts);
+    }
+  } catch (error) {
+    throw new Error(sanitizeError(error));
   }
   throw new Error(`Unsupported LLM provider: ${opts.provider as string}`);
 }

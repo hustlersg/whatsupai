@@ -25,6 +25,24 @@ if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
   echo "ERROR: slug must match ^[a-z0-9][a-z0-9_-]{0,31}$" >&2
   exit 1
 fi
+if [[ ! "$LABEL" =~ ^[A-Za-z0-9\ ._-]{1,64}$ ]]; then
+  echo "ERROR: label must be 1-64 safe characters ([A-Za-z0-9 ._-])" >&2
+  exit 1
+fi
+for p in "$WA_PORT" "$WEB_PORT" "$CADDY_PORT"; do
+  if [[ ! "$p" =~ ^[0-9]{2,5}$ ]] || (( p < 1024 || p > 65535 )); then
+    echo "ERROR: port '$p' must be an integer in 1024..65535" >&2
+    exit 1
+  fi
+done
+if [[ "$WA_PORT" == "$WEB_PORT" || "$WA_PORT" == "$CADDY_PORT" || "$WEB_PORT" == "$CADDY_PORT" ]]; then
+  echo "ERROR: waPort, webPort, and caddyPort must be distinct" >&2
+  exit 1
+fi
+if [[ -n "$PHONE" && ! "$PHONE" =~ ^[0-9]{6,20}$ ]]; then
+  echo "ERROR: phoneNumber must be 6-20 digits only" >&2
+  exit 1
+fi
 
 BASE_DIR="${WHATSUPAI_BASE_DIR:-/opt/whatsupai}"
 CURRENT_DIR="$BASE_DIR/current"
@@ -39,6 +57,8 @@ cat > "$INST_ENV" <<ENV
 # Per-instance configuration for $SLUG ($LABEL)
 INSTANCE_SLUG=$SLUG
 INSTANCE_NAME=$LABEL
+DATA_DIR=$INST_DIR
+HOST=127.0.0.1
 WA_PORT=$WA_PORT
 WEB_PORT=$WEB_PORT
 WA_BACKEND_URL=http://127.0.0.1:$WA_PORT

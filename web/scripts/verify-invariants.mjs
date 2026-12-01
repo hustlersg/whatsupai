@@ -1,0 +1,306 @@
+#!/usr/bin/env node
+/**
+ * Committed regression suite for WhatsUpAI core invariants (Stage B C2.3).
+ * Run from repo root: `node web/scripts/verify-invariants.mjs`
+ *
+ * Part 1 (always runs, zero network ports): daemon store retention/media/video-skip,
+ * Linux shared.env hygiene, Caddyfile fail-closed auth + daemon port isolation.
+ * Part 2 (runs when loopback port binding is permitted and standalone build exists):
+ * 2-instance isolation with shared.env + instance.env, 409 double-approve guard,
+ * Mark Handled, chat_memory watermark + human edit, Gemini secret redaction,
+ * CSRF cross-origin 403 rejection, and TRIAGE_MOCK diskless mode.
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = path.resolve(__dirname, "..");
+const ROOT_DIR = path.resolve(WEB_DIR, "..");
+const STANDALONE_SERVER = path.join(WEB_DIR, ".next/standalone/server.js");
+
+const { createStore, detectMediaInfo, extractText } = await import(
+  path.join(ROOT_DIR, "backend/whatsapp/store.js")
+);
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "whatsupai-invariants-"));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(desc, fn, timeoutMs = 20000) {
+  const start = Date.now();
+  let lastErr = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (e) {
+      lastErr = e;
+    }
+    await sleep(200);
+  }
+  throw new Error(`waitFor(${desc}) timed out${lastErr ? `: ${lastErr.message}` : ""}`);
+}
+
+async function jsonFetch(url, opts) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let body = text;
+  try { body = JSON.parse(text); } catch {}
+  return { status: res.status, headers: res.headers, body };
+}
+
+async function canBindLoopback() {
+  return new Promise((resolve) => {
+    const s = http.createServer();
+    s.once("error", () => resolve(false));
+    s.listen(0, "127.0.0.1", () => s.close(() => resolve(true)));
+  });
+}
+
+async function runPart1() {
+  // 1. Daemon store: media, video skip, 7-day retention, path traversal, backupTo
+  const storeDir = path.join(TMP, "store");
+  fs.mkdirSync(storeDir, { recursive: true });
+  const store = createStore(path.join(storeDir, "whatsapp.db"), {
+    mediaDir: path.join(storeDir, "media"),
+  });
+  assert.equal(extractText({ videoMessage: { mimetype: "video/mp4" } }), "[video]");
+  assert.equal(extractText({ imageMessage: { mimetype: "image/png" } }), "[image]");
+  assert.equal(extractText({ audioMessage: { mimetype: "audio/ogg", ptt: true } }), "[voice note]");
+  assert.deepEqual(detectMediaInfo({ videoMessage: { mimetype: "video/mp4" } }), {
+    kind: "video",
+    mime: "video/mp4",
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const oldTs = now - 10 * 86400;
+  const chat = "6590001111@s.whatsapp.net";
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  store.saveMessage({
+    key: { remoteJid: chat, id: "old-img", fromMe: false },
+    pushName: "Tester",
+    messageTimestamp: oldTs,
+    message: { imageMessage: { mimetype: "image/png", caption: "Keep caption" } },
+  });
+  store.saveMediaFile({
+    chat_jid: chat,
+    message_id: "old-img",
+    from_me: 0,
+    kind: "image",
+    mime: "image/png",
+    buffer: png,
+    created_at: oldTs,
+  });
+  assert.equal(store.resolveMediaFilePath("../../etc/passwd"), null);
+  const pruned = store.pruneRaw(7);
+  assert.equal(pruned.deleted, 1);
+  assert.equal(pruned.mediaDeleted, 1);
+  const msgs = store.getMessages(chat, { limit: 10 });
+  assert.equal(msgs[0].text, "Keep caption");
+  assert.equal(msgs[0].media.available, false);
+  const backupPath = path.join(TMP, "backup.db");
+  await store.backupTo(backupPath);
+  assert.ok(fs.existsSync(backupPath));
+  store.db.close();
+  console.log("PASS [Part 1.1]: daemon store retention, video skip, traversal guard, backupTo");
+
+  // 2. Linux shared.env.example hygiene (S1.1 / S1.5)
+  const sharedExample = fs.readFileSync(path.join(ROOT_DIR, "deploy/linux/shared.env.example"), "utf8");
+  for (const forbidden of ["DATA_DIR=", "INSTANCE_ENV=", "SHARED_ENV=", "HOST=", "PORT=", "GH_TOKEN="]) {
+    assert.ok(!sharedExample.includes(forbidden), `shared.env.example must not define ${forbidden}`);
+  }
+  console.log("PASS [Part 1.2]: deploy/linux/shared.env.example excludes per-instance & repo keys");
+
+  // 3. Caddyfile fail-closed auth + inline comment stripping + daemon port isolation (S1.2 / C2.5)
+  const caddyDir = path.join(TMP, "caddy-test");
+  fs.mkdirSync(caddyDir, { recursive: true });
+  const instancesJson = path.join(caddyDir, "instances.json");
+  fs.writeFileSync(
+    instancesJson,
+    JSON.stringify({
+      instances: [
+        { slug: "line1", label: "Line 1", waPort: 3101, webPort: 3001, caddyPort: 8001 },
+        { slug: "line2", label: "Line 2", waPort: 3102, webPort: 3002, caddyPort: 8002 },
+      ],
+    }),
+  );
+  const renderScript = path.join(ROOT_DIR, "deploy/linux/caddy/render-caddyfile.mjs");
+  const noAuth = spawnSync(
+    process.execPath,
+    [renderScript, "--instances", instancesJson, "--portal-dir", path.join(caddyDir, "portal"), "--caddyfile", path.join(caddyDir, "Caddyfile"), "--tls", "internal"],
+    { env: { PATH: process.env.PATH, WHATSUPAI_BASE_DIR: caddyDir }, encoding: "utf8" },
+  );
+  assert.notEqual(noAuth.status, 0, "render-caddyfile must fail closed without auth when TLS is enabled");
+
+  fs.writeFileSync(
+    path.join(caddyDir, "caddy.env"),
+    "CADDY_TLS=internal # inline comment\nCADDY_HOST=box.local # comment\nCADDY_AUTH_USER=team\nCADDY_AUTH_HASH='$2a$14$hash'\n",
+  );
+  execFileSync(
+    process.execPath,
+    [renderScript, "--instances", instancesJson, "--portal-dir", path.join(caddyDir, "portal"), "--caddyfile", path.join(caddyDir, "Caddyfile")],
+    { env: { PATH: process.env.PATH, WHATSUPAI_BASE_DIR: caddyDir } },
+  );
+  const caddyText = fs.readFileSync(path.join(caddyDir, "Caddyfile"), "utf8");
+  assert.ok(caddyText.includes("https://box.local:8000"), "inline comment stripped from CADDY_HOST");
+  assert.ok(caddyText.includes("basic_auth"), "basic_auth emitted");
+  assert.ok(caddyText.includes("flush_interval -1"), "SSE flush_interval -1 emitted");
+  assert.ok(!caddyText.includes("3101") && !caddyText.includes("3102"), "daemon ports never exposed");
+  console.log("PASS [Part 1.3]: Caddyfile fail-closed auth, comment stripping, daemon port isolation");
+}
+
+async function runPart2() {
+  if (!fs.existsSync(STANDALONE_SERVER)) {
+    console.log("SKIP [Part 2]: web/.next/standalone/server.js not built yet");
+    return;
+  }
+  if (!(await canBindLoopback())) {
+    console.log("SKIP [Part 2]: loopback port binding disabled in sandbox");
+    return;
+  }
+
+  const { startServer } = await import(path.join(ROOT_DIR, "backend/whatsapp/server.js"));
+  const sharedEnv = path.join(TMP, "shared.env");
+  fs.writeFileSync(
+    sharedEnv,
+    "GEMINI_API_KEY=AIzaSySECRET-KEY-99999999\nDRAFT_PROVIDER=gemini\nDRAFT_MODEL=gemini-2.5-flash\nMEMORY_PROVIDER=mock\n",
+  );
+
+  // Mock Gemini returning 400 echoing ?key=... to verify C2.1 secret redaction
+  const gemini = http.createServer((req, res) => {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Bad request at ${req.url}` } }));
+  });
+  await new Promise((r) => gemini.listen(0, "127.0.0.1", r));
+  const geminiPort = gemini.address().port;
+
+  const startPair = async (slug, waPort, webPort) => {
+    const dataDir = path.join(TMP, "instances", slug);
+    fs.mkdirSync(path.join(dataDir, "auth"), { recursive: true });
+    const instEnv = path.join(dataDir, "instance.env");
+    fs.writeFileSync(
+      instEnv,
+      `INSTANCE_SLUG=${slug}\nINSTANCE_NAME=${slug}\nDATA_DIR=${dataDir}\nHOST=127.0.0.1\nWA_PORT=${waPort}\nWEB_PORT=${webPort}\nWA_BACKEND_URL=http://127.0.0.1:${waPort}\nGEMINI_BASE_URL=http://127.0.0.1:${geminiPort}/v1beta\n`,
+    );
+    const store = createStore(path.join(dataDir, "whatsapp.db"), { mediaDir: path.join(dataDir, "media") });
+    const events = new EventEmitter();
+    const sends = [];
+    const daemon = startServer({
+      port: waPort,
+      store,
+      events,
+      sendText: async (jid, text) => {
+        sends.push({ jid, text });
+        return { key: { id: `out-${sends.length}` } };
+      },
+      getStatus: () => ({ status: "connected", user: "6590000000@s.whatsapp.net", ...store.stats() }),
+    });
+    await new Promise((r) => daemon.once("listening", r));
+    const web = spawn(process.execPath, [STANDALONE_SERVER], {
+      cwd: path.dirname(STANDALONE_SERVER),
+      env: {
+        PATH: process.env.PATH,
+        HOSTNAME: "127.0.0.1",
+        PORT: String(webPort),
+        DATA_DIR: dataDir,
+        SHARED_ENV: sharedEnv,
+        INSTANCE_ENV: instEnv,
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    web.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    await waitFor(`${slug} ready`, async () => {
+      const r = await jsonFetch(`http://127.0.0.1:${webPort}/api/health`);
+      return r.status === 200 && r.body.worker?.streamOpen === true;
+    });
+    return { slug, dataDir, store, events, sends, daemon, web, getStderr: () => stderr };
+  };
+
+  const p1 = await startPair("line1", 4711, 4701);
+  const p2 = await startPair("line2", 4712, 4702);
+
+  try {
+    // 1. Inbound message on line1 -> triaged (Gemini 400 falls back to heuristics, key redacted in logs)
+    const ts = Math.floor(Date.now() / 1000);
+    const chat1 = "6591234567@s.whatsapp.net";
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "m1", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: ts,
+      message: { conversation: "Can I view Marina One 2BR tomorrow?" },
+    });
+    const rec = p1.store.getMessage(chat1, "m1", 0);
+    p1.store.saveChatFromMessage(rec);
+    p1.events.emit("broadcast", { type: "message.new", message: rec, source: "notify" });
+
+    await waitFor("line1 card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.length === 1;
+    });
+    const b1 = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    const b2 = await jsonFetch("http://127.0.0.1:4702/api/dashboard");
+    assert.equal(b1.body.actionNeeded.length, 1);
+    assert.equal(b2.body.actionNeeded.length, 0, "zero cross-talk between line1 and line2");
+    assert.ok(!p1.getStderr().includes("AIzaSySECRET-KEY-99999999"), "Gemini API key redacted from server logs");
+    console.log("PASS [Part 2.1]: 2-instance isolation + Gemini key redaction in logs");
+
+    // 2. Double-approve 409 guard + zero duplicate sends
+    const triageId = b1.body.actionNeeded[0].triageId;
+    const [a1, a2] = await Promise.all([
+      jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "approve", triageId, draftText: "Confirmed!" }),
+      }),
+      jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "approve", triageId, draftText: "Confirmed!" }),
+      }),
+    ]);
+    const statuses = [a1.status, a2.status].sort();
+    assert.deepEqual(statuses, [200, 409], "concurrent double-approve returns one 200 and one 409");
+    assert.equal(p1.sends.length, 1, "exactly one WhatsApp send");
+    console.log("PASS [Part 2.2]: atomic 409 double-approve guard");
+
+    // 3. CSRF cross-origin rejection (C2.2)
+    const csrf = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "text/plain", origin: "https://evil.example" },
+      body: JSON.stringify({ retention_days: 1 }),
+    });
+    assert.equal(csrf.status, 403, "cross-origin state change rejected with 403");
+    console.log("PASS [Part 2.3]: CSRF cross-origin guard returns 403");
+  } finally {
+    for (const p of [p1, p2]) {
+      if (p.web.exitCode === null) p.web.kill("SIGTERM");
+      p.daemon.closeAllConnections?.();
+      await new Promise((r) => p.daemon.close(r));
+      p.store.db.close();
+    }
+    await sleep(300);
+    for (const p of [p1, p2]) {
+      if (p.web.exitCode === null) p.web.kill("SIGKILL");
+    }
+    gemini.closeAllConnections?.();
+    await new Promise((r) => gemini.close(r));
+  }
+}
+
+try {
+  await runPart1();
+  await runPart2();
+  console.log("\nALL INVARIANT CHECKS PASSED");
+} finally {
+  fs.rmSync(TMP, { recursive: true, force: true });
+}

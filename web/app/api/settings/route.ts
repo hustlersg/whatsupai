@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ASR_PROVIDERS, isAsrProvider, resolveAsrTarget } from "@/lib/asr";
+import { verifySameOrigin } from "@/lib/csrf";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
@@ -119,6 +120,9 @@ export async function GET(): Promise<NextResponse> {
 }
 
 async function saveSettings(request: Request): Promise<NextResponse> {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
   let raw: unknown;
   try {
     raw = await request.json();

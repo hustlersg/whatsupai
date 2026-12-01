@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifySameOrigin } from "@/lib/csrf";
 import { pruneDaemonRaw, readInstanceSettings } from "@/lib/settings";
 
 export const runtime = "nodejs";
@@ -18,6 +19,9 @@ interface PruneBody {
 const MAX_RETENTION_DAYS = 3650;
 
 export async function POST(request: Request): Promise<NextResponse> {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
   let body: PruneBody = {};
   try {
     body = (await request.json()) as PruneBody;

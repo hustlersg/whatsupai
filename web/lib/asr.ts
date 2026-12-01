@@ -9,6 +9,7 @@ import {
   getVoiceTranscript,
   upsertVoiceTranscript,
 } from "@/lib/crm-db";
+import { sanitizeError } from "@/lib/secrets";
 import { fetchMediaBytes, type WaMessage } from "@/lib/wa-daemon";
 
 const execFileAsync = promisify(execFile);
@@ -126,7 +127,7 @@ async function transcribeWithOpenAI(
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`OpenAI ASR failed (HTTP ${res.status}): ${body.slice(0, 300)}`);
+    throw new Error(`OpenAI ASR failed (HTTP ${res.status}): ${sanitizeError(body)}`);
   }
   const data = (await res.json()) as { text?: string };
   return (data.text ?? "").trim();
@@ -167,7 +168,7 @@ async function transcribeWithGemini(
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`Gemini ASR failed (HTTP ${res.status}): ${body.slice(0, 300)}`);
+    throw new Error(`Gemini ASR failed (HTTP ${res.status}): ${sanitizeError(body)}`);
   }
   const data = (await res.json()) as {
     candidates?: { content?: { parts?: { text?: string }[] } }[];
@@ -176,19 +177,35 @@ async function transcribeWithGemini(
   return parts.map((p) => p.text ?? "").join("").trim();
 }
 
+function parseCommandSpec(raw: string): { bin: string; prefixArgs: string[] } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const arr = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(arr) && arr.length > 0 && arr.every((x) => typeof x === "string")) {
+        return { bin: arr[0], prefixArgs: arr.slice(1) };
+      }
+    } catch {
+      // Fall through to whitespace split.
+    }
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  return { bin: parts[0] || "faster-whisper", prefixArgs: parts.slice(1) };
+}
+
 async function transcribeWithLocalFasterWhisper(
   buffer: Buffer,
   mime: string,
   model: string,
 ): Promise<string> {
-  const cmd = (process.env.FASTER_WHISPER_CMD || "faster-whisper").trim();
+  const { bin, prefixArgs } = parseCommandSpec(process.env.FASTER_WHISPER_CMD || "faster-whisper");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "whatsupai-asr-"));
   const audioPath = path.join(tmpDir, `voice.${extForAudioMime(mime)}`);
   try {
     fs.writeFileSync(audioPath, buffer);
     const { stdout } = await execFileAsync(
-      cmd,
-      [audioPath, "--model", model, "--output_format", "txt"],
+      bin,
+      [...prefixArgs, audioPath, "--model", model, "--output_format", "txt"],
       { timeout: 120_000, maxBuffer: 2 * 1024 * 1024 },
     );
     const txtPath = path.join(tmpDir, "voice.txt");
@@ -262,7 +279,7 @@ export async function transcribeAudioMessage(
   } catch (error) {
     console.error(
       `[asr] transcription failed for ${chatJid}/${msg.id}:`,
-      error instanceof Error ? error.message : error,
+      sanitizeError(error),
     );
     return null;
   }

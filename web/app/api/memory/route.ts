@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { verifySameOrigin } from "@/lib/csrf";
 import { mockChatMemory, mockUpdateChatMemory } from "@/lib/mock";
 import {
   isBackendConfigured,
@@ -83,6 +84,9 @@ export async function GET(request: Request): Promise<NextResponse> {
 }
 
 async function saveMemory(request: Request): Promise<NextResponse> {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
   let raw: unknown;
   try {
     raw = await request.json();

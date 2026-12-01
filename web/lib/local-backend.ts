@@ -217,29 +217,38 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
     });
   }
 
-  for (const chat of directChats.slice(0, MAX_TRIAGED_CHATS)) {
-    const messages = await fetchMessages(chat.jid, 10);
-    const latest = messages[messages.length - 1];
-    // Ball is in the agent's court only when the newest message is an
-    // unanswered inbound text; anything else needs no new card.
-    if (!latest) continue;
-    if (latest.from_me === 1) {
-      // An outbound message the worker missed (web process was down) —
-      // reconcile so a pending card the reply already answered is superseded.
-      const changed = reconcileOutboundMessage(chat.jid, isoFromTs(latest.timestamp));
-      if (changed) {
-        notifyLocalEvent("triage", {
-          eventType: "UPDATE",
-          conversationId: chat.jid,
-          at: Date.now(),
-        });
+  const slice = directChats.slice(0, MAX_TRIAGED_CHATS);
+  const SWEEP_CONCURRENCY = 5;
+  let sweepIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(SWEEP_CONCURRENCY, slice.length) }, async () => {
+      while (sweepIdx < slice.length) {
+        const chat = slice[sweepIdx];
+        sweepIdx += 1;
+        const messages = await fetchMessages(chat.jid, 10);
+        const latest = messages[messages.length - 1];
+        // Ball is in the agent's court only when the newest message is an
+        // unanswered inbound message; anything else needs no new card.
+        if (!latest) continue;
+        if (latest.from_me === 1) {
+          // An outbound message the worker missed (web process was down) —
+          // reconcile so a pending card the reply already answered is superseded.
+          const changed = reconcileOutboundMessage(chat.jid, isoFromTs(latest.timestamp));
+          if (changed) {
+            notifyLocalEvent("triage", {
+              eventType: "UPDATE",
+              conversationId: chat.jid,
+              at: Date.now(),
+            });
+          }
+        } else if (isTriageableInbound(latest)) {
+          // Persisted guard lives inside the worker: already-triaged messages are
+          // never re-classified (dismissal sticks forever).
+          await triageInboundMessage(chat.jid, latest, messages);
+        }
       }
-    } else if (isTriageableInbound(latest)) {
-      // Persisted guard lives inside the worker: already-triaged messages are
-      // never re-classified (dismissal sticks forever).
-      await triageInboundMessage(chat.jid, latest, messages);
-    }
-  }
+    }),
+  );
 
   const pendingRecords = listTriageByStatus(["pending_approval"]);
   const pendingByConv = new Set(pendingRecords.map((r) => r.conversation_id));

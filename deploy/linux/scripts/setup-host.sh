@@ -58,6 +58,10 @@ if [[ ! -f "$BASE_DIR/shared.env" ]]; then
   chmod 0640 "$BASE_DIR/shared.env"
   echo "Created $BASE_DIR/shared.env — populate your LLM API keys there."
 fi
+if grep -Eq '^[[:space:]]*(DATA_DIR|INSTANCE_ENV|SHARED_ENV|HOST|PORT)=' "$BASE_DIR/shared.env"; then
+  echo "ERROR: $BASE_DIR/shared.env must NOT define DATA_DIR, INSTANCE_ENV, SHARED_ENV, HOST, or PORT (those are per-instance)." >&2
+  exit 1
+fi
 if [[ ! -f "$BASE_DIR/instances.json" ]]; then
   echo '{"instances":[]}' > "$BASE_DIR/instances.json"
   chown root:whatsupai "$BASE_DIR/instances.json"

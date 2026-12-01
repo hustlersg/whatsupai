@@ -6,6 +6,7 @@ import {
 } from "@/lib/crm-db";
 import { generateStructured, resolveLlmTarget, type LlmProvider } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
+import { sanitizeError } from "@/lib/secrets";
 import { loadVisionAttachments } from "@/lib/vision";
 import type { WaMessage } from "@/lib/wa-daemon";
 
@@ -328,7 +329,7 @@ export async function updateChatMemoryStage1(
     } catch (error) {
       console.error(
         "[memory] Stage 1 LLM update failed; falling back to heuristics:",
-        error instanceof Error ? error.message : error,
+        sanitizeError(error),
       );
       update = mockMemoryUpdate(existing, newMessages);
     }

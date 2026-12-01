@@ -1,5 +1,6 @@
 import { getSetting, setSetting } from "./crm-db";
 import { isProviderConfigured, type RealLlmProvider } from "./llm";
+import { sanitizeError as sanitizeWithSecrets } from "./secrets";
 
 /**
  * Live model discovery (PLAN.md § Background Worker, Two-Stage LLM Router &
@@ -71,13 +72,8 @@ function configuredSecrets(): string[] {
  * query parameters (Google/Gemini echoes the request URL — secret included —
  * inside its error bodies). Bounded so a huge HTML error page stays small.
  */
-export function sanitizeError(error: unknown, secrets: string[]): string {
-  let message = error instanceof Error ? error.message : String(error);
-  for (const secret of secrets) {
-    message = message.split(secret).join("[redacted]");
-  }
-  message = message.replace(/key=[^&\s"'<>]+/g, "key=[redacted]");
-  return message.slice(0, 500);
+export function sanitizeError(error: unknown, secrets: string[] = []): string {
+  return sanitizeWithSecrets(error, secrets);
 }
 
 // ---- Shared fetch helpers ----
