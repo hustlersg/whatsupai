@@ -256,6 +256,13 @@ export interface UpsertContactInput {
   created_at: string;
 }
 
+/**
+ * Insert-or-refresh a contact. On conflict only phone/first_ref_tag move and
+ * `display_name` is filled in when missing (coalesce) — a null/undefined
+ * display_name never clobbers an existing name (the triage worker persists a
+ * push_name first; later callers without a name must keep it).
+ */
+
 export function upsertContact(input: UpsertContactInput): void {
   crmDb()
     .prepare(
@@ -263,7 +270,7 @@ export function upsertContact(input: UpsertContactInput): void {
        values (@id, @phone, @display_name, @sender_role, @first_ref_tag, '{}', @created_at)
        on conflict(id) do update set
          phone = coalesce(excluded.phone, contacts.phone),
-         display_name = excluded.display_name,
+         display_name = coalesce(excluded.display_name, contacts.display_name),
          first_ref_tag = coalesce(excluded.first_ref_tag, contacts.first_ref_tag)`,
     )
     .run({
@@ -455,6 +462,121 @@ export function supersedePendingForConversation(conversationId: string): void {
        where conversation_id = ? and status = 'pending_approval'`,
     )
     .run(conversationId);
+}
+
+/**
+ * Persist a triaged inbound message in ONE transaction:
+ * 1. duplicate guard on `id` OR `message_id` → returns false, touches nothing
+ *    (the caller's single-flight lock plus this guard make LLM work idempotent);
+ * 2. fallback contact + conversation rows when missing (self-referencing ids,
+ *    never clobbering an existing contact name);
+ * 3. supersede older pending drafts for the chat (the client moved on);
+ * 4. insert the new record as `pending_approval`;
+ * 5. conversation → `action_needed`, `last_message_at` moves forward only.
+ * Returns true when the record was inserted by this call.
+ */
+export function recordInboundTriageAtomic(input: InsertTriageInput): boolean {
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction((): boolean => {
+    const dupe = database
+      .prepare("select 1 from triage_records where id = ? or message_id = ?")
+      .get(input.id, input.message_id);
+    if (dupe) return false;
+
+    database
+      .prepare(
+        `insert or ignore into contacts
+           (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now);
+    database
+      .prepare(
+        `insert or ignore into conversations
+           (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, input.created_at, now);
+
+    supersedePendingForConversation(input.conversation_id);
+
+    database
+      .prepare(
+        `insert into triage_records
+           (id, message_id, conversation_id, category, urgency_score,
+            extracted_entities_json, summary, recommended_action, draft_reply,
+            draft_options_json, raw_message, status, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)`,
+      )
+      .run(
+        input.id,
+        input.message_id,
+        input.conversation_id,
+        input.category,
+        input.urgency_score,
+        JSON.stringify(input.extracted_entities ?? {}),
+        input.summary,
+        input.recommended_action ?? null,
+        input.draft_reply ?? null,
+        JSON.stringify(input.draft_options ?? []),
+        input.raw_message ?? null,
+        input.created_at,
+      );
+
+    database
+      .prepare(
+        `update conversations
+         set status = 'action_needed', last_message_at = max(last_message_at, ?)
+         where id = ?`,
+      )
+      .run(input.created_at, input.conversation_id);
+
+    return true;
+  });
+  return tx();
+}
+
+/**
+ * Reconcile an outbound (agent-sent) WhatsApp message: any pending draft for
+ * this chat whose slot the reply consumed becomes `superseded`, and the
+ * conversation moves to `waiting_on_client` (never clobbering `closed`).
+ * `created_at <= messageIso` keeps a draft drafted AFTER the send from being
+ * wrongly superseded. Returns true when any triage record or conversation
+ * status changed.
+ */
+export function reconcileOutboundMessage(
+  conversationId: string,
+  messageIso: string,
+): boolean {
+  const database = crmDb();
+  const tx = database.transaction((): boolean => {
+    const supersedeResult = database
+      .prepare(
+        `update triage_records set status = 'superseded'
+         where conversation_id = ? and status = 'pending_approval' and created_at <= ?`,
+      )
+      .run(conversationId, messageIso);
+    const superseded = supersedeResult.changes > 0;
+
+    const conv = database
+      .prepare("select status from conversations where id = ?")
+      .get(conversationId) as { status: string } | undefined;
+    if (!conv || conv.status === "closed") return superseded;
+    if (!superseded && conv.status !== "unprocessed" && conv.status !== "action_needed") {
+      return false;
+    }
+
+    database
+      .prepare(
+        `update conversations
+         set status = 'waiting_on_client', last_message_at = max(last_message_at, ?)
+         where id = ?`,
+      )
+      .run(messageIso, conversationId);
+    return true;
+  });
+  return tx();
 }
 
 // ---- Atomic transitions (compare-and-set guards) ----

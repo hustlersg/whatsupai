@@ -1,0 +1,118 @@
+import type { ChatSummary } from "@/lib/dashboard";
+
+/**
+ * HTTP client for the WhatsApp daemon (backend/whatsapp) — a pure leaf module:
+ * types only from `@/lib/dashboard`, no DB, no LLM, no event emitter. The web
+ * app talks only to the daemon's REST/SSE API — never to its SQLite files —
+ * keeping the daemon process boundary intact.
+ */
+
+export interface WaChat {
+  jid: string;
+  name: string | null;
+  last_message_text: string | null;
+  last_message_ts: number | null;
+  updated_at: number | null;
+}
+
+export interface WaMessage {
+  chat_jid: string;
+  id: string;
+  from_me: 0 | 1;
+  sender_jid: string | null;
+  push_name: string | null;
+  text: string | null;
+  status: number;
+  timestamp: number;
+  raw: string | null;
+}
+
+export function backendBaseUrl(): string {
+  return (process.env.WA_BACKEND_URL ?? "").replace(/\/+$/, "");
+}
+
+export function isBackendConfigured(): boolean {
+  return backendBaseUrl().length > 0;
+}
+
+async function backendFetch(path: string): Promise<Response> {
+  const res = await fetch(`${backendBaseUrl()}${path}`, { cache: "no-store" });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`WhatsApp backend ${res.status} for ${path}: ${body.slice(0, 200)}`);
+  }
+  return res;
+}
+
+export async function fetchChats(): Promise<WaChat[]> {
+  const res = await backendFetch("/api/chats");
+  return (await res.json()) as WaChat[];
+}
+
+export async function fetchMessages(chatJid: string, limit = 50): Promise<WaMessage[]> {
+  const res = await backendFetch(
+    `/api/chats/${encodeURIComponent(chatJid)}/messages?limit=${limit}`,
+  );
+  return (await res.json()) as WaMessage[];
+}
+
+export class BackendSendError extends Error {}
+
+/** Send through the daemon; throws BackendSendError with the daemon's message on failure. */
+export async function sendText(chatJid: string, text: string): Promise<void> {
+  const res = await fetch(
+    `${backendBaseUrl()}/api/chats/${encodeURIComponent(chatJid)}/send`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+      cache: "no-store",
+    },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new BackendSendError(body.error ?? `send failed (${res.status})`);
+  }
+}
+
+// JIDs that are not 1:1 human chats never appear on the board — the CRM
+// triages direct contacts. Contacts arrive either as classic phone JIDs
+// (@s.whatsapp.net) or the newer LID format (@lid); groups (@g.us),
+// broadcasts, newsletters and the WhatsApp system chat (0@…) are excluded.
+const NON_DIRECT_SUFFIXES = ["@g.us", "@broadcast", "@newsletter"];
+
+export function isDirectChat(jid: string): boolean {
+  if (jid === "0@s.whatsapp.net") return false;
+  return !NON_DIRECT_SUFFIXES.some((suffix) => jid.endsWith(suffix));
+}
+
+// LID JIDs are internal identities with no phone number — surface null rather
+// than a misleading +<digits>.
+export function phoneFromJid(jid: string): string | null {
+  if (jid.endsWith("@lid")) return null;
+  return `+${jid.split("@", 1)[0]}`;
+}
+
+export function chatKind(jid: string): ChatSummary["kind"] {
+  if (jid.endsWith("@g.us")) return "group";
+  if (jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) return "broadcast";
+  if (isDirectChat(jid)) return "direct";
+  return "other";
+}
+
+export function chatSummary(chat: WaChat): ChatSummary {
+  const ts = chat.last_message_ts ?? chat.updated_at ?? null;
+  return {
+    jid: chat.jid,
+    name: chat.name || null,
+    phone: phoneFromJid(chat.jid),
+    lastMessageText: chat.last_message_text?.trim() || null,
+    lastMessageAt: ts ? new Date(ts * 1000).toISOString() : null,
+    kind: chatKind(chat.jid),
+  };
+}
+
+/** Daemon unix-second timestamps → ISO string; "now" when missing/zero. */
+export function isoFromTs(ts: number | null | undefined): string {
+  return ts && ts > 0 ? new Date(ts * 1000).toISOString() : new Date().toISOString();
+}

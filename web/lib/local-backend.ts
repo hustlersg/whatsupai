@@ -1,16 +1,9 @@
 import {
-  type ChatSummary,
   type DashboardCard,
   type DashboardContact,
   type DashboardPayload,
   type ThreadMessage,
 } from "@/lib/dashboard";
-import {
-  callClaudeTriage,
-  isMockMode,
-  mockTriageResult,
-  type TriageResult,
-} from "@/lib/triage";
 import {
   type ConversationRow,
   type TriageRow,
@@ -19,17 +12,31 @@ import {
   getContact,
   getTriageRecord,
   handleConversationClosed,
-  hasTriageRecord,
   insertOutbox,
-  insertTriageRecord,
   listContacts,
   listConversationsByStatus,
   listTriageByStatus,
   markOutboxFailed,
-  supersedePendingForConversation,
+  reconcileOutboundMessage,
   upsertContact,
   upsertConversation,
 } from "@/lib/crm-db";
+import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
+import {
+  ensureTriageWorkerStarted,
+  triageInboundMessage,
+} from "@/lib/triage-worker";
+import {
+  type WaChat,
+  type WaMessage,
+  chatSummary,
+  fetchChats,
+  fetchMessages,
+  isDirectChat,
+  isoFromTs,
+  phoneFromJid,
+  sendText,
+} from "@/lib/wa-daemon";
 
 /**
  * Local WhatsApp backend mode: `WA_BACKEND_URL` points at the linked-device
@@ -41,112 +48,37 @@ import {
  * web instance's own crm.db (web/lib/crm-db.ts) — dismiss/handle decisions
  * survive restarts, and a message whose triage record already exists is never
  * re-triaged.
+ *
+ * Triage execution itself lives in the background worker
+ * (web/lib/triage-worker.ts) with its single-flight lock + per-conversation
+ * queue; dashboard loads feed the latest messages through the same lock so
+ * concurrent browsers never duplicate LLM calls.
  */
 
-export interface WaChat {
-  jid: string;
-  name: string | null;
-  last_message_text: string | null;
-  last_message_ts: number | null;
-  updated_at: number | null;
-}
+// ---- Daemon client & JID helpers (hosted in web/lib/wa-daemon.ts) ----
+export {
+  type WaChat,
+  type WaMessage,
+  BackendSendError,
+  backendBaseUrl,
+  chatKind,
+  chatSummary,
+  fetchChats,
+  fetchMessages,
+  isBackendConfigured,
+  isDirectChat,
+  isoFromTs,
+  phoneFromJid,
+  sendText,
+} from "@/lib/wa-daemon";
 
-export interface WaMessage {
-  chat_jid: string;
-  id: string;
-  from_me: 0 | 1;
-  sender_jid: string | null;
-  push_name: string | null;
-  text: string | null;
-  status: number;
-  timestamp: number;
-  raw: string | null;
-}
-
-export function backendBaseUrl(): string {
-  return (process.env.WA_BACKEND_URL ?? "").replace(/\/+$/, "");
-}
-
-export function isBackendConfigured(): boolean {
-  return backendBaseUrl().length > 0;
-}
-
-async function backendFetch(path: string): Promise<Response> {
-  const res = await fetch(`${backendBaseUrl()}${path}`, { cache: "no-store" });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`WhatsApp backend ${res.status} for ${path}: ${body.slice(0, 200)}`);
-  }
-  return res;
-}
-
-export async function fetchChats(): Promise<WaChat[]> {
-  const res = await backendFetch("/api/chats");
-  return (await res.json()) as WaChat[];
-}
-
-export async function fetchMessages(chatJid: string, limit = 50): Promise<WaMessage[]> {
-  const res = await backendFetch(
-    `/api/chats/${encodeURIComponent(chatJid)}/messages?limit=${limit}`,
-  );
-  return (await res.json()) as WaMessage[];
-}
-
-export class BackendSendError extends Error {}
-
-/** Send through the daemon; throws BackendSendError with the daemon's message on failure. */
-export async function sendText(chatJid: string, text: string): Promise<void> {
-  const res = await fetch(
-    `${backendBaseUrl()}/api/chats/${encodeURIComponent(chatJid)}/send`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
-      cache: "no-store",
-    },
-  );
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new BackendSendError(body.error ?? `send failed (${res.status})`);
-  }
-}
-
-// JIDs that are not 1:1 human chats never appear on the board — the CRM
-// triages direct contacts. Contacts arrive either as classic phone JIDs
-// (@s.whatsapp.net) or the newer LID format (@lid); groups (@g.us),
-// broadcasts, newsletters and the WhatsApp system chat (0@…) are excluded.
-const NON_DIRECT_SUFFIXES = ["@g.us", "@broadcast", "@newsletter"];
-
-function isDirectChat(jid: string): boolean {
-  if (jid === "0@s.whatsapp.net") return false;
-  return !NON_DIRECT_SUFFIXES.some((suffix) => jid.endsWith(suffix));
-}
-
-// LID JIDs are internal identities with no phone number — surface null rather
-// than a misleading +<digits>.
-function phoneFromJid(jid: string): string | null {
-  if (jid.endsWith("@lid")) return null;
-  return `+${jid.split("@", 1)[0]}`;
-}
-
-function chatKind(jid: string): ChatSummary["kind"] {
-  if (jid.endsWith("@g.us")) return "group";
-  if (jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) return "broadcast";
-  if (isDirectChat(jid)) return "direct";
-  return "other";
-}
-
-function chatSummary(chat: WaChat): ChatSummary {
-  const ts = chat.last_message_ts ?? chat.updated_at ?? null;
-  return {
-    jid: chat.jid,
-    name: chat.name || null,
-    phone: phoneFromJid(chat.jid),
-    lastMessageText: chat.last_message_text?.trim() || null,
-    lastMessageAt: ts ? new Date(ts * 1000).toISOString() : null,
-    kind: chatKind(chat.jid),
-  };
-}
+// ---- In-process SSE emitter (hosted in web/lib/local-events.ts) ----
+export {
+  addLocalListener,
+  notifyLocal,
+  notifyLocalEvent,
+} from "@/lib/local-events";
+export type { LocalEventListener } from "@/lib/local-events";
 
 /** Board size cap: triage only this many most-recent chats per load. */
 const MAX_TRIAGED_CHATS = 30;
@@ -162,22 +94,6 @@ function contactFromChat(chat: WaChat): DashboardContact {
     persona: null,
     created_at: new Date(ts * 1000).toISOString(),
   };
-}
-
-async function classify(history: WaMessage[], latest: WaMessage): Promise<TriageResult> {
-  if (isMockMode()) return mockTriageResult(latest.text ?? "");
-  const contextText = history
-    .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
-    .join("\n");
-  try {
-    return await callClaudeTriage(contextText, latest.text ?? "");
-  } catch (error) {
-    console.error(
-      "[local] Claude triage failed; falling back to heuristics:",
-      error instanceof Error ? error.message : error,
-    );
-    return mockTriageResult(latest.text ?? "");
-  }
 }
 
 function triageCard(
@@ -231,22 +147,27 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
   const allChats = await fetchChats();
   const directChats = allChats.filter((c) => isDirectChat(c.jid));
 
+  // Zero-browser triage runs in the SSE worker; a dashboard load guarantees
+  // forward progress through the SAME single-flight lock, so N concurrent
+  // browsers + an SSE event all coalesce into one LLM call per message.
+  ensureTriageWorkerStarted();
+
   // Persist contacts + conversations so their lifecycle (waiting_on_client,
   // closed, FK targets for triage/outbox rows) lives in crm.db, not RAM.
+  // display_name only fills a missing name — a persisted push_name survives.
   for (const chat of directChats) {
-    const activityTs = chat.last_message_ts ?? chat.updated_at ?? 0;
-    const contactCreatedAt = activityTs > 0 ? new Date(activityTs * 1000).toISOString() : new Date().toISOString();
+    const createdAt = isoFromTs(chat.last_message_ts ?? chat.updated_at);
     upsertContact({
       id: chat.jid,
       phone: phoneFromJid(chat.jid),
-      display_name: chat.name || chat.jid,
-      created_at: contactCreatedAt,
+      display_name: chat.name || null,
+      created_at: createdAt,
     });
     upsertConversation({
       id: chat.jid,
       contact_id: chat.jid,
-      last_message_at: contactCreatedAt,
-      created_at: contactCreatedAt,
+      last_message_at: createdAt,
+      created_at: createdAt,
     });
   }
 
@@ -255,30 +176,23 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
     const latest = messages[messages.length - 1];
     // Ball is in the agent's court only when the newest message is an
     // unanswered inbound text; anything else needs no new card.
-    if (!latest || latest.from_me === 1 || !latest.text?.trim()) continue;
-
-    const recordId = `${chat.jid}|${latest.id}`;
-    // Persisted guard: a message already triaged (pending, approved,
-    // dismissed, superseded) is never re-triaged — dismissal sticks forever.
-    if (hasTriageRecord(recordId)) continue;
-
-    // An older pending card for this chat is stale — the client moved on.
-    supersedePendingForConversation(chat.jid);
-
-    const result = await classify(messages, latest);
-    insertTriageRecord({
-      id: recordId,
-      message_id: latest.id,
-      conversation_id: chat.jid,
-      category: result.category,
-      urgency_score: result.urgency,
-      extracted_entities: result.extracted_entities,
-      summary: result.summary,
-      recommended_action: result.recommended_action,
-      draft_reply: result.draft_reply,
-      raw_message: latest.text,
-      created_at: new Date(latest.timestamp * 1000).toISOString(),
-    });
+    if (!latest) continue;
+    if (latest.from_me === 1) {
+      // An outbound message the worker missed (web process was down) —
+      // reconcile so a pending card the reply already answered is superseded.
+      const changed = reconcileOutboundMessage(chat.jid, isoFromTs(latest.timestamp));
+      if (changed) {
+        notifyLocalEvent("triage", {
+          eventType: "UPDATE",
+          conversationId: chat.jid,
+          at: Date.now(),
+        });
+      }
+    } else if (latest.text?.trim()) {
+      // Persisted guard lives inside the worker: already-triaged messages are
+      // never re-classified (dismissal sticks forever).
+      await triageInboundMessage(chat.jid, latest, messages);
+    }
   }
 
   const pendingRecords = listTriageByStatus(["pending_approval"]);
@@ -297,9 +211,9 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
   const waitingOnClient = listConversationsByStatus(["waiting_on_client"])
     .filter((c) => !pendingByConv.has(c.id))
     .map((c) => conversationCard(c, contactOf(c.id), "waiting_on_client"));
-  const handled = listConversationsByStatus(["closed"]).map((c) =>
-    conversationCard(c, contactOf(c.id), "closed"),
-  );
+  const handled = listConversationsByStatus(["closed"])
+    .filter((c) => !pendingByConv.has(c.id))
+    .map((c) => conversationCard(c, contactOf(c.id), "closed"));
 
   return {
     actionNeeded,
@@ -456,27 +370,5 @@ export async function localTriageAction(
     return { ok: true, status: 200 };
   } finally {
     inFlightApprovals.delete(triageId);
-  }
-}
-
-// ---- In-process SSE emitter shared by triage-action and /api/realtime ----
-
-type Listener = (event: string, data: unknown) => void;
-const listeners = new Set<Listener>();
-
-export function addLocalListener(fn: Listener): () => void {
-  listeners.add(fn);
-  return () => {
-    listeners.delete(fn);
-  };
-}
-
-export function notifyLocal(): void {
-  for (const fn of listeners) {
-    try {
-      fn("triage", { eventType: "UPDATE", at: Date.now() });
-    } catch {
-      listeners.delete(fn);
-    }
   }
 }

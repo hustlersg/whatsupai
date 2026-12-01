@@ -1,0 +1,629 @@
+import {
+  type InsertTriageInput,
+  hasTriageRecord,
+  recordInboundTriageAtomic,
+  reconcileOutboundMessage,
+  upsertContact,
+  upsertConversation,
+} from "@/lib/crm-db";
+import { callClaudeTriage, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
+import { notifyLocalEvent } from "@/lib/local-events";
+import {
+  type WaChat,
+  type WaMessage,
+  backendBaseUrl,
+  fetchChats,
+  fetchMessages,
+  isBackendConfigured,
+  isDirectChat,
+  isoFromTs,
+  phoneFromJid,
+} from "@/lib/wa-daemon";
+
+/**
+ * Background triage worker — the Next.js-owned consumer of the daemon's
+ * `/api/events` SSE stream (PLAN.md § Background Worker). It triages inbound
+ * WhatsApp messages even when zero browsers are open, with:
+ *
+ * - a **single-flight lock** (`inFlightByRecordId`) so concurrent triggers
+ *   (SSE event + N dashboard GETs) coalesce into one LLM call per message;
+ * - **per-conversation serialization** (`queueByConversation`) so two rapid
+ *   messages in the same chat never race `supersedePendingForConversation`;
+ * - a **startup catch-up scan** (`catchUpUntriagedChats`) for messages that
+ *   arrived while the web process was down;
+ * - a **persistent SSE loop** with exponential-backoff reconnects.
+ *
+ * All mutable state hangs off `globalThis` under a registered Symbol so HMR
+ * rebuilds and separate server chunks share one worker, one lock, one queue.
+ */
+
+// ---- Board size cap (same bound as the dashboard catch-up) ----
+const MAX_TRIAGED_CHATS = 30;
+const CATCH_UP_CONCURRENCY = 3;
+const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15000] as const;
+const MAX_BACKOFF_MS = 15000;
+
+interface WorkerLoopState {
+  running: boolean;
+  abort: AbortController | null;
+  streamOpen: boolean;
+  reconnects: number;
+  lastEventAt: number | null;
+  lastError: string | null;
+  /** Events received during the CURRENT stream session (backoff reset flag). */
+  sessionHadEvents: boolean;
+}
+
+interface CatchUpState {
+  running: Promise<void> | null;
+  rerunRequested: boolean;
+  lastRunAt: number | null;
+}
+
+interface TriageWorkerState {
+  inFlightByRecordId: Map<string, Promise<boolean>>;
+  queueByConversation: Map<string, Promise<void>>;
+  catchUp: CatchUpState;
+  loop: WorkerLoopState;
+  signalsInstalled: boolean;
+}
+
+const WORKER_KEY = Symbol.for("whatsupai.triageWorker");
+
+function workerState(): TriageWorkerState {
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  let state = g[WORKER_KEY] as TriageWorkerState | undefined;
+  if (!state) {
+    state = {
+      inFlightByRecordId: new Map<string, Promise<boolean>>(),
+      queueByConversation: new Map<string, Promise<void>>(),
+      catchUp: { running: null, rerunRequested: false, lastRunAt: null },
+      loop: {
+        running: false,
+        abort: null,
+        streamOpen: false,
+        reconnects: 0,
+        lastEventAt: null,
+        lastError: null,
+        sessionHadEvents: false,
+      },
+      signalsInstalled: false,
+    };
+    g[WORKER_KEY] = state;
+  }
+  return state;
+}
+
+export interface TriageWorkerStatus {
+  running: boolean;
+  streamOpen: boolean;
+  reconnects: number;
+  lastEventAt: number | null;
+  lastError: string | null;
+  inFlight: number;
+  catchUpRunning: boolean;
+  lastCatchUpAt: number | null;
+}
+
+export function getTriageWorkerStatus(): TriageWorkerStatus {
+  const { loop, catchUp, inFlightByRecordId } = workerState();
+  return {
+    running: loop.running,
+    streamOpen: loop.streamOpen,
+    reconnects: loop.reconnects,
+    lastEventAt: loop.lastEventAt,
+    lastError: loop.lastError,
+    inFlight: inFlightByRecordId.size,
+    catchUpRunning: catchUp.running !== null,
+    lastCatchUpAt: catchUp.lastRunAt,
+  };
+}
+
+// ---- LLM classification (mock-aware, heuristic fallback) ----
+
+async function classifyMessage(
+  history: WaMessage[],
+  targetMsg: WaMessage,
+): Promise<TriageResult> {
+  if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
+  const contextText = history
+    .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
+    .join("\n");
+  try {
+    return await callClaudeTriage(contextText, targetMsg.text ?? "");
+  } catch (error) {
+    console.error(
+      "[triage-worker] LLM triage failed; falling back to heuristics:",
+      error instanceof Error ? error.message : error,
+    );
+    return mockTriageResult(targetMsg.text ?? "");
+  }
+}
+
+// ---- Triage pipeline (runs inside the conversation slot) ----
+
+/**
+ * The actual triage work for ONE target message. Must only be called while
+ * holding the conversation's queue slot (or from `triageInboundMessage`'s
+ * queued task). Never throws — a failure leaves no record and returns false.
+ */
+async function triagePipeline(
+  chatJid: string,
+  targetMsg: WaMessage,
+  targetRecordId: string,
+  history: WaMessage[],
+): Promise<boolean> {
+  try {
+    if (hasTriageRecord(targetRecordId)) return false;
+
+    const createdAt = isoFromTs(targetMsg.timestamp);
+    // FK targets first — the worker may see a message before any browser
+    // synced the chat. push_name from the client fills the display name
+    // (coalesce in crm-db keeps an already-persisted name intact).
+    upsertContact({
+      id: chatJid,
+      phone: phoneFromJid(chatJid),
+      display_name: targetMsg.from_me === 0 ? (targetMsg.push_name || null) : null,
+      created_at: createdAt,
+    });
+    upsertConversation({
+      id: chatJid,
+      contact_id: chatJid,
+      last_message_at: createdAt,
+      created_at: createdAt,
+    });
+
+    const result = await classifyMessage(history, targetMsg);
+
+    const input: InsertTriageInput = {
+      id: targetRecordId,
+      message_id: targetMsg.id,
+      conversation_id: chatJid,
+      category: result.category,
+      urgency_score: result.urgency,
+      extracted_entities: result.extracted_entities,
+      summary: result.summary,
+      recommended_action: result.recommended_action,
+      draft_reply: result.draft_reply,
+      raw_message: targetMsg.text,
+      created_at: createdAt,
+    };
+    const inserted = recordInboundTriageAtomic(input);
+    if (inserted) {
+      notifyLocalEvent("triage", {
+        eventType: "INSERT",
+        conversationId: chatJid,
+        triageId: targetRecordId,
+        at: Date.now(),
+      });
+    }
+    return inserted;
+  } catch (error) {
+    console.error(
+      "[triage-worker] triage failed (no record persisted):",
+      error instanceof Error ? error.message : error,
+    );
+    return false;
+  }
+}
+
+/**
+ * Queued task body for one message. Resolves the CURRENT triage target
+ * first: if our message has since been answered or superseded by a newer
+ * inbound text, triage that one instead (inline — we already hold the
+ * conversation slot, so recursing through the queue would deadlock it).
+ */
+async function runTriageTask(
+  chatJid: string,
+  message: WaMessage,
+  recordId: string,
+  prefetchedHistory: WaMessage[] | undefined,
+): Promise<boolean> {
+  try {
+    if (hasTriageRecord(recordId)) return false;
+
+    let history = prefetchedHistory ?? [];
+    if (history.length === 0) {
+      try {
+        history = await fetchMessages(chatJid, 10);
+      } catch (error) {
+        console.error(
+          "[triage-worker] history fetch failed:",
+          error instanceof Error ? error.message : error,
+        );
+        history = [];
+      }
+    }
+    if (history.length === 0) history = [message];
+
+    const idx = history.findIndex((m) => m.id === message.id);
+    if (idx >= 0 && idx < history.length - 1) {
+      // Our message is stale — something newer exists in this chat.
+      const latest = history[history.length - 1];
+      if (latest.from_me === 1) return false; // agent already replied
+      if (latest.text?.trim()) {
+        const latestRecordId = `${chatJid}|${latest.id}`;
+        if (hasTriageRecord(latestRecordId)) return false;
+        return await triagePipeline(chatJid, latest, latestRecordId, history);
+      }
+    }
+
+    return await triagePipeline(chatJid, message, recordId, history);
+  } finally {
+    workerState().inFlightByRecordId.delete(recordId);
+  }
+}
+
+/** Serialize tasks per conversation; the tail self-cleans once it settles. */
+function enqueueOnConversation<T>(chatJid: string, task: () => Promise<T>): Promise<T> {
+  const state = workerState();
+  const prev = state.queueByConversation.get(chatJid);
+  const run: Promise<T> = prev ? prev.then(task, task) : task();
+  const tail: Promise<void> = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  state.queueByConversation.set(chatJid, tail);
+  void tail.then(() => {
+    if (state.queueByConversation.get(chatJid) === tail) {
+      state.queueByConversation.delete(chatJid);
+    }
+  });
+  return run;
+}
+
+/**
+ * Triage one inbound message. Concurrent callers for the SAME message share
+ * one in-flight promise (single-flight — zero duplicate LLM calls); callers
+ * for DIFFERENT messages of the same chat are serialized so supersede/insert
+ * ordering matches message ordering. Returns true when this call resulted in
+ * a freshly inserted triage record.
+ */
+export function triageInboundMessage(
+  chatJid: string,
+  message: WaMessage,
+  prefetchedHistory?: WaMessage[],
+): Promise<boolean> {
+  if (!isDirectChat(chatJid)) return Promise.resolve(false);
+  if (message.from_me === 1) return Promise.resolve(false);
+  if (!message.text?.trim()) return Promise.resolve(false);
+
+  const recordId = `${chatJid}|${message.id}`;
+  const state = workerState();
+
+  const inFlight = state.inFlightByRecordId.get(recordId);
+  if (inFlight) return inFlight;
+  if (hasTriageRecord(recordId)) return Promise.resolve(false);
+
+  const work = enqueueOnConversation(chatJid, () =>
+    runTriageTask(chatJid, message, recordId, prefetchedHistory),
+  );
+  // Register BEFORE any await so a concurrent trigger coalesces onto this
+  // exact promise instead of starting a second LLM call.
+  state.inFlightByRecordId.set(recordId, work);
+  return work;
+}
+
+// ---- Startup catch-up scan ----
+
+async function runCatchUpScan(): Promise<void> {
+  let chats: WaChat[];
+  try {
+    chats = await fetchChats();
+  } catch (error) {
+    console.error(
+      "[triage-worker] catch-up: chats fetch failed:",
+      error instanceof Error ? error.message : error,
+    );
+    return;
+  }
+
+  const directChats = chats.filter((c) => isDirectChat(c.jid));
+  for (const chat of directChats) {
+    const createdAt = isoFromTs(chat.last_message_ts ?? chat.updated_at);
+    upsertContact({
+      id: chat.jid,
+      phone: phoneFromJid(chat.jid),
+      display_name: chat.name || null,
+      created_at: createdAt,
+    });
+    upsertConversation({
+      id: chat.jid,
+      contact_id: chat.jid,
+      last_message_at: createdAt,
+      created_at: createdAt,
+    });
+  }
+
+  const slice = directChats.slice(0, MAX_TRIAGED_CHATS);
+  let index = 0;
+  const workers = Array.from(
+    { length: Math.min(CATCH_UP_CONCURRENCY, slice.length) },
+    async () => {
+      while (index < slice.length) {
+        const chat = slice[index];
+        index += 1;
+        try {
+          const messages = await fetchMessages(chat.jid, 10);
+          const latest = messages[messages.length - 1];
+          if (!latest) continue;
+          if (latest.from_me === 1) {
+            const changed = reconcileOutboundMessage(
+              chat.jid,
+              isoFromTs(latest.timestamp),
+            );
+            if (changed) {
+              notifyLocalEvent("triage", {
+                eventType: "UPDATE",
+                conversationId: chat.jid,
+                at: Date.now(),
+              });
+            }
+          } else if (latest.text?.trim()) {
+            await triageInboundMessage(chat.jid, latest, messages);
+          }
+        } catch (error) {
+          console.error(
+            `[triage-worker] catch-up failed for ${chat.jid}:`,
+            error instanceof Error ? error.message : error,
+          );
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+}
+
+/**
+ * Coalesced catch-up: only one scan runs at a time; requests arriving during
+ * a scan mark a rerun and ONE follow-up pass executes afterwards.
+ */
+export function catchUpUntriagedChats(): Promise<void> {
+  const state = workerState();
+  if (state.catchUp.running) {
+    state.catchUp.rerunRequested = true;
+    return state.catchUp.running;
+  }
+  const pass = (async () => {
+    try {
+      await runCatchUpScan();
+      state.catchUp.lastRunAt = Date.now();
+    } finally {
+      state.catchUp.running = null;
+      if (state.catchUp.rerunRequested) {
+        state.catchUp.rerunRequested = false;
+        await catchUpUntriagedChats();
+      }
+    }
+  })();
+  state.catchUp.running = pass;
+  return pass;
+}
+
+// ---- Persistent SSE loop ----
+
+function sleep(ms: number, signal: AbortSignal | null): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    // Keep Node's event loop free to exit while a backoff sleeps.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
+/** Handle one parsed daemon event. Returns false when the payload is unknown. */
+async function handleDaemonEvent(payload: {
+  type?: string;
+  source?: string;
+  message?: WaMessage;
+}): Promise<void> {
+  const state = workerState();
+  state.loop.lastEventAt = Date.now();
+  state.loop.sessionHadEvents = true;
+
+  switch (payload.type) {
+    case "hello":
+      // The daemon greets every new SSE subscriber — a fresh catch-up makes
+      // the worker self-heal after any daemon restart or missed window.
+      void catchUpUntriagedChats();
+      return;
+    case "sync":
+      void catchUpUntriagedChats();
+      notifyLocalEvent("conversation", { eventType: "sync", at: Date.now() });
+      return;
+    case "chat.updated":
+      notifyLocalEvent("conversation", { eventType: "chat.updated", at: Date.now() });
+      return;
+    case "message.status":
+      notifyLocalEvent("outbox", { eventType: "message.status", at: Date.now() });
+      return;
+    case "message.new": {
+      const msg = payload.message;
+      if (!msg) return;
+      notifyLocalEvent("conversation", { eventType: "message.new", at: Date.now() });
+      if (!isDirectChat(msg.chat_jid)) return;
+
+      const createdAt = isoFromTs(msg.timestamp);
+      upsertContact({
+        id: msg.chat_jid,
+        phone: phoneFromJid(msg.chat_jid),
+        display_name: msg.from_me === 0 ? (msg.push_name || null) : null,
+        created_at: createdAt,
+      });
+      upsertConversation({
+        id: msg.chat_jid,
+        contact_id: msg.chat_jid,
+        last_message_at: createdAt,
+        created_at: createdAt,
+      });
+
+      if (msg.from_me === 1) {
+        // `append` = history backfill of old outbound messages — never a
+        // signal that a current draft lost its slot.
+        if (payload.source !== "append") {
+          const changed = reconcileOutboundMessage(msg.chat_jid, createdAt);
+          if (changed) {
+            notifyLocalEvent("triage", {
+              eventType: "UPDATE",
+              conversationId: msg.chat_jid,
+              at: Date.now(),
+            });
+          }
+        }
+        return;
+      }
+
+      if (!msg.text?.trim()) return;
+      if (payload.source === "append") {
+        // Backfilled inbound: only triage when it is still the chat's
+        // unanswered latest message (an agent reply may already follow it).
+        let messages: WaMessage[] = [];
+        try {
+          messages = await fetchMessages(msg.chat_jid, 10);
+        } catch {
+          return;
+        }
+        const latest = messages[messages.length - 1];
+        if (latest && latest.from_me === 0 && latest.text?.trim()) {
+          void triageInboundMessage(msg.chat_jid, latest, messages);
+        }
+        return;
+      }
+      void triageInboundMessage(msg.chat_jid, msg);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Parsed daemon SSE payload shape (`data: <JSON>` lines). */
+interface DaemonEvent {
+  type?: string;
+  source?: string;
+  message?: WaMessage;
+}
+
+/** Read one SSE session to completion. Throws on connect failure/stream error. */
+async function readEventStream(signal: AbortSignal | null): Promise<void> {
+  const res = await fetch(`${backendBaseUrl()}/api/events`, {
+    headers: { accept: "text/event-stream" },
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`events stream unavailable (HTTP ${res.status})`);
+  }
+  workerState().loop.streamOpen = true;
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        let payload: DaemonEvent | null = null;
+        try {
+          payload = JSON.parse(trimmed.slice(5).trim()) as DaemonEvent;
+        } catch {
+          continue;
+        }
+        if (!payload?.type) continue;
+        await handleDaemonEvent(payload);
+      }
+    }
+  } finally {
+    workerState().loop.streamOpen = false;
+    void reader.cancel().catch(() => {});
+  }
+}
+
+async function runWorkerLoop(state: TriageWorkerState): Promise<void> {
+  let backoffIndex = 0;
+  while (state.loop.running && !state.loop.abort?.signal.aborted) {
+    const signal = state.loop.abort?.signal ?? null;
+    state.loop.sessionHadEvents = false;
+    try {
+      await readEventStream(signal);
+      state.loop.lastError = null;
+    } catch (error) {
+      if (signal?.aborted) break;
+      state.loop.lastError = error instanceof Error ? error.message : String(error);
+    }
+    if (!state.loop.running || signal?.aborted) break;
+
+    state.loop.reconnects += 1;
+    const delay = BACKOFF_STEPS_MS[Math.min(backoffIndex, BACKOFF_STEPS_MS.length - 1)];
+    backoffIndex = Math.min(backoffIndex + 1, BACKOFF_STEPS_MS.length - 1);
+    console.error(
+      `[triage-worker] SSE stream ended; reconnecting in ${delay}ms (attempt ${state.loop.reconnects})`,
+    );
+    await sleep(delay, signal);
+    // A session that actually delivered events resets the backoff schedule.
+    if (state.loop.sessionHadEvents) backoffIndex = 0;
+  }
+}
+
+function installSignalCleanup(state: TriageWorkerState): void {
+  if (state.signalsInstalled) return;
+  state.signalsInstalled = true;
+  // Next.js installs its own graceful-shutdown signal handlers; when one
+  // existed BEFORE ours, that handler already terminates the process —
+  // re-raising would double-signal it. Only re-raise when we were the sole
+  // handler (otherwise our handler would swallow the default fatal exit).
+  const hadSigterm = process.listenerCount("SIGTERM") > 0;
+  const hadSigint = process.listenerCount("SIGINT") > 0;
+  const handler = (signal: NodeJS.Signals) => {
+    stopTriageWorker();
+    const preexisting = signal === "SIGTERM" ? hadSigterm : signal === "SIGINT" ? hadSigint : false;
+    if (!preexisting) {
+      // We replaced the default fatal behavior — re-raise so the process
+      // still exits with the expected semantics.
+      process.kill(process.pid, signal);
+    }
+  };
+  process.once("SIGTERM", handler);
+  process.once("SIGINT", handler);
+}
+
+/**
+ * Start the SSE worker (idempotent). No-op in mock mode or without a
+ * configured daemon. Kicks off an initial catch-up pass immediately; the
+ * daemon's `hello` event re-triggers it once the stream is actually live.
+ */
+export function startTriageWorker(): void {
+  if (process.env.TRIAGE_MOCK === "true") return;
+  if (!isBackendConfigured()) return;
+
+  const state = workerState();
+  if (state.loop.running) return;
+  state.loop.running = true;
+  state.loop.abort = new AbortController();
+  installSignalCleanup(state);
+  void runWorkerLoop(state);
+  void catchUpUntriagedChats();
+}
+
+/** Same as `startTriageWorker`, for route handlers (idempotent, cheap). */
+export function ensureTriageWorkerStarted(): void {
+  startTriageWorker();
+}
+
+export function stopTriageWorker(): void {
+  const state = workerState();
+  state.loop.running = false;
+  state.loop.abort?.abort();
+  state.loop.abort = null;
+  state.loop.streamOpen = false;
+}
