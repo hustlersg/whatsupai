@@ -44,28 +44,28 @@ const STATUS_PILLS: Record<string, { label: string; className: string }> = {
   closed: { label: "Handled", className: "bg-emerald-100 text-emerald-800" },
 };
 
-function entityPills(
+function mergeContextFacts(
+  memoryFacts: Record<string, unknown> | null | undefined,
   entities: Record<string, unknown> | null | undefined,
-  fontSize: number,
-) {
-  if (!entities || typeof entities !== "object") return null;
-  const entries = Object.entries(entities).filter(
-    ([, v]) => v !== null && v !== undefined && v !== "",
-  );
-  if (entries.length === 0) return null;
-  return (
-    <div className="flex flex-wrap gap-1.5 mt-1">
-      {entries.map(([key, value]) => (
-        <span
-          key={key}
-          style={{ fontSize: `${Math.max(10, fontSize - 1)}px` }}
-          className="bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium"
-        >
-          {key}: {String(value)}
-        </span>
-      ))}
-    </div>
-  );
+): [string, string][] {
+  const out: [string, string][] = [];
+  const seen = new Set<string>();
+  const add = (source: Record<string, unknown> | null | undefined) => {
+    if (!source || typeof source !== "object") return;
+    for (const [rawKey, rawVal] of Object.entries(source)) {
+      if (rawVal === null || rawVal === undefined) continue;
+      const key = rawKey.trim();
+      const val = String(rawVal).trim();
+      if (!key || !val) continue;
+      const sig = `${key.toLowerCase()}=${val.toLowerCase()}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push([key, val]);
+    }
+  };
+  add(memoryFacts);
+  add(entities);
+  return out;
 }
 
 export default function ReviewDrawer({
@@ -219,15 +219,22 @@ export default function ReviewDrawer({
     setMemoryEditing(false);
   }, [card]);
 
-  const memoryFactEntries = Object.entries(memory?.facts ?? {}).filter(
-    ([key, value]) => key.trim() && String(value).trim(),
-  );
-  const memoryEmpty =
-    !memory ||
-    (!memory.summary.trim() &&
-      memoryFactEntries.length === 0 &&
-      !memory.open_commitments.trim() &&
-      !memory.tone.trim());
+  const mergedFacts = mergeContextFacts(memory?.facts, card.entities);
+  const memorySummaryText = memory?.summary?.trim() ?? "";
+  const triageSummaryText = card.summary?.trim() ?? "";
+  const primarySummary = memorySummaryText || triageSummaryText;
+  const showLatestSummary =
+    Boolean(memorySummaryText && triageSummaryText) &&
+    memorySummaryText.toLowerCase() !== triageSummaryText.toLowerCase();
+  const openCommitmentsText = dash(memory?.open_commitments);
+  const toneText = dash(memory?.tone);
+  const contextEmpty =
+    !primarySummary &&
+    !card.recommendedAction?.trim() &&
+    !openCommitmentsText &&
+    !toneText &&
+    !card.category &&
+    mergedFacts.length === 0;
 
   const cancelMemoryEdit = () => {
     setMemoryEditing(false);
@@ -601,7 +608,7 @@ export default function ReviewDrawer({
             </div>
           </section>
 
-          {/* Per-chat mini-memory (Stage 1) */}
+          {/* Unified AI Context & Memory (Stage 1 memory + Stage 2 triage) */}
           <section>
             <div className="flex items-center justify-between mb-1.5">
               <div className="flex items-center gap-2">
@@ -609,7 +616,7 @@ export default function ReviewDrawer({
                   style={{ fontSize: labelSize }}
                   className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"
                 >
-                  Per-Chat Mini-Memory
+                  AI Context &amp; Memory
                 </span>
                 {memorySavedFlash && (
                   <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
@@ -626,7 +633,7 @@ export default function ReviewDrawer({
                 {memoryEditing ? "Cancel Edit" : "Edit Notes"}
               </button>
             </div>
-            <div className={`bg-indigo-50/60 border border-indigo-200 rounded-xl ${cardPad}`}>
+            <div className={`bg-indigo-50/50 border border-indigo-200 rounded-xl ${cardPad}`}>
               {memoryEditing ? (
                 <div className={compact ? "space-y-2" : "space-y-3"}>
                   <div>
@@ -759,110 +766,97 @@ export default function ReviewDrawer({
                     </button>
                   </div>
                 </div>
-              ) : memoryEmpty ? (
-                <p className="text-slate-500 italic">No memory notes yet.</p>
+              ) : contextEmpty ? (
+                <p className="text-slate-500 italic">No AI context or memory notes yet.</p>
               ) : (
-                <div className={compact ? "space-y-1.5" : "space-y-2"}>
-                  {memory?.summary?.trim() && (
+                <div className={compact ? "space-y-1.5" : "space-y-2.5"}>
+                  {isMockCard && (
+                    <div
+                      style={{ fontSize: metaSize }}
+                      className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2.5 py-1.5"
+                    >
+                      Generated with mock fallback — either Mock Mode is on, no API key is loaded,
+                      or the selected model returned an error/timeout (check Settings or{" "}
+                      <code className="font-mono">logs/web.log</code>, then click{" "}
+                      <strong>Refresh AI</strong> above).
+                    </div>
+                  )}
+                  {(card.category || toneText) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {card.category && (
+                        <span
+                          style={{ fontSize: Math.max(10, fontSize - 1) }}
+                          className="bg-white border border-slate-200 text-slate-700 px-2 py-0.5 rounded-md font-semibold"
+                        >
+                          Category: {card.category}
+                        </span>
+                      )}
+                      {toneText && (
+                        <span
+                          style={{ fontSize: Math.max(10, fontSize - 1) }}
+                          className="bg-white border border-indigo-200 text-indigo-800 px-2 py-0.5 rounded-md font-semibold"
+                        >
+                          Tone: {toneText}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {primarySummary && (
                     <div>
                       <span style={{ fontSize: metaSize }} className="text-slate-400 block">
                         Summary:
                       </span>
-                      <p className="font-medium text-slate-800 mt-0.5">{memory.summary}</p>
+                      <p className="font-medium text-slate-800 mt-0.5">{primarySummary}</p>
+                      {showLatestSummary && (
+                        <p style={{ fontSize: metaSize }} className="text-slate-600 mt-1">
+                          <strong className="text-slate-500">Latest message:</strong>{" "}
+                          {triageSummaryText}
+                        </p>
+                      )}
                     </div>
                   )}
-                  {memoryFactEntries.length > 0 && (
+                  {mergedFacts.length > 0 && (
                     <div>
                       <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                        Facts:
+                        Key Facts &amp; Details:
                       </span>
                       <div className="flex flex-wrap gap-1.5 mt-1">
-                        {memoryFactEntries.map(([key, value]) => (
+                        {mergedFacts.map(([key, value]) => (
                           <span
-                            key={key}
+                            key={`${key}-${value}`}
                             style={{ fontSize: Math.max(10, fontSize - 1) }}
                             className="bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium"
                           >
-                            {key}: {String(value)}
+                            {key}: {value}
                           </span>
                         ))}
                       </div>
                     </div>
                   )}
-                  {memory?.open_commitments?.trim() && (
-                    <div>
-                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                        Open commitments:
-                      </span>
-                      <p className="font-medium text-slate-800 mt-0.5">{memory.open_commitments}</p>
+                  {(card.recommendedAction?.trim() || openCommitmentsText) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-indigo-200/60">
+                      {card.recommendedAction?.trim() && (
+                        <div>
+                          <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                            Recommended Action:
+                          </span>
+                          <p className="font-semibold text-slate-800 mt-0.5">
+                            {card.recommendedAction}
+                          </p>
+                        </div>
+                      )}
+                      {openCommitmentsText && (
+                        <div>
+                          <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                            Open Commitments:
+                          </span>
+                          <p className="font-medium text-slate-800 mt-0.5">
+                            {openCommitmentsText}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
-                  {memory?.tone?.trim() && (
-                    <div>
-                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                        Tone:
-                      </span>
-                      <span
-                        style={{ fontSize: Math.max(10, fontSize - 1) }}
-                        className="inline-block bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium mt-0.5"
-                      >
-                        {memory.tone}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* Structured triage */}
-          <section>
-            <div className="mb-1.5">
-              <span
-                style={{ fontSize: labelSize }}
-                className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"
-              >
-                Structured AI Triage Extraction
-              </span>
-              <p style={{ fontSize: metaSize }} className="text-slate-400 mt-0.5">
-                Read-only AI analysis of the latest message (edit instructions above or notes in
-                Mini-Memory, then click <strong>Refresh AI</strong>).
-              </p>
-            </div>
-            <div className={`bg-slate-50 rounded-xl border border-slate-200 ${cardPad}`}>
-              {isMockCard && (
-                <div
-                  style={{ fontSize: metaSize }}
-                  className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2.5 py-1.5"
-                >
-                  Generated with mock fallback — either Mock Mode is on, no API key is loaded, or
-                  the selected model returned an error/timeout (check Settings or{" "}
-                  <code className="font-mono">logs/web.log</code>, then click{" "}
-                  <strong>Refresh AI</strong> above).
-                </div>
-              )}
-              <div>
-                <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                  Extracted Details {card.category ? `(category: ${card.category})` : ""}:
-                </span>
-                {entityPills(card.entities, fontSize) ?? (
-                  <p className="text-slate-500 italic mt-1">None extracted.</p>
-                )}
-              </div>
-              {card.summary && (
-                <div>
-                  <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                    Summary:
-                  </span>
-                  <p className="font-medium text-slate-800 mt-0.5">{card.summary}</p>
-                </div>
-              )}
-              {card.recommendedAction && (
-                <div>
-                  <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                    Recommended Action:
-                  </span>
-                  <p className="font-semibold text-slate-800 mt-0.5">{card.recommendedAction}</p>
                 </div>
               )}
             </div>
