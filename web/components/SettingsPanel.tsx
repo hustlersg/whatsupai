@@ -480,9 +480,15 @@ export default function SettingsPanel() {
               </div>
             ))}
           </div>
-          {catalogEntries.length === 0 && (
+          {catalogEntries.length === 0 ? (
             <p className="text-xs text-slate-500 italic mt-2.5">
               Click <strong>Refresh Models</strong> to fetch live model lists and capability flags.
+            </p>
+          ) : (
+            <p className="text-[11px] text-slate-400 mt-2.5">
+              Lists chat/multimodal models exposed by each provider&apos;s catalog API (without
+              probing per-model free-tier quota). Specialized non-chat endpoints such as Gemini
+              Decisions API (<code className="font-mono">gemini-decision-1</code>) are excluded.
             </p>
           )}
         </section>
@@ -575,7 +581,7 @@ export default function SettingsPanel() {
                   type="text"
                   value={form.asr_model}
                   onChange={(e) => setForm({ ...form, asr_model: e.target.value })}
-                  placeholder="whisper-1 / gemini-2.5-flash / base"
+                  placeholder="whisper-1 / gemini-3.5-flash-lite / base"
                   className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </label>

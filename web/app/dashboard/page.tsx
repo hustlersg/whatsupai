@@ -20,6 +20,11 @@ export default function DashboardPage() {
   const [tab, setTab] = useState<Tab>("kanban");
   const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
   const [instanceLabel, setInstanceLabel] = useState<string | null>(null);
+  const [workerHealth, setWorkerHealth] = useState<{
+    mock: boolean;
+    daemonConfigured: boolean;
+    streamOpen: boolean;
+  } | null>(null);
   const refresh = useCallback(async () => {
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
@@ -42,13 +47,36 @@ export default function DashboardPage() {
   }, [refresh]);
 
   useEffect(() => {
-    fetch("/api/health", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((body: { instance?: { name?: string | null; slug?: string | null } } | null) => {
-        const label = body?.instance?.name || body?.instance?.slug || null;
-        if (label) setInstanceLabel(label);
-      })
-      .catch(() => {});
+    let cancelled = false;
+    const pollHealth = () => {
+      fetch("/api/health", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            body: {
+              instance?: { name?: string | null; slug?: string | null };
+              mode?: { mock?: boolean; daemonConfigured?: boolean };
+              worker?: { streamOpen?: boolean };
+            } | null,
+          ) => {
+            if (cancelled || !body) return;
+            const label = body.instance?.name || body.instance?.slug || null;
+            if (label) setInstanceLabel(label);
+            setWorkerHealth({
+              mock: Boolean(body.mode?.mock),
+              daemonConfigured: Boolean(body.mode?.daemonConfigured),
+              streamOpen: Boolean(body.worker?.streamOpen),
+            });
+          },
+        )
+        .catch(() => {});
+    };
+    pollHealth();
+    const timer = setInterval(pollHealth, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, []);
 
   // Live updates via SSE relay; EventSource auto-reconnects on drop.
@@ -115,6 +143,43 @@ export default function DashboardPage() {
               <strong>{live === "live" ? "Live Bus" : live === "connecting" ? "Connecting…" : "Offline"}</strong>
             </span>
           </div>
+          {workerHealth && (
+            <div
+              className={`hidden md:flex items-center gap-1.5 border px-2.5 py-1 rounded-full font-medium shadow-sm ${
+                workerHealth.mock
+                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                  : workerHealth.streamOpen
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-slate-100 text-slate-600 border-slate-200"
+              }`}
+              title={
+                workerHealth.mock
+                  ? "Mock Mode active (WhatsApp daemon skipped)"
+                  : workerHealth.streamOpen
+                    ? "SSE webhook stream connected to WhatsApp daemon"
+                    : "Waiting for WhatsApp daemon SSE stream"
+              }
+            >
+              <span
+                className={`inline-flex rounded-full h-2 w-2 ${
+                  workerHealth.mock
+                    ? "bg-amber-500"
+                    : workerHealth.streamOpen
+                      ? "bg-emerald-500"
+                      : "bg-slate-400"
+                }`}
+              />
+              <span>
+                {workerHealth.mock
+                  ? "Mock Mode"
+                  : workerHealth.streamOpen
+                    ? "WA Stream: Active"
+                    : workerHealth.daemonConfigured
+                      ? "WA Stream: Connecting…"
+                      : "WA Stream: Off"}
+              </span>
+            </div>
+          )}
           <div className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-full font-semibold hidden sm:inline-block">
             $0/mo Infra
           </div>

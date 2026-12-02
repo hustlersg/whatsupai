@@ -5,7 +5,10 @@ import { ROLE_LABELS, URGENCY_LABELS, type DashboardCard } from "@/lib/dashboard
 interface Props {
   card: DashboardCard;
   timeAgo: (iso: string) => string;
+  busy?: boolean;
   onOpen: (card: DashboardCard) => void;
+  onQuickApprove?: (card: DashboardCard, draftText: string) => void;
+  onQuickDismiss?: (card: DashboardCard) => void;
 }
 
 function urgencyBadge(score: number | null | undefined) {
@@ -32,12 +35,28 @@ function roleBadge(role: string | null) {
   );
 }
 
-export default function Card({ card, timeAgo, onOpen }: Props) {
+export default function Card({
+  card,
+  timeAgo,
+  busy = false,
+  onOpen,
+  onQuickApprove,
+  onQuickDismiss,
+}: Props) {
   const isTriage = card.kind === "triage";
   const isAction = isTriage && card.status === "pending_approval";
   const isDismissed = isTriage && card.status === "dismissed";
   const isWaiting = card.kind === "conversation" && card.status === "waiting_on_client";
   const isHandled = card.kind === "conversation" && card.status === "closed";
+
+  const primaryOption = card.draftOptions?.[0];
+  const proposedReply = (card.draftReply ?? primaryOption?.text ?? "").trim();
+  const proposedLabel = primaryOption?.label || "Suggested";
+  const memorySummary = card.memory?.summary?.trim() || "";
+  const triageSummary = card.summary?.trim() || "";
+  const contextSummary =
+    memorySummary && memorySummary !== triageSummary ? memorySummary : triageSummary;
+  const latestInbound = card.rawMessage?.trim() || "";
 
   return (
     <div
@@ -54,7 +73,7 @@ export default function Card({ card, timeAgo, onOpen }: Props) {
     >
       <div className="flex items-start justify-between mb-2 gap-2">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="font-bold text-slate-900 text-sm">{card.displayName ?? "Unknown"}</span>
             {roleBadge(card.senderRole)}
           </div>
@@ -65,20 +84,42 @@ export default function Card({ card, timeAgo, onOpen }: Props) {
         {urgencyBadge(card.urgencyScore)}
       </div>
 
-      {card.refTag && (
-        <div className="mb-2.5 flex items-center gap-1.5">
+      <div className="mb-2.5 flex items-center gap-1.5 flex-wrap">
+        {card.refTag && (
           <span className="inline-flex items-center gap-1 text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-mono border border-slate-200">
             Ref: #{card.refTag.replace(/^#/, "")}
           </span>
-          <span className="text-[10px] text-slate-400">{timeAgo(card.createdAt)}</span>
+        )}
+        <span className="text-[10px] text-slate-400">{timeAgo(card.createdAt)}</span>
+      </div>
+
+      {(contextSummary || latestInbound) && (
+        <div className="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-700 border border-slate-100 mb-2.5 space-y-1.5">
+          {contextSummary && (
+            <p className="font-medium text-slate-800 line-clamp-3">
+              <strong className="text-slate-700">Context:</strong> {contextSummary}
+            </p>
+          )}
+          {latestInbound && latestInbound !== contextSummary && (
+            <p className="text-[11px] text-slate-600 line-clamp-2 border-t border-slate-200/70 pt-1">
+              <strong className="text-slate-500">Latest msg:</strong> &ldquo;{latestInbound}&rdquo;
+            </p>
+          )}
         </div>
       )}
 
-      {card.summary && (
-        <div className="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-700 border border-slate-100 mb-3">
-          <p className="font-medium text-slate-800 line-clamp-2">
-            <strong className="text-emerald-700">AI Summary:</strong> {card.summary}
+      {isAction && (
+        <div className="bg-emerald-50/70 rounded-lg p-2.5 text-xs text-slate-800 border border-emerald-200/80 mb-3">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 mb-1">
+            Proposed Reply ({proposedLabel})
           </p>
+          {proposedReply ? (
+            <p className="whitespace-pre-wrap text-slate-800 leading-relaxed line-clamp-5">
+              {proposedReply}
+            </p>
+          ) : (
+            <p className="italic text-slate-500">(No reply — dismiss)</p>
+          )}
         </div>
       )}
 
@@ -100,17 +141,47 @@ export default function Card({ card, timeAgo, onOpen }: Props) {
       )}
 
       {isAction && (
-        <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
-          <span className="text-slate-400 text-[11px]">{card.category ?? "—"}</span>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpen(card);
-            }}
-            className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1.5 rounded-lg shadow-sm transition"
-          >
-            Approve &amp; Send
-          </button>
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+          <span className="text-slate-400 text-[11px] truncate">{card.category ?? "—"}</span>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpen(card);
+              }}
+              className="border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold px-2.5 py-1.5 rounded-lg transition"
+            >
+              Review
+            </button>
+            {proposedReply ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onQuickApprove) onQuickApprove(card, proposedReply);
+                  else onOpen(card);
+                }}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-semibold px-3 py-1.5 rounded-lg shadow-sm transition"
+              >
+                {busy ? "Sending…" : "Approve & Send"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onQuickDismiss) onQuickDismiss(card);
+                  else onOpen(card);
+                }}
+                className="bg-slate-700 hover:bg-slate-800 disabled:bg-slate-300 text-white font-semibold px-3 py-1.5 rounded-lg shadow-sm transition"
+              >
+                {busy ? "Working…" : "Dismiss"}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

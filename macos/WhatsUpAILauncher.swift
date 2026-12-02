@@ -216,8 +216,17 @@ final class LauncherController {
 
   private(set) var isRunning = false
   private(set) var daemonStatusText = "Stopped"
+  private(set) var waSessionStatusText = "Stopped"
+  private(set) var waSessionTone: StatusTone = .neutral
   private(set) var webStatusText = "Stopped"
   private(set) var lastError: String?
+
+  enum StatusTone {
+    case neutral
+    case ok
+    case warn
+    case error
+  }
 
   init(paths: AppPaths = .resolve()) {
     self.paths = paths
@@ -461,10 +470,14 @@ final class LauncherController {
 
     if inst.mockMode {
       daemonStatusText = "Mock Mode (daemon skipped)"
+      waSessionStatusText = "Mock Mode (uncheck Mock Mode to enable :\(inst.waPort))"
+      waSessionTone = .warn
       log("Starting '\(inst.slug)' in Mock Mode (no daemon, no crm.db writes)...")
       spawnWeb()
     } else {
       daemonStatusText = "Starting on :\(inst.waPort)…"
+      waSessionStatusText = "Connecting to WhatsApp daemon…"
+      waSessionTone = .warn
       webStatusText = "Waiting for daemon…"
       var daemonEnv = childEnv
       daemonEnv["HOST"] = "127.0.0.1"
@@ -516,6 +529,8 @@ final class LauncherController {
 
     isRunning = false
     daemonStatusText = "Stopped"
+    waSessionStatusText = "Stopped"
+    waSessionTone = .neutral
     webStatusText = "Stopped"
     notifyState()
   }
@@ -612,35 +627,96 @@ final class LauncherController {
     pollHealthOnce()
   }
 
+  private func formatAccountLabel(_ rawUser: String?) -> String? {
+    guard let raw = rawUser?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    let beforeAt = raw.split(separator: "@", maxSplits: 1).first.map(String.init) ?? raw
+    let phone = beforeAt.split(separator: ":", maxSplits: 1).first.map(String.init) ?? beforeAt
+    return phone.isEmpty ? raw : "+\(phone)"
+  }
+
+  private func computeSessionStatus(
+    waStatus: String?,
+    waUser: String?,
+    streamOpen: Bool,
+    waPort: Int,
+    mockMode: Bool
+  ) -> (String, StatusTone) {
+    if mockMode {
+      return ("Mock Mode (uncheck Mock Mode to enable :\(waPort))", .warn)
+    }
+    guard let status = waStatus else {
+      return ("Starting WhatsApp daemon…", .warn)
+    }
+    let streamLabel = streamOpen ? "Webhook/SSE Active" : "Webhook/SSE Connecting…"
+    switch status {
+    case "connected":
+      let acct = formatAccountLabel(waUser).map { " (\($0))" } ?? ""
+      return ("QR Logged In\(acct) · \(streamLabel)", streamOpen ? .ok : .warn)
+    case "waiting_for_link":
+      return ("Waiting for QR Scan (click Open WhatsApp)", .warn)
+    case "logged_out":
+      return ("Logged Out — clear auth/ & re-scan QR", .error)
+    default:
+      return ("\(status.capitalized)… · \(streamLabel)", .warn)
+    }
+  }
+
   func pollHealthOnce() {
     guard isRunning else { return }
     let inst = activeInstance
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
       var newDaemonText = self.daemonStatusText
+      var waStatus: String? = nil
+      var waUser: String? = nil
       if !inst.mockMode {
-        let (code, json) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.waPort)/api/status", timeout: 1.0)
-        if code == 200, let status = json?["status"] as? String {
-          newDaemonText = "Running (:\(inst.waPort) · \(status))"
-        } else if self.daemonProcess?.isRunning == true {
-          newDaemonText = "Starting on :\(inst.waPort)…"
+        if self.daemonProcess?.isRunning == true {
+          let (code, json) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.waPort)/api/status", timeout: 1.0)
+          if code == 200, let status = json?["status"] as? String {
+            waStatus = status
+            waUser = json?["user"] as? String
+            newDaemonText = "Running (:\(inst.waPort) · \(status))"
+          } else {
+            newDaemonText = "Starting on :\(inst.waPort)…"
+          }
         }
       }
 
-      let (webCode, _) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.webPort)/api/health", timeout: 1.0)
       let newWebText: String
-      if webCode == 200 {
-        newWebText = "Ready (http://127.0.0.1:\(inst.webPort))"
-      } else if self.webProcess?.isRunning == true {
-        newWebText = "Starting on :\(inst.webPort)…"
+      var streamOpen = false
+      if self.webProcess?.isRunning == true {
+        let (webCode, webJson) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.webPort)/api/health", timeout: 1.0)
+        let workerObj = webJson?["worker"] as? [String: Any]
+        streamOpen = (workerObj?["streamOpen"] as? Bool) ?? false
+        if webCode == 200 {
+          newWebText = "Ready (http://127.0.0.1:\(inst.webPort))"
+        } else {
+          newWebText = "Starting on :\(inst.webPort)…"
+        }
       } else {
         newWebText = self.webStatusText
       }
 
+      let (newSessionText, newSessionTone) = self.computeSessionStatus(
+        waStatus: waStatus,
+        waUser: waUser,
+        streamOpen: streamOpen,
+        waPort: inst.waPort,
+        mockMode: inst.mockMode
+      )
+
       DispatchQueue.main.async {
         guard self.isRunning else { return }
-        if newDaemonText != self.daemonStatusText || newWebText != self.webStatusText {
+        if newDaemonText != self.daemonStatusText
+          || newWebText != self.webStatusText
+          || newSessionText != self.waSessionStatusText
+          || newSessionTone != self.waSessionTone
+        {
           self.daemonStatusText = newDaemonText
+          self.waSessionStatusText = newSessionText
+          self.waSessionTone = newSessionTone
           self.webStatusText = newWebText
           self.notifyState()
         }
@@ -652,16 +728,35 @@ final class LauncherController {
     let inst = activeInstance
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-      let daemonOk: Bool
-      if inst.mockMode {
-        daemonOk = true
-      } else {
-        let (dCode, _) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.waPort)/api/status", timeout: 1.0)
+      var daemonOk = inst.mockMode
+      var waStatus: String? = nil
+      var waUser: String? = nil
+      if !inst.mockMode {
+        guard daemonProcess?.isRunning == true else { return false }
+        let (dCode, dJson) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.waPort)/api/status", timeout: 1.0)
         daemonOk = (dCode == 200)
+        waStatus = dJson?["status"] as? String
+        waUser = dJson?["user"] as? String
       }
-      let (wCode, _) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.webPort)/api/health", timeout: 1.0)
+      guard webProcess?.isRunning == true else {
+        Thread.sleep(forTimeInterval: 0.05)
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        continue
+      }
+      let (wCode, wJson) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.webPort)/api/health", timeout: 1.0)
       if daemonOk && wCode == 200 {
-        daemonStatusText = inst.mockMode ? "Mock Mode (daemon skipped)" : "Running (:\(inst.waPort))"
+        let workerObj = wJson?["worker"] as? [String: Any]
+        let streamOpen = (workerObj?["streamOpen"] as? Bool) ?? false
+        daemonStatusText = inst.mockMode ? "Mock Mode (daemon skipped)" : "Running (:\(inst.waPort) · \(waStatus ?? "ready"))"
+        let (sessionText, sessionTone) = computeSessionStatus(
+          waStatus: waStatus,
+          waUser: waUser,
+          streamOpen: streamOpen,
+          waPort: inst.waPort,
+          mockMode: inst.mockMode
+        )
+        waSessionStatusText = sessionText
+        waSessionTone = sessionTone
         webStatusText = "Ready (http://127.0.0.1:\(inst.webPort))"
         return true
       }
@@ -706,13 +801,14 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
   private let addInstanceBtn = NSButton(title: "+ Add Line", target: nil, action: nil)
   private let mockCheckbox = NSButton(checkboxWithTitle: "Mock Mode (offline demo — forces mock AI & skips WhatsApp daemon)", target: nil, action: nil)
   private let daemonStatusLabel = NSTextField(labelWithString: "Stopped")
+  private let waSessionStatusLabel = NSTextField(labelWithString: "Stopped")
   private let webStatusLabel = NSTextField(labelWithString: "Stopped")
   private let dataDirLabel = NSTextField(labelWithString: "")
   private let errorLabel = NSTextField(labelWithString: "")
 
   private let startStopBtn = NSButton(title: "Start Preview", target: nil, action: nil)
   private let openDashboardBtn = NSButton(title: "Open Dashboard", target: nil, action: nil)
-  private let openQrBtn = NSButton(title: "Open WhatsApp QR", target: nil, action: nil)
+  private let openQrBtn = NSButton(title: "Open WhatsApp (:3101)", target: nil, action: nil)
   private let editEnvBtn = NSButton(title: "Edit shared.env", target: nil, action: nil)
   private let openDataBtn = NSButton(title: "Open Data Folder", target: nil, action: nil)
 
@@ -741,13 +837,13 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
   init(controller: LauncherController) {
     self.controller = controller
     let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 780, height: 640),
+      contentRect: NSRect(x: 0, y: 0, width: 780, height: 660),
       styleMask: [.titled, .closable, .miniaturizable, .resizable],
       backing: .buffered,
       defer: false
     )
     window.title = "WhatsUpAI Launcher"
-    window.minSize = NSSize(width: 740, height: 580)
+    window.minSize = NSSize(width: 740, height: 600)
     window.center()
     super.init(window: window)
     window.delegate = self
@@ -912,6 +1008,11 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
     daemonStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
     daemonStatusLabel.maximumNumberOfLines = 1
+    waSessionStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+    waSessionStatusLabel.lineBreakMode = .byTruncatingTail
+    waSessionStatusLabel.maximumNumberOfLines = 1
+    waSessionStatusLabel.cell?.truncatesLastVisibleLine = true
+    waSessionStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     webStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
     webStatusLabel.maximumNumberOfLines = 1
     dataDirLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -927,16 +1028,19 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
     statusRowsStack.translatesAutoresizingMaskIntoConstraints = false
     pinContainerVertical(statusRowsStack)
     let r1 = makeStatusRow(key: "WhatsApp Daemon:", valueLabel: daemonStatusLabel)
-    let r2 = makeStatusRow(key: "Next.js Web:", valueLabel: webStatusLabel)
-    let r3 = makeStatusRow(key: "Data Directory:", valueLabel: dataDirLabel)
+    let r2 = makeStatusRow(key: "WhatsApp Session:", valueLabel: waSessionStatusLabel)
+    let r3 = makeStatusRow(key: "Next.js Web:", valueLabel: webStatusLabel)
+    let r4 = makeStatusRow(key: "Data Directory:", valueLabel: dataDirLabel)
     statusRowsStack.addArrangedSubview(r1)
     statusRowsStack.addArrangedSubview(r2)
     statusRowsStack.addArrangedSubview(r3)
+    statusRowsStack.addArrangedSubview(r4)
     localStack.addArrangedSubview(statusRowsStack)
     statusRowsStack.widthAnchor.constraint(equalTo: localStack.widthAnchor, constant: -28).isActive = true
     r1.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
     r2.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
     r3.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
+    r4.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
 
     errorLabel.textColor = .systemRed
     errorLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -1134,6 +1238,7 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
       ], axis: "localBox")
       checkNonOverlapping([
         ("daemonStatusLabel", daemonStatusLabel),
+        ("waSessionStatusLabel", waSessionStatusLabel),
         ("webStatusLabel", webStatusLabel),
         ("dataDirLabel", dataDirLabel),
       ], axis: "statusRows")
@@ -1225,6 +1330,13 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
     let inst = controller.activeInstance
     mockCheckbox.state = inst.mockMode ? .on : .off
     daemonStatusLabel.stringValue = controller.daemonStatusText
+    waSessionStatusLabel.stringValue = controller.waSessionStatusText
+    switch controller.waSessionTone {
+    case .neutral: waSessionStatusLabel.textColor = .secondaryLabelColor
+    case .ok: waSessionStatusLabel.textColor = .systemGreen
+    case .warn: waSessionStatusLabel.textColor = .systemOrange
+    case .error: waSessionStatusLabel.textColor = .systemRed
+    }
     webStatusLabel.stringValue = controller.webStatusText
     dataDirLabel.stringValue = controller.paths.instanceDir(slug: inst.slug).path
 
@@ -1237,7 +1349,11 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
     startStopBtn.title = controller.isRunning ? "Stop Preview" : "Start Preview"
     openDashboardBtn.isEnabled = controller.isRunning
+    openQrBtn.title = "Open WhatsApp (:\(inst.waPort))"
     openQrBtn.isEnabled = controller.isRunning && !inst.mockMode
+    openQrBtn.toolTip = inst.mockMode
+      ? "Disabled in Mock Mode because the WhatsApp daemon on :\(inst.waPort) is skipped. Uncheck Mock Mode to open WhatsApp QR & raw messages."
+      : "Open the WhatsApp daemon UI on :\(inst.waPort) (QR login, connection status, and raw messages)."
     remoteUrlField.stringValue = controller.config.remoteUrl
     window?.contentView?.needsLayout = true
   }
@@ -1392,6 +1508,12 @@ func runSmokeTest() -> Int32 {
   let useMock = args.contains("--mock")
   let controller = LauncherController()
   controller.onLog = { line in print(line) }
+  // Use dedicated smoke ports so --smoke-test never collides with a live user session on :3001/:3101.
+  if !controller.config.instances.isEmpty {
+    controller.config.instances[0].waPort = 39101
+    controller.config.instances[0].webPort = 39001
+    controller.saveConfig()
+  }
 
   guard let node = controller.nodeInfo else {
     fputs("SMOKE FAIL: Node >= 22 not found\n", stderr)

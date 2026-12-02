@@ -28,9 +28,13 @@ type DrawerDensity = "comfortable" | "compact";
 
 const FONT_SIZE_KEY = "whatsupai.drawer.fontSize";
 const DENSITY_KEY = "whatsupai.drawer.density";
+const WIDTH_KEY = "whatsupai.drawer.width";
 const MIN_FONT_SIZE = 11;
 const MAX_FONT_SIZE = 20;
 const DEFAULT_FONT_SIZE = 13;
+const MIN_DRAWER_WIDTH = 480;
+const MAX_DRAWER_WIDTH = 1200;
+const DEFAULT_DRAWER_WIDTH = 780;
 
 /** Footer pill labels for cards whose actions are no longer available. */
 const STATUS_PILLS: Record<string, { label: string; className: string }> = {
@@ -81,9 +85,11 @@ export default function ReviewDrawer({
   const [draft, setDraft] = useState(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
   const [busy, setBusy] = useState(false);
 
-  // ---- Drawer typography & density preferences ----
+  // ---- Drawer typography, density & mouse-resizable width ----
   const [fontSize, setFontSize] = useState<number>(DEFAULT_FONT_SIZE);
   const [density, setDensity] = useState<DrawerDensity>("comfortable");
+  const [drawerWidth, setDrawerWidth] = useState<number>(DEFAULT_DRAWER_WIDTH);
+  const [resizing, setResizing] = useState(false);
 
   useEffect(() => {
     try {
@@ -95,10 +101,39 @@ export default function ReviewDrawer({
       if (savedDensity === "comfortable" || savedDensity === "compact") {
         setDensity(savedDensity);
       }
+      const savedWidth = Number.parseInt(window.localStorage.getItem(WIDTH_KEY) ?? "", 10);
+      if (Number.isInteger(savedWidth) && savedWidth >= MIN_DRAWER_WIDTH && savedWidth <= MAX_DRAWER_WIDTH) {
+        setDrawerWidth(savedWidth);
+      }
     } catch {
       // Ignore storage errors in restricted contexts.
     }
   }, []);
+
+  const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setResizing(true);
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+    let latestWidth = drawerWidth;
+
+    const onMove = (ev: MouseEvent) => {
+      const maxAllowed = Math.min(MAX_DRAWER_WIDTH, Math.max(MIN_DRAWER_WIDTH, window.innerWidth - 40));
+      latestWidth = Math.round(Math.min(maxAllowed, Math.max(MIN_DRAWER_WIDTH, window.innerWidth - ev.clientX)));
+      setDrawerWidth(latestWidth);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.userSelect = prevSelect;
+      setResizing(false);
+      try {
+        window.localStorage.setItem(WIDTH_KEY, String(latestWidth));
+      } catch {}
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const updateFontSize = (delta: number) => {
     setFontSize((prev) => {
@@ -315,7 +350,21 @@ export default function ReviewDrawer({
         onClick={onClose}
         className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-40 transition-opacity"
       />
-      <aside className="fixed right-0 top-0 bottom-0 w-full sm:w-[780px] max-w-[95vw] bg-white shadow-2xl z-50 flex flex-col border-l border-slate-200">
+      <aside
+        style={{ "--drawer-width": `${drawerWidth}px` } as React.CSSProperties}
+        className="fixed right-0 top-0 bottom-0 w-full sm:w-[var(--drawer-width)] max-w-[95vw] bg-white shadow-2xl z-50 flex flex-col border-l border-slate-200"
+      >
+        {/* Left-edge mouse drag resize handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize panel width"
+          title="Drag left or right to resize panel width"
+          onMouseDown={startResize}
+          className={`hidden sm:block absolute left-0 top-0 bottom-0 w-2 -ml-1 cursor-ew-resize z-10 transition-colors ${
+            resizing ? "bg-emerald-500/50" : "hover:bg-emerald-400/40"
+          }`}
+        />
         {/* Header + Typography / Density Toolbar */}
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50 flex-shrink-0">
           <div className="min-w-0">

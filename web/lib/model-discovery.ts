@@ -187,41 +187,49 @@ interface GeminiModelsResponse {
     inputTokenLimit?: number;
     supportedGenerationMethods?: string[];
   }[];
+  nextPageToken?: string;
 }
 
 const GEMINI_NON_CHAT_RE =
-  /(?:^|-)(?:tts|imagen|veo|embedding|aqa|robotics|computer-use|deep-research)(?:-|$)/i;
+  /(?:^|-)(?:tts|imagen|veo|embedding|aqa|robotics|computer-use|deep-research|live|transcribe|translate|image|nano-banana|omni|native-audio|genie)(?:-|$)/i;
 
 async function discoverGemini(models: DiscoveredModel[]): Promise<void> {
   const baseUrl = (
     process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta"
   ).replace(/\/+$/, "");
-  const url = `${baseUrl}/models?key=${encodeURIComponent(process.env.GEMINI_API_KEY ?? "")}&pageSize=100`;
-  const res = await fetch(url, {
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    // The body may echo the full request URL (key included) — callers run it
-    // through sanitizeError before it ever reaches a response payload.
-    throw new Error(`Gemini models request failed (HTTP ${res.status}): ${await errorBody(res)}`);
-  }
-  const body = (await res.json()) as GeminiModelsResponse;
-  for (const model of body.models ?? []) {
-    if (models.length >= MAX_MODELS_PER_PROVIDER) break;
-    if (!(model.supportedGenerationMethods ?? []).includes("generateContent")) continue;
-    const id = (model.name ?? "").replace(/^models\//, "");
-    if (!id || GEMINI_NON_CHAT_RE.test(id)) continue;
-    const isGemma = /^gemma-/i.test(id);
-    models.push({
-      id,
-      provider: "gemini",
-      displayName: model.displayName || id,
-      structured_outputs: !isGemma,
-      vision: !/^gemma-3-1b/i.test(id),
-      audio: !isGemma,
-      context_length: asNumber(model.inputTokenLimit),
+  const apiKey = encodeURIComponent(process.env.GEMINI_API_KEY ?? "");
+  let pageToken = "";
+  for (let page = 0; page < 10 && models.length < MAX_MODELS_PER_PROVIDER; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const url = `${baseUrl}/models?key=${apiKey}&pageSize=100${tokenParam}`;
+    const res = await fetch(url, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
     });
+    if (!res.ok) {
+      // The body may echo the full request URL (key included) — callers run it
+      // through sanitizeError before it ever reaches a response payload.
+      throw new Error(`Gemini models request failed (HTTP ${res.status}): ${await errorBody(res)}`);
+    }
+    const body = (await res.json()) as GeminiModelsResponse;
+    for (const model of body.models ?? []) {
+      if (models.length >= MAX_MODELS_PER_PROVIDER) break;
+      if (!(model.supportedGenerationMethods ?? []).includes("generateContent")) continue;
+      const id = (model.name ?? "").replace(/^models\//, "");
+      if (!id || GEMINI_NON_CHAT_RE.test(id)) continue;
+      const isGemma = /^gemma-/i.test(id);
+      models.push({
+        id,
+        provider: "gemini",
+        displayName: model.displayName || id,
+        structured_outputs: !isGemma,
+        vision: !/^gemma-3-1b/i.test(id),
+        audio: !isGemma,
+        context_length: asNumber(model.inputTokenLimit),
+      });
+    }
+    if (!body.nextPageToken) break;
+    pageToken = body.nextPageToken;
   }
 }
 

@@ -31,7 +31,7 @@ export type RealLlmProvider = Exclude<LlmProvider, "mock">;
 export const DEFAULT_MODELS: Record<RealLlmProvider, string> = {
   anthropic: "claude-opus-5-5",
   openai: "gpt-4o-mini",
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3.5-flash-lite",
   openrouter: "openai/gpt-4o-mini",
   ollama: "llama3.2",
 };

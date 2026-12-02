@@ -211,8 +211,39 @@ async function runPart2() {
     "GEMINI_API_KEY=AIzaSySECRET-KEY-99999999\nDRAFT_PROVIDER=gemini\nDRAFT_MODEL=gemini-2.5-flash\nMEMORY_PROVIDER=mock\n",
   );
 
-  // Mock Gemini returning 400 echoing ?key=... to verify C2.1 secret redaction
+  // Mock Gemini:
+  // - GET /v1beta/models (paginated) verifies nextPageToken + non-chat filtering
+  // - generateContent returns 400 echoing ?key=... to verify C2.1 secret redaction
   const gemini = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && u.pathname === "/v1beta/models") {
+      const pageToken = u.searchParams.get("pageToken");
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!pageToken) {
+        res.end(
+          JSON.stringify({
+            models: [
+              { name: "models/gemini-3.5-flash-lite", displayName: "Gemini 3.5 Flash-Lite", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemini-2.5-flash-native-audio-preview", displayName: "Native Audio", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemini-live-2.5-flash", displayName: "Live Flash", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemini-2.5-flash-image", displayName: "Nano Banana", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemini-embedding-001", displayName: "Embedding", supportedGenerationMethods: ["embedContent"] },
+            ],
+            nextPageToken: "page-2",
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          models: [
+            { name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.1-flash-tts-preview", displayName: "TTS", supportedGenerationMethods: ["generateContent"] },
+          ],
+        }),
+      );
+      return;
+    }
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: `Bad request at ${req.url}` } }));
   });
@@ -381,6 +412,29 @@ async function runPart2() {
     assert.equal(settingsAfter.status, 200);
     assert.equal(settingsAfter.body.providers?.openai?.configured, true, "shared.env hot-reload detected");
     console.log("PASS [Part 2.5]: regenerate + instanceContext + shared.env hot-reload");
+
+    // 6. Gemini model discovery pagination + non-chat filtering
+    const refreshRes = await jsonFetch("http://127.0.0.1:4701/api/models/refresh", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(refreshRes.status, 200, "POST /api/models/refresh succeeds");
+    const geminiIds = (refreshRes.body.models ?? [])
+      .filter((m) => m.provider === "gemini")
+      .map((m) => m.id);
+    assert.ok(geminiIds.includes("gemini-3.5-flash-lite"), "page 1 chat model included");
+    assert.ok(geminiIds.includes("gemini-3.8-flash"), "page 2 chat model included via nextPageToken");
+    for (const excluded of [
+      "gemini-2.5-flash-native-audio-preview",
+      "gemini-live-2.5-flash",
+      "gemini-2.5-flash-image",
+      "gemini-3.1-flash-tts-preview",
+      "gemini-embedding-001",
+    ]) {
+      assert.ok(!geminiIds.includes(excluded), `non-chat model ${excluded} filtered out`);
+    }
+    console.log("PASS [Part 2.6]: Gemini model discovery pagination + non-chat filtering");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

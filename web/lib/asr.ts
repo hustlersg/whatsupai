@@ -29,7 +29,7 @@ export type AsrProvider = (typeof ASR_PROVIDERS)[number];
 
 export const DEFAULT_ASR_MODELS: Record<AsrProvider, string> = {
   openai: "whisper-1",
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3.5-flash-lite",
   local: "base",
   mock: "mock",
 };
