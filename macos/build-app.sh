@@ -63,10 +63,17 @@ if [[ -z "$BUNDLE_SHORT_VERSION" ]]; then
   BUNDLE_SHORT_VERSION="0.2.0"
 fi
 BUNDLE_BUILD="${APP_BUILD:-${GITHUB_RUN_NUMBER:-1}}"
-# Escape the tag for XML while retaining the exact value in the plist.
+if ! [[ "$BUNDLE_BUILD" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "ERROR: CFBundleVersion must be dotted integers, got '$BUNDLE_BUILD'" >&2
+  exit 1
+fi
+# Escape the tag and build for XML while retaining the exact value in the plist.
 PLIST_VERSION="${RAW_VERSION//&/&amp;}"
 PLIST_VERSION="${PLIST_VERSION//</&lt;}"
 PLIST_VERSION="${PLIST_VERSION//>/&gt;}"
+PLIST_BUILD="${BUNDLE_BUILD//&/&amp;}"
+PLIST_BUILD="${PLIST_BUILD//</&lt;}"
+PLIST_BUILD="${PLIST_BUILD//>/&gt;}"
 
 if ! [[ "$BUNDLE_SHORT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "ERROR: CFBundleShortVersionString must be numeric X.Y.Z, got '$BUNDLE_SHORT_VERSION'" >&2
@@ -97,7 +104,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key>
   <string>${BUNDLE_SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>${BUNDLE_BUILD}</string>
+  <string>${PLIST_BUILD}</string>
   <key>WhatsUpAIReleaseTag</key>
   <string>${PLIST_VERSION}</string>
   <key>WhatsUpAIGitHubRepo</key>
@@ -214,6 +221,7 @@ else
 fi
 
 echo "==> 5/6 Ad-hoc signing WhatsUpAI.app..."
+xattr -cr "$APP_DIR"
 codesign --force --sign - --deep "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
@@ -225,6 +233,10 @@ if [[ "${SKIP_DMG:-0}" != "1" ]]; then
   DMG_STAGE="$BUILD_TMP/dmg"
   mkdir -p "$DMG_STAGE"
   cp -a "$APP_DIR" "$DMG_STAGE/WhatsUpAI.app"
+  # Strip cloud-sync/Finder xattrs (e.g. OneDrive com.apple.FinderInfo) and verify the staged copy.
+  xattr -cr "$DMG_STAGE/WhatsUpAI.app"
+  codesign --force --sign - --deep "$DMG_STAGE/WhatsUpAI.app"
+  codesign --verify --deep --strict "$DMG_STAGE/WhatsUpAI.app"
   ln -s /Applications "$DMG_STAGE/Applications"
   rm -f "$DMG_PATH"
   for attempt in 1 2 3; do

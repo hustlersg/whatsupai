@@ -2124,6 +2124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
 
     controller.log("App Support: \(controller.paths.appSupportRoot.path)")
+    cleanupOrphanedStagingBundles(near: Bundle.main.bundleURL)
     let retainedSettle = handlePendingUpdateState(controller: controller, autoStart: autoStart, windowController: wc)
     controller.log("Runtime: \(controller.paths.runtimeRoot.path)")
     if let node = controller.nodeInfo {

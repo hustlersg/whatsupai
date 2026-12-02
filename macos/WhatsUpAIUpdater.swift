@@ -1158,13 +1158,46 @@ func updateSwapScript(_ spec: UpdateSwapSpec) -> String {
 
 /// Single-quoted JSON literal for the swap helper's result reports (built in Swift, shell-safe by construction).
 func updateSwapResultJSON(status: String, reason: String, targetTag: String) -> String {
-  func json(_ text: String) -> String {
-    let escaped = text
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
-    return "\"\(escaped)\""
+  let payload: [String: String] = ["status": status, "reason": reason, "targetTag": targetTag]
+  if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+     let text = String(data: data, encoding: .utf8) {
+    return text
   }
-  return "{\"status\":\(json(status)),\"reason\":\(json(reason)),\"targetTag\":\(json(targetTag))}"
+  return "{\"status\":\"failed\",\"reason\":\"Update failed\",\"targetTag\":\"\"}"
+}
+
+func cleanupOrphanedStagingBundles(near target: URL) {
+  let fm = FileManager.default
+  let parent = target.deletingLastPathComponent()
+  guard let entries = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
+  for entry in entries where entry.lastPathComponent.hasPrefix(".WhatsUpAI.app.staging-") {
+    try? fm.removeItem(at: entry)
+  }
+}
+
+private func acquireCrossProcessInstallLock(at lockURL: URL) throws -> Int32 {
+  let fm = FileManager.default
+  try fm.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+  for attempt in 0..<2 {
+    let fd = Darwin.open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+      let pidText = "\(getpid())\n"
+      _ = pidText.withCString { Darwin.write(fd, $0, strlen($0)) }
+      return fd
+    }
+    if errno == EEXIST && attempt == 0 {
+      if let raw = try? String(contentsOf: lockURL, encoding: .utf8),
+         let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+         pid > 1,
+         (Darwin.kill(pid, 0) == 0 || errno == EPERM) {
+        throw UpdateInstallError.message("Another WhatsUpAI update installation (PID \(pid)) is already in progress.")
+      }
+      try? fm.removeItem(at: lockURL)
+      continue
+    }
+    throw UpdateInstallError.message("An update installation is already in progress.")
+  }
+  throw UpdateInstallError.message("An update installation is already in progress.")
 }
 
 final class UpdateInstaller {
@@ -1173,7 +1206,8 @@ final class UpdateInstaller {
   let target: URL
   let appSupportRoot: URL
   let transport: UpdateTransport
-  let publicKeyBase64: String
+  let publicKeyBase64: String?
+  let keyring: [String: String]
   let mounter: UpdateDiskMounter
   let oldPID: Int32
   let forceAdmin: Bool?
@@ -1183,11 +1217,12 @@ final class UpdateInstaller {
   let adminWaitSeconds: Int?
 
   init(target: URL, appSupportRoot: URL, transport: UpdateTransport = URLSessionUpdateTransport(timeout: 30, resourceTimeout: 1800),
-       publicKeyBase64: String = whatsUpAIUpdatePublicKeyBase64, mounter: UpdateDiskMounter = HdiutilUpdateMounter(),
+       publicKeyBase64: String? = nil, keyring: [String: String] = whatsUpAIUpdatePublicKeys,
+       mounter: UpdateDiskMounter = HdiutilUpdateMounter(),
        oldPID: Int32 = getpid(), forceAdmin: Bool? = nil, relaunchCommand: String = "/usr/bin/open -n \"$TARGET\"",
        osascriptPath: String = "/usr/bin/osascript", spawnHelper: Bool = true, adminWaitSeconds: Int? = nil) {
     self.target = target; self.appSupportRoot = appSupportRoot; self.transport = transport
-    self.publicKeyBase64 = publicKeyBase64; self.mounter = mounter; self.oldPID = oldPID
+    self.publicKeyBase64 = publicKeyBase64; self.keyring = keyring; self.mounter = mounter; self.oldPID = oldPID
     self.forceAdmin = forceAdmin; self.relaunchCommand = relaunchCommand; self.osascriptPath = osascriptPath
     self.spawnHelper = spawnHelper; self.adminWaitSeconds = adminWaitSeconds
   }
@@ -1202,6 +1237,12 @@ final class UpdateInstaller {
     UpdateInstaller.installing = true
     UpdateInstaller.lock.unlock()
     defer { UpdateInstaller.lock.lock(); UpdateInstaller.installing = false; UpdateInstaller.lock.unlock() }
+    let lockFile = appSupportRoot.appendingPathComponent(".update-install.lock")
+    let lockFD = try acquireCrossProcessInstallLock(at: lockFile)
+    defer {
+      Darwin.close(lockFD)
+      try? FileManager.default.removeItem(at: lockFile)
+    }
     try preflightInstallTarget(bundleURL: target)
     let fm = FileManager.default
     guard fm.fileExists(atPath: target.path) else { throw UpdateInstallError.message("The app to update no longer exists.") }
@@ -1239,7 +1280,7 @@ final class UpdateInstaller {
     let signature = try String(contentsOf: work.appendingPathComponent(names[3]), encoding: .utf8)
     if case .failure(let error) = verifySignedManifest(manifestData: manifest, signatureBase64: signature,
       expectedTag: release.tagName, expectedBundleId: whatsUpAIUpdateBundleId, expectedDmgName: whatsUpAIUpdateDmgName,
-      actualDmgSha256: actual, publicKeyBase64: publicKeyBase64) {
+      actualDmgSha256: actual, publicKeyBase64: publicKeyBase64, keyring: keyring) {
       throw UpdateInstallError.message("Signed update manifest rejected: \(error)")
     }
     progress("Mounting DMG…")
@@ -1268,7 +1309,6 @@ final class UpdateInstaller {
       }
     }
     progress("Installing & relaunching…")
-    stopPreview()
     try fm.createDirectory(at: appSupportRoot, withIntermediateDirectories: true)
     let markerTemp = appSupportRoot.appendingPathComponent(".pending-update-backup-\(UUID().uuidString).tmp")
     defer { try? fm.removeItem(at: markerTemp) }
@@ -1278,6 +1318,9 @@ final class UpdateInstaller {
     let logsDir = appSupportRoot.appendingPathComponent("logs", isDirectory: true)
     try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
     let updateLog = logsDir.appendingPathComponent("updater.log")
+    if !fm.fileExists(atPath: updateLog.path) {
+      _ = fm.createFile(atPath: updateLog.path, contents: nil)
+    }
     let resultFile = appSupportRoot.appendingPathComponent(pendingUpdateResultFile)
     let spec = UpdateSwapSpec(oldPID: oldPID, target: target, staged: stage, backup: backup, failed: failed,
                               marker: marker, workDir: work, mount: attached, admin: admin,
@@ -1286,6 +1329,7 @@ final class UpdateInstaller {
                               relaunchCommand: relaunchCommand, osascriptPath: osascriptPath)
     let script = work.appendingPathComponent("swap.sh")
     try Data(updateSwapScript(spec).utf8).write(to: script)
+    stopPreview()
     if spawnHelper {
       let helper = Process()
       helper.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -1378,10 +1422,10 @@ func runUpdaterU3SelfTests() -> (checks: Int, failures: [String], notes: [String
     try makeApp(image.appendingPathComponent("WhatsUpAI.app"), tag: tagNew)
     let key = Curve25519.Signing.PrivateKey()
     let names = [whatsUpAIUpdateDmgName, whatsUpAIUpdateDmgName + ".sha256", whatsUpAIUpdateDmgName + ".manifest.json", whatsUpAIUpdateDmgName + ".manifest.json.sig"]
-    func fixture(_ dmg: Data, manifestTag: String = "v0.2.0", signer: Curve25519.Signing.PrivateKey? = nil) throws -> (GitHubRelease, MockUpdateTransport) {
+    func fixture(_ dmg: Data, manifestTag: String = "v0.2.0", signer: Curve25519.Signing.PrivateKey? = nil, keyId: String? = nil) throws -> (GitHubRelease, MockUpdateTransport) {
       let release = try JSONDecoder().decode(GitHubRelease.self, from: JSONSerialization.data(withJSONObject: mockRelease(tagNew, assets: names)))
       let digest = SHA256.hash(data: dmg).map { String(format: "%02x", $0) }.joined()
-      let manifest = try JSONEncoder().encode(UpdateManifest(schemaVersion: 1, tag: manifestTag, bundleId: whatsUpAIUpdateBundleId, dmgName: whatsUpAIUpdateDmgName, dmgSha256: digest, createdAt: "2026-12-03T00:00:00Z", keyId: nil))
+      let manifest = try JSONEncoder().encode(UpdateManifest(schemaVersion: 1, tag: manifestTag, bundleId: whatsUpAIUpdateBundleId, dmgName: whatsUpAIUpdateDmgName, dmgSha256: digest, createdAt: "2026-12-03T00:00:00Z", keyId: keyId))
       let signature = try (signer ?? key).signature(for: manifest).base64EncodedString()
       let payloads = [dmg, Data("\(digest)  \(names[0])\n".utf8), manifest, Data(signature.utf8)]
       let transport = MockUpdateTransport()
@@ -1619,6 +1663,57 @@ func runUpdaterU3SelfTests() -> (checks: Int, failures: [String], notes: [String
       let result = try JSONDecoder().decode(PendingUpdateResult.self, from: Data(contentsOf: support.appendingPathComponent(pendingUpdateResultFile)))
       expect(result.status == "failed" && result.reason.contains("did not quit") && result.targetTag == tagNew, "timeout reports a failed result")
       try fm.removeItem(at: support.appendingPathComponent(pendingUpdateResultFile))
+    }
+
+    // --- F1: UpdateInstaller production keyring path (publicKeyBase64 == nil) accepts rotated keyId ---
+    do {
+      let (target, support) = try workspace("keyring-rotation")
+      let rotatedKey = Curve25519.Signing.PrivateKey()
+      let rotatedPub = rotatedKey.publicKey.rawRepresentation.base64EncodedString()
+      let ring = [whatsUpAIUpdateDefaultKeyId: pub, "2027-01-ed25519-2": rotatedPub]
+      let (release, transport) = try fixture(mockDmg, signer: rotatedKey, keyId: "2027-01-ed25519-2")
+      let installer = UpdateInstaller(target: target, appSupportRoot: support, transport: transport,
+        publicKeyBase64: nil, keyring: ring, mounter: U3FolderMounter(image), oldPID: 99999999,
+        relaunchCommand: markerCommand, spawnHelper: false)
+      let script = try installer.install(release: release, progress: { _ in }, stopPreview: {})
+      expect(try helper(script) == 0 && tag(target) == tagNew, "UpdateInstaller installs with rotated keyId via keyring")
+      try cleanupPendingBackupIfNeeded(appSupportRoot: support, runningTag: tagNew)
+    }
+
+    // --- Q2: updateSwapResultJSON escapes newlines/tabs/quotes cleanly ---
+    do {
+      let raw = updateSwapResultJSON(status: "failed", reason: "line1\nline2\t\"quoted\"", targetTag: "v0.2.0\nodd")
+      let decoded = try JSONDecoder().decode(PendingUpdateResult.self, from: Data(raw.utf8))
+      expect(decoded.reason == "line1\nline2\t\"quoted\"" && decoded.targetTag == "v0.2.0\nodd", "updateSwapResultJSON preserves control chars as valid JSON")
+    }
+
+    // --- Q7 & Q8: cross-process O_EXCL lock + orphaned staging cleanup ---
+    do {
+      let (target, support) = try workspace("lock-and-staging")
+      let (release, transport) = try fixture(mockDmg)
+      let lockURL = support.appendingPathComponent(".update-install.lock")
+      let sleeper = Process()
+      sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+      sleeper.arguments = ["5"]
+      try sleeper.run()
+      try Data("\(sleeper.processIdentifier)\n".utf8).write(to: lockURL)
+      let installer = UpdateInstaller(target: target, appSupportRoot: support, transport: transport,
+        publicKeyBase64: pub, mounter: U3FolderMounter(image), oldPID: 99999999, relaunchCommand: markerCommand, spawnHelper: false)
+      var liveBlocked = false
+      do { _ = try installer.install(release: release, progress: { _ in }, stopPreview: {}) }
+      catch { liveBlocked = error.localizedDescription.contains("already in progress") }
+      sleeper.terminate()
+      sleeper.waitUntilExit()
+      expect(liveBlocked, "cross-process lock blocks concurrent install while holder PID is alive")
+      // Stale lock (dead PID) is reclaimed automatically.
+      try Data("99999999\n".utf8).write(to: lockURL)
+      let orphan = target.deletingLastPathComponent().appendingPathComponent(".WhatsUpAI.app.staging-stale-123")
+      try fm.createDirectory(at: orphan, withIntermediateDirectories: true)
+      cleanupOrphanedStagingBundles(near: target)
+      expect(!fm.fileExists(atPath: orphan.path), "cleanupOrphanedStagingBundles removes stale staging dirs")
+      let script = try installer.install(release: release, progress: { _ in }, stopPreview: {})
+      expect(try helper(script) == 0 && tag(target) == tagNew, "stale cross-process lock is reclaimed cleanly")
+      try cleanupPendingBackupIfNeeded(appSupportRoot: support, runningTag: tagNew)
     }
 
     // The actual hdiutil seam is mandatory when the platform permits disk images.
