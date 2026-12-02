@@ -417,6 +417,12 @@ final class LauncherController {
 
     lastError = nil
     let instDir = ensureInstanceLayout(inst)
+    if let portConflict = cleanupOrphanedProcesses(for: inst, instDir: instDir) {
+      lastError = portConflict
+      log("ERROR: \(portConflict)")
+      notifyState()
+      return
+    }
     let instanceEnvURL = instDir.appendingPathComponent("instance.env")
 
     // Build child environment: inherited minimal env + launcher overrides.
@@ -454,12 +460,14 @@ final class LauncherController {
       }
 
       let webLogURL = instDir.appendingPathComponent("logs/web.log")
+      let webPidURL = instDir.appendingPathComponent("logs/web.pid")
       self.webProcess = self.spawnNodeProcess(
         nodePath: node.path,
         script: "server.js",
         cwd: webDir,
         env: webEnv,
         logURL: webLogURL,
+        pidURL: webPidURL,
         tag: "web",
         handleOut: &self.webLogHandle
       )
@@ -486,12 +494,14 @@ final class LauncherController {
       daemonEnv.removeValue(forKey: "WA_BACKEND_URL")
 
       let daemonLogURL = instDir.appendingPathComponent("logs/daemon.log")
+      let daemonPidURL = instDir.appendingPathComponent("logs/daemon.pid")
       daemonProcess = spawnNodeProcess(
         nodePath: node.path,
         script: "index.js",
         cwd: daemonDir,
         env: daemonEnv,
         logURL: daemonLogURL,
+        pidURL: daemonPidURL,
         tag: "daemon",
         handleOut: &daemonLogHandle
       )
@@ -519,8 +529,9 @@ final class LauncherController {
     statusTimer?.invalidate()
     statusTimer = nil
 
-    terminateProcess(&webProcess, name: "web")
-    terminateProcess(&daemonProcess, name: "daemon")
+    let instDir = paths.instanceDir(slug: activeInstance.slug)
+    terminateProcess(&webProcess, name: "web", pidURL: instDir.appendingPathComponent("logs/web.pid"))
+    terminateProcess(&daemonProcess, name: "daemon", pidURL: instDir.appendingPathComponent("logs/daemon.pid"))
 
     try? daemonLogHandle?.close()
     daemonLogHandle = nil
@@ -535,12 +546,105 @@ final class LauncherController {
     notifyState()
   }
 
+  private func runCapture(_ executable: String, _ args: [String]) -> String {
+    let fm = FileManager.default
+    guard fm.isExecutableFile(atPath: executable) else { return "" }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executable)
+    proc.arguments = args
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = Pipe()
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    } catch {
+      return ""
+    }
+  }
+
+  private func isPidAlive(_ pid: Int32) -> Bool {
+    guard pid > 1 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+  }
+
+  private func isWhatsUpAIChildProcess(pid: Int32) -> Bool {
+    let cmd = runCapture("/bin/ps", ["-p", String(pid), "-o", "command="])
+    let cwdOut = runCapture("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"])
+    let cwd = cwdOut
+      .split(separator: "\n")
+      .first(where: { $0.hasPrefix("n") })
+      .map { String($0.dropFirst()) } ?? ""
+    if cwd.contains("WhatsUpAI.app/Contents/Resources/runtime") { return true }
+    if cmd.contains("WhatsUpAI.app/Contents/Resources/runtime") { return true }
+    if cmd.contains("backend/whatsapp") && cmd.contains("index.js") { return true }
+    if cmd.contains("next-server") && cwd.contains("WhatsUpAI") { return true }
+    return false
+  }
+
+  private func terminatePid(_ pid: Int32, label: String) {
+    guard isPidAlive(pid) else { return }
+    kill(pid, SIGTERM)
+    let deadline = Date().addingTimeInterval(1.0)
+    while isPidAlive(pid) && Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    if isPidAlive(pid) {
+      kill(pid, SIGKILL)
+      let killDeadline = Date().addingTimeInterval(0.5)
+      while isPidAlive(pid) && Date() < killDeadline {
+        Thread.sleep(forTimeInterval: 0.05)
+      }
+    }
+    log("Cleaned up orphaned \(label) process (PID \(pid)).")
+  }
+
+  private func cleanupOrphanedProcesses(for inst: InstanceConfig, instDir: URL) -> String? {
+    let fm = FileManager.default
+    for (name, file) in [("web", "logs/web.pid"), ("daemon", "logs/daemon.pid")] {
+      let pidURL = instDir.appendingPathComponent(file)
+      if let raw = try? String(contentsOf: pidURL, encoding: .utf8),
+         let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+         isPidAlive(pid),
+         isWhatsUpAIChildProcess(pid: pid)
+      {
+        terminatePid(pid, label: name)
+      }
+      try? fm.removeItem(at: pidURL)
+    }
+
+    var portsToCheck = [inst.webPort]
+    if !inst.mockMode {
+      portsToCheck.append(inst.waPort)
+    }
+    for port in portsToCheck {
+      let pidsRaw = runCapture("/usr/sbin/lsof", ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"])
+      let pids = pidsRaw
+        .split(whereSeparator: \.isNewline)
+        .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+      for pid in pids {
+        if isWhatsUpAIChildProcess(pid: pid) {
+          terminatePid(pid, label: "port :\(port)")
+        } else {
+          let cmd = runCapture("/bin/ps", ["-p", String(pid), "-o", "command="])
+          let desc = cmd.isEmpty ? "unknown process" : cmd
+          return "Port \(port) is already in use by PID \(pid) (\(desc)). Stop it or change the port."
+        }
+      }
+    }
+    return nil
+  }
+
   private func spawnNodeProcess(
     nodePath: String,
     script: String,
     cwd: URL,
     env: [String: String],
     logURL: URL,
+    pidURL: URL,
     tag: String,
     handleOut: inout FileHandle?
   ) -> Process? {
@@ -562,6 +666,9 @@ final class LauncherController {
     proc.standardOutput = pipe
     proc.standardError = pipe
 
+    var lastErrorLine: String? = nil
+    let errLock = NSLock()
+
     pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
       let data = fh.availableData
       if data.isEmpty {
@@ -571,13 +678,23 @@ final class LauncherController {
       try? fileHandle?.write(contentsOf: data)
       if let text = String(data: data, encoding: .utf8) {
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-          self?.log("[\(tag)] \(line)")
+          let s = String(line)
+          if s.contains("EADDRINUSE") || s.contains("Error:") || s.contains("Failed to start") {
+            errLock.lock()
+            lastErrorLine = s.trimmingCharacters(in: .whitespaces)
+            errLock.unlock()
+          }
+          self?.log("[\(tag)] \(s)")
         }
       }
     }
 
     proc.terminationHandler = { [weak self] p in
       pipe.fileHandleForReading.readabilityHandler = nil
+      try? FileManager.default.removeItem(at: pidURL)
+      errLock.lock()
+      let capturedErr = lastErrorLine
+      errLock.unlock()
       DispatchQueue.main.async {
         guard let self = self else { return }
         if self.isRunning {
@@ -587,6 +704,10 @@ final class LauncherController {
           } else {
             self.daemonStatusText = "Exited (\(p.terminationStatus))"
           }
+          if p.terminationStatus != 0 {
+            let detail = capturedErr.map { ": \($0)" } ?? ""
+            self.lastError = "[\(tag)] exited with status \(p.terminationStatus)\(detail)"
+          }
           self.notifyState()
         }
       }
@@ -594,6 +715,7 @@ final class LauncherController {
 
     do {
       try proc.run()
+      try? "\(proc.processIdentifier)\n".write(to: pidURL, atomically: true, encoding: .utf8)
       return proc
     } catch {
       lastError = "Failed to start \(tag): \(error.localizedDescription)"
@@ -602,12 +724,15 @@ final class LauncherController {
     }
   }
 
-  private func terminateProcess(_ procRef: inout Process?, name: String) {
-    guard let proc = procRef else { return }
+  private func terminateProcess(_ procRef: inout Process?, name: String, pidURL: URL) {
+    guard let proc = procRef else {
+      try? FileManager.default.removeItem(at: pidURL)
+      return
+    }
     procRef = nil
     if proc.isRunning {
       proc.terminate()
-      let deadline = Date().addingTimeInterval(3.0)
+      let deadline = Date().addingTimeInterval(1.0)
       while proc.isRunning && Date() < deadline {
         Thread.sleep(forTimeInterval: 0.05)
       }
@@ -617,6 +742,7 @@ final class LauncherController {
       }
       log("Stopped \(name) process.")
     }
+    try? FileManager.default.removeItem(at: pidURL)
   }
 
   private func startStatusPolling() {
@@ -709,15 +835,19 @@ final class LauncherController {
 
       DispatchQueue.main.async {
         guard self.isRunning else { return }
-        if newDaemonText != self.daemonStatusText
-          || newWebText != self.webStatusText
+        let effectiveDaemonText =
+          (inst.mockMode || self.daemonProcess?.isRunning == true) ? newDaemonText : self.daemonStatusText
+        let effectiveWebText =
+          (self.webProcess?.isRunning == true) ? newWebText : self.webStatusText
+        if effectiveDaemonText != self.daemonStatusText
+          || effectiveWebText != self.webStatusText
           || newSessionText != self.waSessionStatusText
           || newSessionTone != self.waSessionTone
         {
-          self.daemonStatusText = newDaemonText
+          self.daemonStatusText = effectiveDaemonText
           self.waSessionStatusText = newSessionText
           self.waSessionTone = newSessionTone
-          self.webStatusText = newWebText
+          self.webStatusText = effectiveWebText
           self.notifyState()
         }
       }
@@ -1044,9 +1174,13 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
     errorLabel.textColor = .systemRed
     errorLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+    errorLabel.lineBreakMode = .byTruncatingMiddle
+    errorLabel.maximumNumberOfLines = 2
+    errorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     errorLabel.isHidden = true
     pinLeafVertical(errorLabel)
     localStack.addArrangedSubview(errorLabel)
+    errorLabel.widthAnchor.constraint(lessThanOrEqualTo: localStack.widthAnchor, constant: -28).isActive = true
 
     btnRow.orientation = .horizontal
     btnRow.alignment = .centerY
