@@ -58,12 +58,40 @@ jobs:
       - name: Smoke-test WhatsUpAI.app
         run: |
           WHATSUPAI_NODE_BIN="$(which node)" \
-            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --smoke-test --mock
+            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --smoke-test --mock --render-preview "$RUNNER_TEMP/updater-snapshots"
+          WHATSUPAI_NODE_BIN="$(which node)" \
+            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --test-updater-u1
+          WHATSUPAI_NODE_BIN="$(which node)" \
+            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --test-updater-u2 --render-preview "$RUNNER_TEMP/updater-snapshots"
+          WHATSUPAI_NODE_BIN="$(which node)" \
+            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --test-updater-u3
+
+      - name: Upload macOS layout snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-layout-snapshots
+          path: ${{ runner.temp }}/updater-snapshots/*.png
+          if-no-files-found: error
 
       - name: Generate SHA-256 checksum
         run: |
           cd dist
           shasum -a 256 WhatsUpAI-macOS.dmg > WhatsUpAI-macOS.dmg.sha256
+
+      - name: Sign macOS update manifest
+        env:
+          WHATSUPAI_UPDATE_SIGNING_KEY: ${{ secrets.WHATSUPAI_UPDATE_SIGNING_KEY }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+        run: |
+          node macos/sign-manifest.mjs --tag "$TAG" --dmg dist/WhatsUpAI-macOS.dmg --out-dir dist --require-key
+          PUB_B64="$(sed -n 's/^let whatsUpAIUpdatePublicKeyBase64 = "\(.*\)"/\1/p' macos/WhatsUpAIUpdater.swift)"
+          test -n "$PUB_B64"
+          node macos/sign-manifest.mjs --verify \
+            --manifest dist/WhatsUpAI-macOS.dmg.manifest.json \
+            --sig dist/WhatsUpAI-macOS.dmg.manifest.json.sig \
+            --pub-b64 "$PUB_B64" \
+            --dmg dist/WhatsUpAI-macOS.dmg \
+            --tag "$TAG"
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@v4
@@ -72,6 +100,8 @@ jobs:
           path: |
             dist/WhatsUpAI-macOS.dmg
             dist/WhatsUpAI-macOS.dmg.sha256
+            dist/WhatsUpAI-macOS.dmg.manifest.json
+            dist/WhatsUpAI-macOS.dmg.manifest.json.sig
           if-no-files-found: error
 
   build-linux:
@@ -154,7 +184,8 @@ jobs:
             PRERELEASE="$INPUT_PRERELEASE"
           else
             TAG="$REF_NAME"
-            if [[ "$TAG" == *-* ]]; then
+            TAG_NO_META="${TAG%%+*}"
+            if [[ "$TAG_NO_META" == *-* ]]; then
               PRERELEASE="true"
             else
               PRERELEASE="false"
@@ -176,6 +207,7 @@ jobs:
           - **macOS Desktop App:** \`WhatsUpAI-macOS.dmg\` (Universal arm64 + x86_64 launcher: Stage 1 Local Preview + Stage 2 Linux Thin Client; requires Node.js >= 22 for Local Preview)
           - **Linux Multi-Instance Bundle:** \`whatsupai-linux-bundle.tar.gz\` (Next.js standalone + Baileys WhatsApp daemon + \`systemd\` templates + Caddy portal + deploy scripts)
           - **Checksums:** \`WhatsUpAI-macOS.dmg.sha256\`, \`whatsupai-linux-bundle.tar.gz.sha256\`
+          - **Signed macOS update manifest:** \`WhatsUpAI-macOS.dmg.manifest.json\`, \`WhatsUpAI-macOS.dmg.manifest.json.sig\`
 
           ### macOS First-Launch Note (Ad-hoc Signed)
           \`WhatsUpAI.app\` is ad-hoc signed (not Apple Developer notarized). After dragging \`WhatsUpAI.app\` to \`/Applications\`, right-click the app and choose **Open** (or run \`xattr -cr /Applications/WhatsUpAI.app\`) on first launch.

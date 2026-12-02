@@ -24,6 +24,7 @@ One read-only copy of the application code serves 2–5 isolated WhatsApp instan
 - **Dual-Mode macOS `.app` Launcher:**
   - **Stage 1 (Local Preview):** Starts local Node processes on `localhost` with preview data stored strictly in `~/Library/Application Support/WhatsUpAI/instances/<slug>/` (never inside `.app/Contents/`, which breaks macOS signing and read-only bundles).
   - **Stage 2 (Thin Client for Linux):** Switches target config to the Linux Caddy portal/URLs with zero local database or daemon running on macOS.
+  - **Built-in Self-Updater (`U1`–`U3`):** Zero-dependency Swift updater checking GitHub Releases (`GET /repos/hustlersg/whatsupai/releases` with bounded `Link` pagination and SemVer 2.0.0 precedence), supporting a persisted `includePrereleases` toggle (defaulting ON for `-rc` builds, OFF for stable builds), running passive launch checks strictly after local engine startup completes, verifying both `.sha256` and an Ed25519-signed release manifest (`CryptoKit` public key embedded in the launcher, private key in GitHub Actions Secret `WHATSUPAI_UPDATE_SIGNING_KEY`, failing closed to **Open Release Page** when unsigned), and performing a same-volume recoverable `.app` swap (with narrow `osascript` admin elevation only for `/Applications` `mv` when needed, never relaunching as root).
 
 ### Storage Architecture & Housekeeping (Two SQLite DBs per Instance)
 
@@ -73,6 +74,10 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
 5. **Live Demonstrations (Primary Acceptance Evidence):**
    - **Stage 1 Checkpoint:** Dual-mode macOS `.app` preview running locally with screenshots and zero console errors.
    - **Stage 2 Checkpoint:** Linux multi-instance deployment over SSH behind Caddy with shared team login, live SSE updates, and macOS `.app` switched to thin-client mode.
+6. **Self-Updater Seam (`U1`–`U3`):**
+   - Pure SemVer + channel + pagination + Ed25519 manifest verification unit checks via `--test-updater-u1`.
+   - Generation-scoped startup ordering probe proving the passive launch check fires strictly after `/api/health` returns `200` (and is suppressed on failed/stopped auto-start), plus `verifyLayoutGeometry()` and PNG snapshots at `740×600` via `--test-updater-u2 --render-preview`.
+   - Real mounted `.dmg` swap + negative rejection (tampered `.sha256`, wrong tag/signer, read-only/translocated path) + rollback + elevated-command quoting/execution probes against a disposable `.app` target via `--test-updater-u3`.
 
 ---
 
@@ -95,6 +100,9 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
 - **T5a:** Image download (`downloadMediaMessage`), 7-day disk retention, safe preview route, Node Base64 vision gated by model capability (video skipped).
 - **T6:** Linux portable bundle, `systemd` template (`whatsupai@.service`), Caddyfile (`:8000` portal + `:8001+` shared login), SSH deployment (**Stage 2 Linux checkpoint**).
 - **T5b:** Voice note ASR transcription (cloud API first, optional local Linux `faster-whisper`).
+- **U1:** Version stamping (`WhatsUpAIReleaseTag` + `WhatsUpAIGitHubRepo` in `Info.plist`), backward-compatible `includePrereleases` config, SemVer + paginated GitHub Releases client, and Ed25519 manifest signing/verification.
+- **U2:** Compact Update Bar UI, generation-scoped post-engine passive check ordering, `verifyLayoutGeometry()` + snapshot failure checks.
+- **U3:** Preflight guards (read-only `.dmg` / App Translocation / symlink refusal), `.dmg` mount/verify, `stopLocalPreview()`, same-volume recoverable swap + narrow `osascript` admin fallback + normal-user relaunch & rollback.
 
 ---
 

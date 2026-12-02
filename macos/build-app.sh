@@ -55,13 +55,23 @@ rsync -a --delete \
 cp "$ROOT_DIR/deploy/linux/shared.env.example" "$RUNTIME_DIR/shared.env.example"
 
 echo "==> 3/6 Generating Info.plist and AppIcon.icns..."
-RAW_VERSION="${APP_VERSION:-${GITHUB_REF_NAME:-0.2.0}}"
-RAW_VERSION="${RAW_VERSION#v}"
-BUNDLE_SHORT_VERSION="${RAW_VERSION%%-*}"
+RAW_VERSION="${APP_VERSION:-${GITHUB_REF_NAME:-0.2.0-dev}}"
+NO_V="${RAW_VERSION#v}"
+NO_META="${NO_V%%+*}"
+BUNDLE_SHORT_VERSION="${NO_META%%-*}"
 if [[ -z "$BUNDLE_SHORT_VERSION" ]]; then
   BUNDLE_SHORT_VERSION="0.2.0"
 fi
 BUNDLE_BUILD="${APP_BUILD:-${GITHUB_RUN_NUMBER:-1}}"
+# Escape the tag for XML while retaining the exact value in the plist.
+PLIST_VERSION="${RAW_VERSION//&/&amp;}"
+PLIST_VERSION="${PLIST_VERSION//</&lt;}"
+PLIST_VERSION="${PLIST_VERSION//>/&gt;}"
+
+if ! [[ "$BUNDLE_SHORT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "ERROR: CFBundleShortVersionString must be numeric X.Y.Z, got '$BUNDLE_SHORT_VERSION'" >&2
+  exit 1
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -88,6 +98,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <string>${BUNDLE_SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${BUNDLE_BUILD}</string>
+  <key>WhatsUpAIReleaseTag</key>
+  <string>${PLIST_VERSION}</string>
+  <key>WhatsUpAIGitHubRepo</key>
+  <string>hustlersg/whatsupai</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -95,6 +109,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
 
 # Render crisp icon PNGs via CoreGraphics and pack AppIcon.icns directly
 # (avoids sips/iconutil writing to Darwin user temp dirs outside sandbox).
@@ -168,20 +183,22 @@ swiftc -module-cache-path "$BUILD_TMP/swift-cache" -framework Cocoa "$ICON_SWIFT
 "$BUILD_TMP/make_icon" "$RESOURCES_DIR/AppIcon.icns"
 
 echo "==> 4/6 Compiling native Swift launcher (universal arm64 + x86_64)..."
+# Swift requires top-level entry-point code to be named main.swift in multi-file builds.
+cp "$ROOT_DIR/macos/WhatsUpAILauncher.swift" "$BUILD_TMP/main.swift"
 if [[ -x /usr/bin/lipo ]]; then
   swiftc \
     -O \
     -module-cache-path "$BUILD_TMP/swift-cache" \
     -target arm64-apple-macos13.0 \
-    -framework Cocoa \
-    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -framework Cocoa -framework CryptoKit \
+    "$ROOT_DIR/macos/WhatsUpAIUpdater.swift" "$BUILD_TMP/main.swift" \
     -o "$BUILD_TMP/WhatsUpAI-arm64"
   swiftc \
     -O \
     -module-cache-path "$BUILD_TMP/swift-cache" \
     -target x86_64-apple-macos13.0 \
-    -framework Cocoa \
-    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -framework Cocoa -framework CryptoKit \
+    "$ROOT_DIR/macos/WhatsUpAIUpdater.swift" "$BUILD_TMP/main.swift" \
     -o "$BUILD_TMP/WhatsUpAI-x86_64"
   /usr/bin/lipo -create \
     "$BUILD_TMP/WhatsUpAI-arm64" \
@@ -191,8 +208,8 @@ else
   swiftc \
     -O \
     -module-cache-path "$BUILD_TMP/swift-cache" \
-    -framework Cocoa \
-    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -framework Cocoa -framework CryptoKit \
+    "$ROOT_DIR/macos/WhatsUpAIUpdater.swift" "$BUILD_TMP/main.swift" \
     -o "$MACOS_DIR/WhatsUpAI"
 fi
 

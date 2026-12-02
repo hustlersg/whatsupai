@@ -69,7 +69,7 @@ Self-hosted, multi-instance **WhatsApp AI triage & reply system**. Inbound messa
 
 Built via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `.sha256` checksums:
 
-- **macOS (`WhatsUpAI-macOS.dmg`):** Universal (`arm64` + `x86_64`) launcher with **Stage 1 Local Preview** (state in `~/Library/Application Support/WhatsUpAI/`, requires **Node >= 22**) and **Stage 2 Linux Thin Client**. Ad-hoc signed: on first launch after dragging to `/Applications`, right-click → **Open** (or run `xattr -cr /Applications/WhatsUpAI.app`).
+- **macOS (`WhatsUpAI-macOS.dmg`):** Universal (`arm64` + `x86_64`) launcher with **Stage 1 Local Preview** (state in `~/Library/Application Support/WhatsUpAI/`, requires **Node >= 22**), **Stage 2 Linux Thin Client**, and a built-in **Check for Updates** updater (verifies `.sha256` + Ed25519-signed `WhatsUpAI-macOS.dmg.manifest.json` using GitHub Actions secret `WHATSUPAI_UPDATE_SIGNING_KEY`). Ad-hoc signed: on first launch after dragging to `/Applications`, right-click → **Open** (or run `xattr -cr /Applications/WhatsUpAI.app`).
 - **Linux (`whatsupai-linux-bundle.tar.gz`):** Next.js standalone + Baileys daemon + `systemd` units + Caddy portal (`:8000` / `:8001+`, `tls internal`, `basic_auth`) + SSH deploy/backup scripts.
 
 ---
