@@ -19,7 +19,7 @@ RUNTIME_DIR="$RESOURCES_DIR/runtime"
 BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/whatsupai-app-build.XXXXXX")"
 trap 'rm -rf "$BUILD_TMP"' EXIT
 
-echo "==> 1/5 Building Next.js standalone bundle..."
+echo "==> 1/6 Building Next.js standalone bundle..."
 (cd "$WEB_DIR" && npm run build)
 
 STANDALONE_DIR="$WEB_DIR/.next/standalone"
@@ -28,7 +28,7 @@ if [[ ! -f "$STANDALONE_DIR/server.js" ]]; then
   exit 1
 fi
 
-echo "==> 2/5 Staging WhatsUpAI.app bundle structure..."
+echo "==> 2/6 Staging WhatsUpAI.app bundle structure..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RUNTIME_DIR/web/.next" "$RUNTIME_DIR/backend/whatsapp"
 
@@ -54,8 +54,16 @@ rsync -a --delete \
 
 cp "$ROOT_DIR/deploy/linux/shared.env.example" "$RUNTIME_DIR/shared.env.example"
 
-echo "==> 3/5 Generating Info.plist and AppIcon.icns..."
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+echo "==> 3/6 Generating Info.plist and AppIcon.icns..."
+RAW_VERSION="${APP_VERSION:-${GITHUB_REF_NAME:-0.2.0}}"
+RAW_VERSION="${RAW_VERSION#v}"
+BUNDLE_SHORT_VERSION="${RAW_VERSION%%-*}"
+if [[ -z "$BUNDLE_SHORT_VERSION" ]]; then
+  BUNDLE_SHORT_VERSION="0.2.0"
+fi
+BUNDLE_BUILD="${APP_BUILD:-${GITHUB_RUN_NUMBER:-1}}"
+
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -77,9 +85,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${BUNDLE_SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUNDLE_BUILD}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -159,16 +167,55 @@ SWIFT
 swiftc -module-cache-path "$BUILD_TMP/swift-cache" -framework Cocoa "$ICON_SWIFT" -o "$BUILD_TMP/make_icon"
 "$BUILD_TMP/make_icon" "$RESOURCES_DIR/AppIcon.icns"
 
-echo "==> 4/5 Compiling native Swift launcher..."
-swiftc \
-  -O \
-  -module-cache-path "$BUILD_TMP/swift-cache" \
-  -framework Cocoa \
-  "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
-  -o "$MACOS_DIR/WhatsUpAI"
+echo "==> 4/6 Compiling native Swift launcher (universal arm64 + x86_64)..."
+if [[ -x /usr/bin/lipo ]]; then
+  swiftc \
+    -O \
+    -module-cache-path "$BUILD_TMP/swift-cache" \
+    -target arm64-apple-macos13.0 \
+    -framework Cocoa \
+    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -o "$BUILD_TMP/WhatsUpAI-arm64"
+  swiftc \
+    -O \
+    -module-cache-path "$BUILD_TMP/swift-cache" \
+    -target x86_64-apple-macos13.0 \
+    -framework Cocoa \
+    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -o "$BUILD_TMP/WhatsUpAI-x86_64"
+  /usr/bin/lipo -create \
+    "$BUILD_TMP/WhatsUpAI-arm64" \
+    "$BUILD_TMP/WhatsUpAI-x86_64" \
+    -output "$MACOS_DIR/WhatsUpAI"
+else
+  swiftc \
+    -O \
+    -module-cache-path "$BUILD_TMP/swift-cache" \
+    -framework Cocoa \
+    "$ROOT_DIR/macos/WhatsUpAILauncher.swift" \
+    -o "$MACOS_DIR/WhatsUpAI"
+fi
 
-echo "==> 5/5 Ad-hoc signing WhatsUpAI.app..."
+echo "==> 5/6 Ad-hoc signing WhatsUpAI.app..."
 codesign --force --sign - --deep "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Built: $APP_DIR"
+
+if [[ "${SKIP_DMG:-0}" != "1" ]]; then
+  echo "==> 6/6 Packaging WhatsUpAI-macOS.dmg..."
+  DMG_PATH="$DIST_DIR/${DMG_NAME:-WhatsUpAI-macOS.dmg}"
+  DMG_STAGE="$BUILD_TMP/dmg"
+  mkdir -p "$DMG_STAGE"
+  cp -a "$APP_DIR" "$DMG_STAGE/WhatsUpAI.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create \
+    -volname "WhatsUpAI" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"
+  hdiutil verify "$DMG_PATH"
+  echo "Built DMG: $DMG_PATH ($(du -h "$DMG_PATH" | awk '{print $1}'))"
+fi

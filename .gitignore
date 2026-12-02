@@ -8,9 +8,23 @@ HANDOFF.md.backup-*
 # Secrets — never commit
 .env
 .env.*
+*.env
 !.env.example
+!*.env.example
+shared.env
+instance.env
 *.pem
 *.key
+
+# Local launcher / runtime state — never commit
+launcher.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+/media/
+backend/whatsapp/media/
+.claude/
 
 # Node
 node_modules/

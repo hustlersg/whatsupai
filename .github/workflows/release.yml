@@ -1,0 +1,207 @@
+name: Release macOS & Linux Bundles
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.2.0-rc.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS .app & .dmg
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            web/package-lock.json
+            backend/whatsapp/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          (cd web && npm ci)
+          (cd backend/whatsapp && npm ci)
+
+      - name: Typecheck web
+        run: ./web/node_modules/.bin/tsc -p web/tsconfig.json --noEmit
+
+      - name: Build WhatsUpAI.app and WhatsUpAI-macOS.dmg
+        env:
+          APP_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+        run: bash macos/build-app.sh
+
+      - name: Smoke-test WhatsUpAI.app
+        run: |
+          WHATSUPAI_NODE_BIN="$(which node)" \
+            dist/WhatsUpAI.app/Contents/MacOS/WhatsUpAI --smoke-test --mock
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd dist
+          shasum -a 256 WhatsUpAI-macOS.dmg > WhatsUpAI-macOS.dmg.sha256
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            dist/WhatsUpAI-macOS.dmg
+            dist/WhatsUpAI-macOS.dmg.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Bundle & Verify Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            web/package-lock.json
+            backend/whatsapp/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          (cd web && npm ci)
+          (cd backend/whatsapp && npm ci)
+
+      - name: Syntax & type checks
+        run: |
+          ./web/node_modules/.bin/tsc -p web/tsconfig.json --noEmit
+          node --check backend/whatsapp/index.js
+          node --check backend/whatsapp/server.js
+          node --check backend/whatsapp/store.js
+          node --check deploy/linux/caddy/caddy-env.mjs
+          node --check deploy/linux/caddy/render-caddyfile.mjs
+          bash -n deploy/linux/build-bundle.sh
+          bash -n deploy/linux/scripts/*.sh
+
+      - name: Build Linux bundle
+        run: bash deploy/linux/build-bundle.sh
+
+      - name: Run invariant suite
+        run: node web/scripts/verify-invariants.mjs
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd dist
+          sha256sum whatsupai-linux-bundle.tar.gz > whatsupai-linux-bundle.tar.gz.sha256
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/whatsupai-linux-bundle.tar.gz
+            dist/whatsupai-linux-bundle.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Determine release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            PRERELEASE="$INPUT_PRERELEASE"
+          else
+            TAG="$REF_NAME"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Build release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## WhatsUpAI $TAG
+
+          ### Release Assets
+          - **macOS Desktop App:** \`WhatsUpAI-macOS.dmg\` (Universal arm64 + x86_64 launcher: Stage 1 Local Preview + Stage 2 Linux Thin Client; requires Node.js >= 22 for Local Preview)
+          - **Linux Multi-Instance Bundle:** \`whatsupai-linux-bundle.tar.gz\` (Next.js standalone + Baileys WhatsApp daemon + \`systemd\` templates + Caddy portal + deploy scripts)
+          - **Checksums:** \`WhatsUpAI-macOS.dmg.sha256\`, \`whatsupai-linux-bundle.tar.gz.sha256\`
+
+          ### macOS First-Launch Note (Ad-hoc Signed)
+          \`WhatsUpAI.app\` is ad-hoc signed (not Apple Developer notarized). After dragging \`WhatsUpAI.app\` to \`/Applications\`, right-click the app and choose **Open** (or run \`xattr -cr /Applications/WhatsUpAI.app\`) on first launch.
+
+          ### Highlights
+          - Multi-instance WhatsApp AI triage & reply dashboard (shared code, per-number \`DATA_DIR\`, \`crm.db\` + \`chat_memory\`, SSE background worker)
+          - Multi-provider LLM router (Anthropic, OpenAI, Gemini, OpenRouter, Ollama) with live model discovery, configurable Stage 1/2 token limits, and configurable AI message history window
+          - Context-Left / Chat-Right split-pane Reply Overlay with layered global + per-chat custom instructions, Stage 1-only **Refresh Context & Memory**, Stage 2-only **Refresh Drafts**, and follow-up sending
+          - Adjustable Kanban column widths, multi-select \`P1\`–\`P5\` urgency filter, sequential **Re-run AI**, live **All Chats** composer, and 3-section Settings
+          - Image vision gating + voice note ASR transcription (video bytes skipped) and configurable 7-day raw/media retention
+
+          EOF
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$TARGET_SHA" \
+            --jq '.body' >> release-notes.md || true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          FLAGS=(--title "WhatsUpAI $TAG" --notes-file release-notes.md)
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" "${FLAGS[@]}"
+          else
+            gh release create "$TAG" release-assets/* --target "$TARGET_SHA" "${FLAGS[@]}"
+          fi
