@@ -6,6 +6,8 @@ import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
+  MAX_OUTPUT_TOKENS,
+  MIN_OUTPUT_TOKENS,
   pruneDaemonRaw,
   readInstanceSettings,
   resolveTargetPreview,
@@ -43,8 +45,10 @@ const settingsPatchSchema = z
   .object({
     memory_provider: providerOrAuto,
     memory_model: z.string().max(200),
+    memory_max_tokens: z.number().int().min(MIN_OUTPUT_TOKENS).max(MAX_OUTPUT_TOKENS),
     draft_provider: providerOrAuto,
     draft_model: z.string().max(200),
+    draft_max_tokens: z.number().int().min(MIN_OUTPUT_TOKENS).max(MAX_OUTPUT_TOKENS),
     asr_provider: asrProviderOrAuto,
     asr_model: z.string().max(200),
     instance_context: z.string().max(4000),

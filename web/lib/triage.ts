@@ -7,7 +7,7 @@ import {
   type LlmProvider,
 } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
-import { readInstanceSettings } from "@/lib/settings";
+import { readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
 
 /**
  * Domain-agnostic Stage 2 triage structured-output schema.
@@ -254,6 +254,8 @@ const TRIAGE_SYSTEM_PROMPT =
 export interface CallTriageOptions {
   provider?: LlmProvider;
   model?: string;
+  /** Optional output token cap override (defaults to Settings `draft_max_tokens`). */
+  maxTokens?: number;
   /** Optional per-chat memory notes, prepended to the prompt (Stage 1 output). */
   memoryContext?: string;
   /** Optional per-instance operator instructions/context. */
@@ -320,7 +322,7 @@ export async function callTriageLLM(
     schemaName: "triage_result",
     systemPrompt: TRIAGE_SYSTEM_PROMPT,
     userPrompt,
-    maxTokens: 2048,
+    maxTokens: opts?.maxTokens ?? readRoleMaxTokens("draft"),
     supportsStructuredOutputs,
     images: opts?.images,
   });

@@ -548,6 +548,7 @@ async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
     },
     body: JSON.stringify({
       model: opts.model,
+      ...(opts.maxTokens ? { max_completion_tokens: opts.maxTokens } : {}),
       messages: [
         { role: "system", content: opts.systemPrompt + schemaHint },
         { role: "user", content: openAiUserContent(opts.userPrompt, opts.images) },
@@ -655,6 +656,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
       },
       body: JSON.stringify({
         model: opts.model,
+        ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
         messages: [
           { role: "system", content: opts.systemPrompt },
           { role: "user", content: userContent },
@@ -706,6 +708,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
     },
     body: JSON.stringify({
       model: opts.model,
+      ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
       messages: [
         { role: "system", content: opts.systemPrompt + schemaHint },
         { role: "user", content: userContent },
@@ -738,6 +741,7 @@ async function callOllama<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
       model: opts.model,
       stream: false,
       format: toOllamaSchema(opts.schema),
+      ...(opts.maxTokens ? { options: { num_predict: opts.maxTokens } } : {}),
       messages: [
         { role: "system", content: opts.systemPrompt },
         userMessage,

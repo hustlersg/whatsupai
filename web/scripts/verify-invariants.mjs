@@ -214,8 +214,20 @@ async function runPart2() {
   // Mock Gemini:
   // - GET /v1beta/models (paginated) verifies nextPageToken + non-chat filtering
   // - generateContent returns 400 echoing ?key=... to verify C2.1 secret redaction
-  const gemini = http.createServer((req, res) => {
+  const seenMaxOutputTokens = {};
+  const gemini = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
+    let reqBody = "";
+    if (req.method === "POST") {
+      for await (const chunk of req) reqBody += chunk;
+      try {
+        const parsed = JSON.parse(reqBody || "{}");
+        const modelMatch = u.pathname.match(/\/models\/([^:]+):generateContent/);
+        if (modelMatch && parsed?.generationConfig?.maxOutputTokens !== undefined) {
+          seenMaxOutputTokens[modelMatch[1]] = parsed.generationConfig.maxOutputTokens;
+        }
+      } catch {}
+    }
     if (req.method === "GET" && u.pathname === "/v1beta/models") {
       const pageToken = u.searchParams.get("pageToken");
       res.writeHead(200, { "content-type": "application/json" });
@@ -520,6 +532,28 @@ async function runPart2() {
     assert.equal(regenGemma.body.card?.entities?.offer, "$20k");
     assert.equal(regenGemma.body.card?.urgencyScore, 4);
     console.log("PASS [Part 2.7]: Gemma object-shaped facts/extracted_details normalization");
+
+    // 8. Configurable Stage 1 / Stage 2 maxOutputTokens persisted & forwarded
+    const tokenSettings = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        memory_max_tokens: 4096,
+        draft_max_tokens: 8192,
+      }),
+    });
+    assert.equal(tokenSettings.status, 200);
+    assert.equal(tokenSettings.body.settings?.memory_max_tokens, 4096);
+    assert.equal(tokenSettings.body.settings?.draft_max_tokens, 8192);
+    const regenTokens = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, triageId }),
+    });
+    assert.equal(regenTokens.status, 200);
+    assert.equal(seenMaxOutputTokens["gemma-4-26b-a4b-it"], 4096, "Stage 1 forwards memory_max_tokens");
+    assert.equal(seenMaxOutputTokens["gemma-4-31b-it"], 8192, "Stage 2 forwards draft_max_tokens");
+    console.log("PASS [Part 2.8]: Configurable Stage 1/2 maxOutputTokens persisted & forwarded");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

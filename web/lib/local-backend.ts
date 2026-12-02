@@ -236,7 +236,7 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
 export async function localThreadMessages(chatJid: string): Promise<ThreadMessage[] | null> {
   const chats = await fetchChats();
   if (!chats.some((c) => c.jid === chatJid)) return null;
-  const messages = await fetchMessages(chatJid, 100);
+  const messages = await fetchMessages(chatJid, 200);
   let imagesEnabled = true;
   let voiceEnabled = true;
   try {

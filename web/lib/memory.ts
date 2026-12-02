@@ -7,7 +7,7 @@ import {
 import { generateStructured, resolveLlmTarget, type LlmProvider } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
 import { sanitizeError } from "@/lib/secrets";
-import { readInstanceSettings } from "@/lib/settings";
+import { readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
 import { loadVisionAttachments } from "@/lib/vision";
 import type { WaMessage } from "@/lib/wa-daemon";
 
@@ -311,7 +311,7 @@ export async function updateChatMemoryStage1(
         schemaName: "chat_memory_update",
         systemPrompt: MEMORY_SYSTEM_PROMPT,
         userPrompt,
-        maxTokens: 2048,
+        maxTokens: readRoleMaxTokens("memory"),
         supportsStructuredOutputs: structuredOutputsFor(target.provider, target.model),
         images,
       });

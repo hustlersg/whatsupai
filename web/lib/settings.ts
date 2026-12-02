@@ -20,8 +20,10 @@ import { backendBaseUrl, isBackendConfigured } from "./wa-daemon";
 export interface InstanceSettings {
   memory_provider: string; // "" = auto-detect, or LlmProvider
   memory_model: string; // "" = provider default
+  memory_max_tokens: number; // integer 256..65536, default 2048
   draft_provider: string;
   draft_model: string;
+  draft_max_tokens: number; // integer 256..65536, default 2048
   asr_provider: string;
   asr_model: string;
   instance_context: string; // optional per-number instructions/context (blank = generic)
@@ -31,11 +33,17 @@ export interface InstanceSettings {
   video_ignored: true; // fixed true per PLAN.md — video bytes are never read
 }
 
+export const DEFAULT_OUTPUT_TOKENS = 2048;
+export const MIN_OUTPUT_TOKENS = 256;
+export const MAX_OUTPUT_TOKENS = 65536;
+
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   memory_provider: "",
   memory_model: "",
+  memory_max_tokens: DEFAULT_OUTPUT_TOKENS,
   draft_provider: "",
   draft_model: "",
+  draft_max_tokens: DEFAULT_OUTPUT_TOKENS,
   asr_provider: "",
   asr_model: "",
   instance_context: "",
@@ -48,8 +56,10 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
 const SETTINGS_KEYS = [
   "memory_provider",
   "memory_model",
+  "memory_max_tokens",
   "draft_provider",
   "draft_model",
+  "draft_max_tokens",
   "asr_provider",
   "asr_model",
   "instance_context",
@@ -102,12 +112,24 @@ function parseRetention(value: string | undefined): number {
     : DEFAULT_INSTANCE_SETTINGS.retention_days;
 }
 
+function parseMaxTokens(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") {
+    return DEFAULT_OUTPUT_TOKENS;
+  }
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= MIN_OUTPUT_TOKENS && parsed <= MAX_OUTPUT_TOKENS
+    ? parsed
+    : DEFAULT_OUTPUT_TOKENS;
+}
+
 function coerceSettings(raw: Record<string, string>): InstanceSettings {
   return {
     memory_provider: raw.memory_provider ?? DEFAULT_INSTANCE_SETTINGS.memory_provider,
     memory_model: raw.memory_model ?? DEFAULT_INSTANCE_SETTINGS.memory_model,
+    memory_max_tokens: parseMaxTokens(raw.memory_max_tokens),
     draft_provider: raw.draft_provider ?? DEFAULT_INSTANCE_SETTINGS.draft_provider,
     draft_model: raw.draft_model ?? DEFAULT_INSTANCE_SETTINGS.draft_model,
+    draft_max_tokens: parseMaxTokens(raw.draft_max_tokens),
     asr_provider: raw.asr_provider ?? DEFAULT_INSTANCE_SETTINGS.asr_provider,
     asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
     instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
@@ -121,6 +143,16 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
 /** Read the full effective settings (defaults merged with persisted values). */
 export function readInstanceSettings(): InstanceSettings {
   return coerceSettings(rawSettings());
+}
+
+/** Read the configured output token cap for Stage 1 ("memory") or Stage 2 ("draft"). */
+export function readRoleMaxTokens(role: "memory" | "draft"): number {
+  try {
+    const settings = readInstanceSettings();
+    return role === "memory" ? settings.memory_max_tokens : settings.draft_max_tokens;
+  } catch {
+    return DEFAULT_OUTPUT_TOKENS;
+  }
 }
 
 /**

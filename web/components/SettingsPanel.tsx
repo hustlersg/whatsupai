@@ -42,8 +42,10 @@ interface ResolvedTarget {
 interface InstanceSettingsShape {
   memory_provider: string;
   memory_model: string;
+  memory_max_tokens: number;
   draft_provider: string;
   draft_model: string;
+  draft_max_tokens: number;
   asr_provider: string;
   asr_model: string;
   instance_context: string;
@@ -51,6 +53,15 @@ interface InstanceSettingsShape {
   images_enabled: boolean;
   voice_enabled: boolean;
   video_ignored: boolean;
+}
+
+const TOKEN_PRESETS = [2048, 4096, 8192] as const;
+const MIN_OUTPUT_TOKENS = 256;
+const MAX_OUTPUT_TOKENS = 65536;
+
+function clampOutputTokens(value: number): number {
+  if (!Number.isFinite(value)) return 2048;
+  return Math.min(MAX_OUTPUT_TOKENS, Math.max(MIN_OUTPUT_TOKENS, Math.round(value)));
 }
 
 interface SettingsResponse {
@@ -115,11 +126,14 @@ interface RoleSectionProps {
   subtitle: string;
   provider: string;
   model: string;
+  maxTokens: number;
+  maxTokensHint: string;
   resolvedProvider: string;
   resolved: ResolvedTarget;
   catalog: ModelCatalog | null;
   onProviderChange: (value: string) => void;
   onModelChange: (value: string) => void;
+  onMaxTokensChange: (value: number) => void;
 }
 
 function RoleSection({
@@ -127,11 +141,14 @@ function RoleSection({
   subtitle,
   provider,
   model,
+  maxTokens,
+  maxTokensHint,
   resolvedProvider,
   resolved,
   catalog,
   onProviderChange,
   onModelChange,
+  onMaxTokensChange,
 }: RoleSectionProps) {
   const effectiveProvider = provider || resolvedProvider || "";
   const discovered = catalog
@@ -253,6 +270,45 @@ function RoleSection({
           <code className="font-mono">gemini-3.8-flash</code>.
         </p>
       )}
+
+      <div className="mt-3 pt-3 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide block">
+            Max output tokens
+          </span>
+          <p className="text-[11px] text-slate-500">{maxTokensHint}</p>
+        </div>
+        <div className="flex items-center gap-1.5 flex-shrink-0">
+          {TOKEN_PRESETS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => onMaxTokensChange(preset)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold border transition ${
+                maxTokens === preset
+                  ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
+                  : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400"
+              }`}
+            >
+              {preset}
+            </button>
+          ))}
+          <input
+            type="number"
+            min={MIN_OUTPUT_TOKENS}
+            max={MAX_OUTPUT_TOKENS}
+            step={256}
+            aria-label={`${title} max output tokens`}
+            value={maxTokens}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isInteger(parsed)) onMaxTokensChange(parsed);
+            }}
+            onBlur={() => onMaxTokensChange(clampOutputTokens(maxTokens))}
+            className="w-24 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          />
+        </div>
+      </div>
     </div>
   );
 }
@@ -317,8 +373,10 @@ export default function SettingsPanel() {
         body: JSON.stringify({
           memory_provider: form.memory_provider,
           memory_model: form.memory_model,
+          memory_max_tokens: clampOutputTokens(form.memory_max_tokens),
           draft_provider: form.draft_provider,
           draft_model: form.draft_model,
+          draft_max_tokens: clampOutputTokens(form.draft_max_tokens),
           asr_provider: form.asr_provider,
           asr_model: form.asr_model,
           instance_context: form.instance_context,
@@ -526,22 +584,28 @@ export default function SettingsPanel() {
             subtitle="Summarizes each chat into the rolling mini-memory (MEMORY_PROVIDER / MEMORY_MODEL)."
             provider={form.memory_provider}
             model={form.memory_model}
+            maxTokens={form.memory_max_tokens ?? 2048}
+            maxTokensHint="2048 is plenty for fast extraction; raise to 4096–8192 if using a thinking model."
             resolvedProvider={data.resolved.memory.provider === "mock" ? "mock" : data.resolved.memory.provider}
             resolved={data.resolved.memory}
             catalog={catalog}
             onProviderChange={(value) => setForm({ ...form, memory_provider: value })}
             onModelChange={(value) => setForm({ ...form, memory_model: value })}
+            onMaxTokensChange={(value) => setForm({ ...form, memory_max_tokens: value })}
           />
           <RoleSection
             title="Stage 2 — Draft model"
             subtitle="Produces the triage verdict and 2–3 reply options (DRAFT_PROVIDER / DRAFT_MODEL)."
             provider={form.draft_provider}
             model={form.draft_model}
+            maxTokens={form.draft_max_tokens ?? 2048}
+            maxTokensHint="Caps combined thinking + JSON output. Use 2048 for Flash-Lite/Gemma, or 4096–8192 for thinking models (e.g. gemini-3.8-flash)."
             resolvedProvider={data.resolved.draft.provider === "mock" ? "mock" : data.resolved.draft.provider}
             resolved={data.resolved.draft}
             catalog={catalog}
             onProviderChange={(value) => setForm({ ...form, draft_provider: value })}
             onModelChange={(value) => setForm({ ...form, draft_model: value })}
+            onMaxTokensChange={(value) => setForm({ ...form, draft_max_tokens: value })}
           />
           <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
             <div className="flex items-baseline justify-between gap-2 mb-3">

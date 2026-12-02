@@ -19,6 +19,8 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("kanban");
   const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [instanceLabel, setInstanceLabel] = useState<string | null>(null);
   const [workerHealth, setWorkerHealth] = useState<{
     mock: boolean;
@@ -26,6 +28,7 @@ export default function DashboardPage() {
     streamOpen: boolean;
   } | null>(null);
   const refresh = useCallback(async () => {
+    setRefreshing(true);
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
       if (res.status === 503) {
@@ -36,9 +39,12 @@ export default function DashboardPage() {
       }
       if (!res.ok) throw new Error(`Board fetch failed (${res.status})`);
       setPayload((await res.json()) as DashboardPayload);
+      setLastUpdatedAt(new Date());
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load board");
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -242,13 +248,24 @@ export default function DashboardPage() {
         <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2">
           <span>
             Auto-refresh: <strong className="text-emerald-600">Active</strong>
+            {lastUpdatedAt && (
+              <span className="text-slate-400 ml-1.5">
+                · Updated{" "}
+                {lastUpdatedAt.toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                })}
+              </span>
+            )}
           </span>
           <button
             onClick={refresh}
-            className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 transition"
-            title="Refresh"
+            disabled={refreshing}
+            className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 transition disabled:opacity-50"
+            title="Refresh board now"
           >
-            ⟳
+            <span className={refreshing ? "inline-block animate-spin" : "inline-block"}>⟳</span>
           </button>
         </div>
       </div>
