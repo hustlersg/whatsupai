@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { verifySameOrigin } from "@/lib/csrf";
+import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { refreshModels } from "@/lib/model-discovery";
 
 export const runtime = "nodejs";
@@ -16,6 +17,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request): Promise<NextResponse> {
   const csrfError = verifySameOrigin(request);
   if (csrfError) return csrfError;
+  reloadInstanceAndSharedEnv();
 
   try {
     const result = await refreshModels();

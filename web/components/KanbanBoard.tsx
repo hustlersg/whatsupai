@@ -38,6 +38,7 @@ export default function KanbanBoard({
   const [thread, setThread] = useState<ThreadMessage[]>([]);
   const [threadLoading, setThreadLoading] = useState(false);
   const [memory, setMemory] = useState<ChatMemorySummary | null>(null);
+  const [instanceContext, setInstanceContext] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
 
   const openDrawer = useCallback((card: DashboardCard) => {
@@ -53,11 +54,15 @@ export default function KanbanBoard({
         const body = (await res.json()) as {
           messages: ThreadMessage[];
           memory?: ChatMemorySummary | null;
+          instanceContext?: string;
         };
         // Stale guard: a late response for card A must not overwrite card B.
         if (activeConvRef.current === card.conversationId) {
           setThread(body.messages);
           setMemory(body.memory ?? card.memory ?? null);
+          if (typeof body.instanceContext === "string") {
+            setInstanceContext(body.instanceContext);
+          }
         }
       })
       .catch((e) => setActionError(e instanceof Error ? e.message : "Thread load failed"))
@@ -190,8 +195,15 @@ export default function KanbanBoard({
           thread={thread}
           threadLoading={threadLoading}
           memory={memory}
+          instanceContext={instanceContext}
           onMemorySaved={(updated) => {
             setMemory(updated);
+            onChanged();
+          }}
+          onRegenerated={(updatedCard, updatedMemory, updatedContext) => {
+            setActive(updatedCard);
+            setMemory(updatedMemory);
+            setInstanceContext(updatedContext);
             onChanged();
           }}
           error={actionError}

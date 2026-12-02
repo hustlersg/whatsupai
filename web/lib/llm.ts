@@ -439,6 +439,11 @@ interface ChatCompletionResponse {
 
 async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   const baseUrl = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const useStrict = opts.supportsStructuredOutputs !== false;
+  const schemaHint = useStrict
+    ? ""
+    : `\n\nRespond with ONLY a JSON object (no markdown fences) matching this JSON schema:\n` +
+      JSON.stringify(toOpenAIStrictSchema(opts.schema));
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
@@ -448,17 +453,19 @@ async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
     body: JSON.stringify({
       model: opts.model,
       messages: [
-        { role: "system", content: opts.systemPrompt },
+        { role: "system", content: opts.systemPrompt + schemaHint },
         { role: "user", content: openAiUserContent(opts.userPrompt, opts.images) },
       ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: opts.schemaName,
-          strict: true,
-          schema: toOpenAIStrictSchema(opts.schema),
-        },
-      },
+      response_format: useStrict
+        ? {
+            type: "json_schema",
+            json_schema: {
+              name: opts.schemaName,
+              strict: true,
+              schema: toOpenAIStrictSchema(opts.schema),
+            },
+          }
+        : { type: "json_object" },
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
@@ -477,21 +484,29 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   ).replace(/\/+$/, "");
   const url =
     `${baseUrl}/models/${encodeURIComponent(opts.model)}:generateContent?key=${process.env.GEMINI_API_KEY}`;
-  const parts: Record<string, unknown>[] = [{ text: opts.userPrompt }];
+  const useStructured = opts.supportsStructuredOutputs !== false;
+  const promptText = useStructured
+    ? opts.userPrompt
+    : `${opts.systemPrompt}\n\nRespond with ONLY a JSON object (no markdown fences) matching this JSON schema:\n` +
+      `${JSON.stringify(toGeminiSchema(opts.schema))}\n\n${opts.userPrompt}`;
+  const parts: Record<string, unknown>[] = [{ text: promptText }];
   for (const img of opts.images ?? []) {
     parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+  }
+  const payload: Record<string, unknown> = {
+    contents: [{ role: "user", parts }],
+  };
+  if (useStructured) {
+    payload.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
+    payload.generationConfig = {
+      responseMimeType: "application/json",
+      responseSchema: toGeminiSchema(opts.schema),
+    };
   }
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-      contents: [{ role: "user", parts }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: toGeminiSchema(opts.schema),
-      },
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   await assertOk(res, "Gemini");

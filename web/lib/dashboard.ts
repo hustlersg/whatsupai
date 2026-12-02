@@ -142,6 +142,11 @@ export const URGENCY_LABELS: Record<number, string> = {
 };
 
 export const ROLE_LABELS: Record<string, string> = {
+  customer: "Customer",
+  partner: "Partner",
+  vendor: "Vendor",
+  colleague: "Colleague",
+  contact: "Contact",
   buyer: "Buyer",
   seller: "Seller",
   tenant: "Tenant",
@@ -156,9 +161,9 @@ export function waMeLink(phone: string, text: string): string {
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 }
 
-export function defaultCardText(agentName: string): string {
-  const first = agentName.split(" ")[0] || "there";
-  return `Hi ${first}, I saw your digital card and I'm interested in your listings.`;
+export function defaultCardText(name: string): string {
+  const first = name.split(" ")[0] || "there";
+  return `Hi ${first}, I'd like to get in touch with you.`;
 }
 
 export function listingText(listing: ListingChip): string {

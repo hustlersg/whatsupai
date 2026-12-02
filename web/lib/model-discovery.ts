@@ -53,6 +53,7 @@ const OLLAMA_SHOW_TIMEOUT_MS = 3_000;
 const OLLAMA_SHOW_CONCURRENCY = 5;
 const OLLAMA_SHOW_LIMIT = 20;
 const MAX_MODELS_PER_PROVIDER = 300;
+const MOCK_CATALOG_KEY = Symbol.for("whatsupai.mockModelCatalog");
 
 // ---- Shared fetch helpers ----
 
@@ -188,6 +189,9 @@ interface GeminiModelsResponse {
   }[];
 }
 
+const GEMINI_NON_CHAT_RE =
+  /(?:^|-)(?:tts|imagen|veo|embedding|aqa|robotics|computer-use|deep-research)(?:-|$)/i;
+
 async function discoverGemini(models: DiscoveredModel[]): Promise<void> {
   const baseUrl = (
     process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta"
@@ -207,14 +211,15 @@ async function discoverGemini(models: DiscoveredModel[]): Promise<void> {
     if (models.length >= MAX_MODELS_PER_PROVIDER) break;
     if (!(model.supportedGenerationMethods ?? []).includes("generateContent")) continue;
     const id = (model.name ?? "").replace(/^models\//, "");
-    if (!id) continue;
+    if (!id || GEMINI_NON_CHAT_RE.test(id)) continue;
+    const isGemma = /^gemma-/i.test(id);
     models.push({
       id,
       provider: "gemini",
       displayName: model.displayName || id,
-      structured_outputs: true,
-      vision: true,
-      audio: true,
+      structured_outputs: !isGemma,
+      vision: !/^gemma-3-1b/i.test(id),
+      audio: !isGemma,
       context_length: asNumber(model.inputTokenLimit),
     });
   }
@@ -422,7 +427,10 @@ export async function refreshModels(): Promise<ModelDiscoveryResult> {
     models: results.flatMap((r) => r.models),
   };
 
-  if (process.env.TRIAGE_MOCK !== "true") {
+  if (process.env.TRIAGE_MOCK === "true") {
+    (globalThis as unknown as Record<symbol, ModelDiscoveryResult | undefined>)[MOCK_CATALOG_KEY] =
+      result;
+  } else {
     try {
       setSetting(DISCOVERED_MODELS_SETTING_KEY, JSON.stringify(result));
     } catch (error) {
@@ -445,11 +453,17 @@ function isDiscoveredModel(value: unknown): value is DiscoveredModel {
 }
 
 /**
- * Read the last persisted catalog. Returns null when absent, corrupt, or in
- * mock mode (mock never opens crm.db). Never throws.
+ * Read the last persisted catalog. In mock mode returns the in-memory catalog
+ * (mock never opens crm.db); returns null when absent or corrupt. Never throws.
  */
 export function getCachedModelCatalog(): ModelDiscoveryResult | null {
-  if (process.env.TRIAGE_MOCK === "true") return null;
+  if (process.env.TRIAGE_MOCK === "true") {
+    return (
+      (globalThis as unknown as Record<symbol, ModelDiscoveryResult | undefined>)[
+        MOCK_CATALOG_KEY
+      ] ?? null
+    );
+  }
   try {
     const raw = getSetting(DISCOVERED_MODELS_SETTING_KEY);
     if (!raw) return null;

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
 import { mockChatMemory, mockThreadMessages } from "@/lib/mock";
 import { isBackendConfigured, localChatMemory, localThreadMessages } from "@/lib/local-backend";
+import { readInstanceSettings } from "@/lib/settings";
 import {
   isServiceRoleConfigured,
   MISSING_ENV_MESSAGE,
@@ -22,6 +23,13 @@ export async function GET(request: Request): Promise<NextResponse> {
     );
   }
 
+  let instanceContext = "";
+  try {
+    instanceContext = readInstanceSettings().instance_context;
+  } catch {
+    instanceContext = "";
+  }
+
   if (process.env.TRIAGE_MOCK === "true") {
     const messages = mockThreadMessages(conversationId);
     if (!messages) {
@@ -30,7 +38,11 @@ export async function GET(request: Request): Promise<NextResponse> {
         { status: 404 },
       );
     }
-    return NextResponse.json({ messages, memory: mockChatMemory(conversationId) });
+    return NextResponse.json({
+      messages,
+      memory: mockChatMemory(conversationId),
+      instanceContext,
+    });
   }
   if (isBackendConfigured()) {
     try {
@@ -42,7 +54,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         );
       }
       const memory = localChatMemory(conversationId);
-      return NextResponse.json({ messages, memory });
+      return NextResponse.json({ messages, memory, instanceContext });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown backend error";
       console.error("[thread] WhatsApp backend fetch failed:", message);

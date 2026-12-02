@@ -7,20 +7,22 @@ import {
   type LlmProvider,
 } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
+import { readInstanceSettings } from "@/lib/settings";
 
 /**
- * Triage structured-output schema. Enum values mirror the
- * `triage_records` CHECK constraints from Module 1's migration —
- * drift here breaks the write, so keep them in sync.
+ * Domain-agnostic Stage 2 triage structured-output schema.
+ * Works across any WhatsApp number or industry without assuming a fixed persona.
  */
 export const TRIAGE_CATEGORIES = [
-  "schedule_viewing",
-  "request_document",
-  "co_broke_agent",
-  "price_negotiation",
-  "listing_inquiry",
-  "spam_admin",
+  "question_inquiry",
+  "scheduling_followup",
+  "pricing_quote",
+  "document_request",
+  "action_required",
+  "spam_noise",
 ] as const;
+
+export type TriageCategory = (typeof TRIAGE_CATEGORIES)[number];
 
 /** One labeled reply choice — persisted as a row of `draft_options_json`. */
 export const DraftOptionSchema = z.object({
@@ -29,17 +31,15 @@ export const DraftOptionSchema = z.object({
 });
 export type DraftOption = z.infer<typeof DraftOptionSchema>;
 
+export const ExtractedDetailSchema = z.object({
+  key: z.string(),
+  value: z.string(),
+});
+
 export const TriageSchema = z.object({
   category: z.enum(TRIAGE_CATEGORIES),
   urgency: z.number().int().min(1).max(5),
-  extracted_entities: z.object({
-    property_name: z.string().optional(),
-    budget: z.string().optional(),
-    agency: z.string().optional(),
-    unit: z.string().optional(),
-    viewing_time: z.string().optional(),
-    ref_tag: z.string().optional(),
-  }),
+  extracted_details: z.array(ExtractedDetailSchema),
   summary: z.string(),
   recommended_action: z.string(),
   // 2–3 distinct labeled reply options (Direct / Warm / Defer style).
@@ -48,7 +48,9 @@ export const TriageSchema = z.object({
   draft_reply: z.string(),
 });
 
-export type TriageResult = z.infer<typeof TriageSchema>;
+export type TriageResult = z.infer<typeof TriageSchema> & {
+  extracted_entities: Record<string, unknown>;
+};
 
 export const TRIAGE_MODEL_DEFAULT = "claude-opus-5-5";
 
@@ -81,128 +83,140 @@ function labeledOption(label: string, text: string): DraftOption {
   return { label, text };
 }
 
+export function detailsToRecord(
+  details: { key: string; value: string }[] | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const item of details ?? []) {
+    const key = item.key.trim();
+    const value = item.value.trim();
+    if (!key || !value) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 /**
- * Deterministic keyword heuristics over the six categories, producing 2–3
- * labeled reply options (Direct / Warm / Defer; Polite Decline + No Reply for
- * spam). Flagged as mock via `extracted_entities.mock: true` — the marker is
- * not part of TriageSchema's typed fields, so it rides through JSONB.
+ * Domain-agnostic deterministic keyword heuristics over the six universal
+ * categories, producing 2–3 labeled reply options (Direct / Warm / Defer;
+ * Polite Decline + No Reply for spam). Flagged via `extracted_entities.mock: true`.
  */
 export function mockTriageResult(messageText: string): TriageResult {
   const text = messageText.toLowerCase();
-  let category: (typeof TRIAGE_CATEGORIES)[number] = "listing_inquiry";
+  let category: TriageCategory = "question_inquiry";
   let urgency = 3;
   let summary: string;
   let recommendedAction: string;
   let options: DraftOption[];
 
-  if (/\b(view|viewing|tour|visit|see the|come by|tomorrow|today|tonight|time slot)\b/.test(text)) {
-    category = "schedule_viewing";
+  if (/\b(schedule|appointment|meeting|call|meet|tomorrow|today|tonight|time slot|handover|date)\b/.test(text)) {
+    category = "scheduling_followup";
     urgency = 4;
-    summary = "Mock triage: prospect wants to schedule a viewing time.";
-    recommendedAction = "Offer concrete viewing slots and confirm availability.";
+    summary = "Mock triage: contact is asking about timing, scheduling, or a follow-up date.";
+    recommendedAction = "Confirm availability or propose concrete dates/times.";
     options = [
       labeledOption(
         "Direct",
-        "Hi! Thanks for reaching out — I'd love to arrange a viewing for you. Could you share which day and time work best, and I'll check availability and get back to you shortly?",
+        "Hi! Thanks for following up — could you let me know which date and time work best on your side so I can confirm?",
       ),
       labeledOption(
         "Warm",
-        "Hi! Great to hear from you — I'd be happy to set up a viewing. Let me know a couple of timings that suit you and I'll make it happen. Looking forward to it!",
+        "Hi! Great to hear from you — happy to coordinate the timing. Share a couple of slots that suit you and we'll lock it in!",
       ),
       labeledOption(
         "Defer",
-        "Hi! Thanks for your interest. I'm checking the viewing calendar with the owner and will come back to you with available slots by tomorrow.",
+        "Hi! Thanks for checking in — I'm confirming the schedule on my end and will get back to you with an update shortly.",
       ),
     ];
-  } else if (/[¥$€£]|\b(price|pricing|cheaper|discount|offer|negotiate|budget)\b/.test(text)) {
-    category = "price_negotiation";
+  } else if (/[¥$€£]|\b(price|pricing|quote|cheaper|discount|offer|negotiate|budget|cost|fee)\b/.test(text)) {
+    category = "pricing_quote";
     urgency = 4;
-    summary = "Mock triage: prospect is negotiating on price.";
-    recommendedAction = "Discuss pricing strategy with the seller before responding.";
+    summary = "Mock triage: contact is discussing pricing, a quote, or an offer.";
+    recommendedAction = "Review the numbers and reply with a clear quote or next step.";
     options = [
       labeledOption(
         "Direct",
-        "Thanks so much for your message! Pricing on this one is certainly worth a conversation — let me discuss with the owner and come back to you with the best I can offer. Appreciate your patience!",
+        "Thanks for your message! Let me review the figures and get back to you shortly with a clear update.",
       ),
       labeledOption(
         "Warm",
-        "Hi! Really appreciate you sharing your budget. Let me speak with the seller and explore what's possible — I'll revert with good news as soon as I can.",
+        "Hi! Appreciate you sharing those details — let me check what we can do on the pricing and follow up with you soon.",
       ),
       labeledOption(
         "Defer",
-        "Thanks for reaching out! Pricing discussions for this unit are ongoing this week — may I get back to you in a day or two with a concrete answer?",
+        "Thanks for reaching out! I'm reviewing the latest numbers now and will come back to you with a concrete update shortly.",
       ),
     ];
-  } else if (/\b(commission|co-?broke|agent|realtor|broker|cobroke)\b/.test(text)) {
-    category = "co_broke_agent";
-    urgency = 2;
-    summary = "Mock triage: message appears to be from a co-broke agent.";
-    recommendedAction = "Verify the sender's agency and co-broke terms.";
-    options = [
-      labeledOption(
-        "Direct",
-        "Hello! Always happy to work with fellow agents. Could you share your agency details and the listing you're interested in, and I'll get back to you on co-broke terms?",
-      ),
-      labeledOption(
-        "Warm",
-        "Hi! Great to connect with a fellow agent. Send over your agency details and the listing reference, and I'll respond with the co-broke terms right away.",
-      ),
-      labeledOption(
-        "Defer",
-        "Hi! Thanks for reaching out about co-broking — I'm with clients at the moment and will review the details and revert within the day.",
-      ),
-    ];
-  } else if (/\b(document|contract|agreement|letter|loi|otp|option to purchase)\b/.test(text)) {
-    category = "request_document";
+  } else if (/\b(document|contract|agreement|invoice|receipt|pdf|form|paperwork|file|send me)\b/.test(text)) {
+    category = "document_request";
     urgency = 3;
-    summary = "Mock triage: prospect is asking about paperwork.";
-    recommendedAction = "Prepare the requested document for agent review.";
+    summary = "Mock triage: contact is requesting a document, file, or confirmation.";
+    recommendedAction = "Prepare and send the requested document or details.";
     options = [
       labeledOption(
         "Direct",
-        "Great question about the paperwork! I can certainly help with that — let me prepare the relevant document and send it over once I've confirmed the details with you.",
+        "Thanks for reaching out — I'll prepare the requested details and send them over shortly.",
       ),
       labeledOption(
         "Warm",
-        "Hi! Of course — the documents are ready on my side. I'll send the relevant paperwork over shortly, along with a quick summary of what to look out for.",
+        "Hi! Of course — I'm pulling that together for you now and will send it over as soon as it's ready.",
       ),
       labeledOption(
         "Defer",
-        "Hi! Thanks for asking — I want to double-check the latest version of that document with our team first. I'll send it over by end of day.",
+        "Hi! Thanks for asking — let me double-check the latest version on my side and send it over later today.",
       ),
     ];
   } else if (
     /\b(loan|mortgage|bank|interest rate|pre-?approval|verify|otp scam|urgent winner|you have won|crypto)\b/.test(text) ||
     /\b(click here|free money|prize)\b/.test(text)
   ) {
-    category = "spam_admin";
+    category = "spam_noise";
     urgency = 1;
-    summary = "Mock triage: message looks like spam or administrative noise.";
+    summary = "Mock triage: message looks like spam or promotional noise.";
     recommendedAction = "Dismiss — no response needed.";
     options = [
       labeledOption(
         "Polite Decline",
-        "Thanks for your message, but this number is not taking loan promotions. Please remove me from your list — appreciate it!",
+        "Thanks for your message, but we're not interested at this time. Please remove this number from your list.",
       ),
       labeledOption("No Reply (Dismiss)", ""),
     ];
-  } else {
-    category = "listing_inquiry";
-    urgency = 3;
-    summary = "Mock triage: general inquiry about the listing.";
-    recommendedAction = "Reply with listing details and availability.";
+  } else if (/\b(waiting|update|status|still|urgent|asap|confirm|check)\b/.test(text)) {
+    category = "action_required";
+    urgency = 4;
+    summary = "Mock triage: contact is waiting on an update or confirmation.";
+    recommendedAction = "Reply with the current status or next step.";
     options = [
       labeledOption(
         "Direct",
-        "Hi there! Thanks for your interest in the listing — I'd be happy to share more details. Could you let me know what's most important to you, and I'll send over everything relevant?",
+        "Hi! Thanks for checking in — I'm looking into this now and will share an update with you shortly.",
       ),
       labeledOption(
         "Warm",
-        "Hi! So glad you're interested — this is a lovely one. Let me send you the full details and some photos. What matters most to you in your next home?",
+        "Hi! Apologies for the wait — thanks for following up. Let me check on the latest status and get right back to you!",
       ),
       labeledOption(
         "Defer",
-        "Hi! Thanks for your interest — the full listing pack is being updated right now. I'll send you the latest details later today.",
+        "Hi! Thanks for your patience — I'm confirming the details on my end and will update you later today.",
+      ),
+    ];
+  } else {
+    category = "question_inquiry";
+    urgency = 3;
+    summary = "Mock triage: general inbound message or inquiry.";
+    recommendedAction = "Reply directly to the contact's message.";
+    options = [
+      labeledOption(
+        "Direct",
+        "Hi! Thanks for your message — happy to help. Could you share a bit more detail on what you need so I can assist?",
+      ),
+      labeledOption(
+        "Warm",
+        "Hi! Great to hear from you — let me know how I can help and I'll get right on it!",
+      ),
+      labeledOption(
+        "Defer",
+        "Hi! Thanks for reaching out — I'll review your message and get back to you shortly.",
       ),
     ];
   }
@@ -210,7 +224,8 @@ export function mockTriageResult(messageText: string): TriageResult {
   return {
     category,
     urgency,
-    extracted_entities: { mock: true } as TriageResult["extracted_entities"],
+    extracted_details: [{ key: "mock", value: "true" }],
+    extracted_entities: { mock: true },
     summary: `[MOCK] ${summary}`,
     recommended_action: recommendedAction,
     draft_replies: options,
@@ -219,25 +234,40 @@ export function mockTriageResult(messageText: string): TriageResult {
 }
 
 const TRIAGE_SYSTEM_PROMPT =
-  `You are a real-estate triage assistant for a WhatsApp inquiry pipeline. ` +
-  `Classify the LATEST inbound message given the conversation history.\n\n` +
-  `Rules: urgency is 1 (noise) to 5 (hot lead, act now).\n` +
-  `You MUST produce 2 to 3 DISTINCT labeled reply options in draft_replies — use the ` +
-  `labels "Direct" (concise, answers the asker directly), "Warm" (friendlier, builds ` +
-  `rapport), and "Defer" (buys time, promises a follow-up) where appropriate. For spam ` +
-  `or administrative noise use "Polite Decline" plus "No Reply (Dismiss)" with an empty ` +
-  `text instead.\n` +
-  `Set draft_reply to the text of the primary recommended option. Reply drafts must be ` +
-  `warm and non-binding — never claim a viewing is confirmed; always propose checking ` +
-  `availability.`;
+  `You are a WhatsApp conversation triage and reply assistant. ` +
+  `Classify the LATEST inbound message given the conversation history, per-chat ` +
+  `mini-memory, and any optional operator instructions/context for this number.\n\n` +
+  `Rules:\n` +
+  `- urgency is 1 (noise/spam) to 5 (urgent, act now).\n` +
+  `- extracted_details: array of {key, value} pairs capturing concrete specifics ` +
+  `from the chat (topic/item, amount/price, date/deadline, reference, location, etc.).\n` +
+  `- Ground every summary, recommended_action, and reply draft strictly in the ` +
+  `actual conversation topic and facts — never assume a specific industry or persona ` +
+  `unless specified in the operator instructions.\n` +
+  `- You MUST produce 2 to 3 DISTINCT labeled reply options in draft_replies — use ` +
+  `the labels "Direct" (concise, answers directly), "Warm" (friendly, builds rapport), ` +
+  `and "Defer" (buys time, promises a follow-up) where appropriate. For spam or noise ` +
+  `use "Polite Decline" plus "No Reply (Dismiss)" with an empty text instead.\n` +
+  `- Set draft_reply to the text of the primary recommended option. Keep drafts ` +
+  `natural, helpful, and non-binding unless the operator instructions state otherwise.`;
 
 export interface CallTriageOptions {
   provider?: LlmProvider;
   model?: string;
   /** Optional per-chat memory notes, prepended to the prompt (Stage 1 output). */
   memoryContext?: string;
+  /** Optional per-instance operator instructions/context. */
+  instanceContext?: string;
   /** Optional Base64 image attachments (caller gates on model vision support). */
   images?: ImageAttachment[];
+}
+
+function readInstanceContextSafe(): string {
+  try {
+    return readInstanceSettings().instance_context.trim();
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -263,9 +293,6 @@ export async function callTriageLLM(
   }
   if (target.provider === "mock") return mockTriageResult(latestContent);
 
-  // Capability flags from the discovered-model catalog (Settings → Refresh
-  // Models). A missing catalog or unknown slug degrades to adapter defaults —
-  // a catalog miss must never fail a triage.
   let supportsStructuredOutputs: boolean | undefined;
   try {
     supportsStructuredOutputs = getModelCapabilities(target.provider, target.model)?.structured_outputs;
@@ -273,10 +300,16 @@ export async function callTriageLLM(
     supportsStructuredOutputs = undefined;
   }
 
+  const instanceContext =
+    opts?.instanceContext !== undefined ? opts.instanceContext.trim() : readInstanceContextSafe();
+  const operatorSection = instanceContext
+    ? `Operator instructions / context for this WhatsApp number:\n${instanceContext}\n\n`
+    : "";
   const memorySection = opts?.memoryContext?.trim()
     ? `\n\nPer-chat memory notes (Stage 1):\n${opts.memoryContext.trim()}\n`
     : "";
   const userPrompt =
+    `${operatorSection}` +
     `Conversation history (earliest first):\n${contextText}\n\n` +
     `Latest inbound message to triage:\n${latestContent}${memorySection}`;
 
@@ -294,14 +327,13 @@ export async function callTriageLLM(
 
   return {
     ...result,
+    extracted_entities: detailsToRecord(result.extracted_details),
     draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
   };
 }
 
 /**
  * Back-compat alias: the Supabase webhook route (and any older callers).
- * Delegates to the multi-provider adapter; resolves the anthropic target
- * unless the draft role is configured/env-overridden otherwise.
  */
 export async function callClaudeTriage(
   contextText: string,

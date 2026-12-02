@@ -24,7 +24,7 @@ function urgencyBadge(score: number | null | undefined) {
 }
 
 function roleBadge(role: string | null) {
-  if (!role) return null;
+  if (!role || role === "unknown") return null;
   return (
     <span className="bg-blue-50 text-blue-700 text-[10px] font-semibold px-2 py-0.5 rounded-full border border-blue-200">
       {ROLE_LABELS[role] ?? role}

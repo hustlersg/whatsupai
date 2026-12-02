@@ -24,6 +24,7 @@ export interface InstanceSettings {
   draft_model: string;
   asr_provider: string;
   asr_model: string;
+  instance_context: string; // optional per-number instructions/context (blank = generic)
   retention_days: number; // integer >= 0, default 7 (0 = off/manual)
   images_enabled: boolean; // default true
   voice_enabled: boolean; // default true
@@ -37,6 +38,7 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   draft_model: "",
   asr_provider: "",
   asr_model: "",
+  instance_context: "",
   retention_days: 7,
   images_enabled: true,
   voice_enabled: true,
@@ -50,6 +52,7 @@ const SETTINGS_KEYS = [
   "draft_model",
   "asr_provider",
   "asr_model",
+  "instance_context",
   "retention_days",
   "images_enabled",
   "voice_enabled",
@@ -107,6 +110,7 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
     draft_model: raw.draft_model ?? DEFAULT_INSTANCE_SETTINGS.draft_model,
     asr_provider: raw.asr_provider ?? DEFAULT_INSTANCE_SETTINGS.asr_provider,
     asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
+    instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
     retention_days: parseRetention(raw.retention_days),
     images_enabled: raw.images_enabled !== "false",
     voice_enabled: raw.voice_enabled !== "false",

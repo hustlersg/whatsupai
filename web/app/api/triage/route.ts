@@ -6,8 +6,27 @@ import { supabaseServiceClient } from "@/lib/supabase";
 import {
   callTriageLLM,
   mockTriageResult,
+  type TriageCategory,
   type TriageResult,
 } from "@/lib/triage";
+
+/** Map domain-agnostic categories to the legacy Supabase Postgres enum. */
+function toSupabaseCategory(category: TriageCategory): string {
+  switch (category) {
+    case "scheduling_followup":
+      return "schedule_viewing";
+    case "document_request":
+      return "request_document";
+    case "pricing_quote":
+      return "price_negotiation";
+    case "spam_noise":
+      return "spam_admin";
+    case "question_inquiry":
+    case "action_required":
+    default:
+      return "listing_inquiry";
+  }
+}
 import { addMockTriagedMessage } from "@/lib/mock";
 
 /**
@@ -119,7 +138,7 @@ async function runTriage(normalized: NormalizedPayload): Promise<void> {
   const { error: insertError } = await supabase.from("triage_records").insert({
     message_id: messageId,
     conversation_id: conversationId,
-    category: result.category,
+    category: toSupabaseCategory(result.category),
     urgency_score: result.urgency,
     extracted_entities: result.extracted_entities,
     summary: result.summary,

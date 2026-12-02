@@ -84,40 +84,6 @@ struct AppPaths {
   }
 }
 
-func parseEnvFile(at url: URL) -> [String: String] {
-  guard let content = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
-  var result: [String: String] = [:]
-  for rawLine in content.components(separatedBy: .newlines) {
-    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-    if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-    let line = trimmed.hasPrefix("export ")
-      ? String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-      : trimmed
-    guard let eqIdx = line.firstIndex(of: "=") else { continue }
-    let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
-    guard !key.isEmpty else { continue }
-    var value = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-    if (value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2)
-      || (value.hasPrefix("'") && value.hasSuffix("'") && value.count >= 2)
-    {
-      let quote = value.first!
-      value = String(value.dropFirst().dropLast())
-      if quote == "\"" {
-        value = value
-          .replacingOccurrences(of: "\\n", with: "\n")
-          .replacingOccurrences(of: "\\r", with: "\r")
-          .replacingOccurrences(of: "\\t", with: "\t")
-          .replacingOccurrences(of: "\\\"", with: "\"")
-          .replacingOccurrences(of: "\\\\", with: "\\")
-      }
-    } else if let commentRange = value.range(of: " #") {
-      value = String(value[..<commentRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-    }
-    result[key] = value
-  }
-  return result
-}
-
 // MARK: - Node 22+ Discovery
 
 struct NodeInfo {
@@ -444,14 +410,10 @@ final class LauncherController {
     let instDir = ensureInstanceLayout(inst)
     let instanceEnvURL = instDir.appendingPathComponent("instance.env")
 
-    // Build child environment: inherited minimal env + shared.env + instance.env + launcher overrides.
+    // Build child environment: inherited minimal env + launcher overrides.
+    // Both daemon (index.js) and web (env-loader.ts) load INSTANCE_ENV and
+    // SHARED_ENV themselves so edits to shared.env can hot-reload cleanly.
     var childEnv = ProcessInfo.processInfo.environment
-    for (k, v) in parseEnvFile(at: paths.sharedEnvURL) {
-      childEnv[k] = v
-    }
-    for (k, v) in parseEnvFile(at: instanceEnvURL) {
-      childEnv[k] = v
-    }
     // Ensure Node's directory is on PATH for any child helpers.
     let nodeBinDir = URL(fileURLWithPath: node.path).deletingLastPathComponent().path
     let existingPath = childEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -742,7 +704,7 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
   private let instancePopup = NSPopUpButton()
   private let addInstanceBtn = NSButton(title: "+ Add Line", target: nil, action: nil)
-  private let mockCheckbox = NSButton(checkboxWithTitle: "Mock Mode (offline demo — no WhatsApp QR or API keys needed)", target: nil, action: nil)
+  private let mockCheckbox = NSButton(checkboxWithTitle: "Mock Mode (offline demo — forces mock AI & skips WhatsApp daemon)", target: nil, action: nil)
   private let daemonStatusLabel = NSTextField(labelWithString: "Stopped")
   private let webStatusLabel = NSTextField(labelWithString: "Stopped")
   private let dataDirLabel = NSTextField(labelWithString: "")
@@ -1323,6 +1285,7 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
   @objc private func onEditSharedEnv() {
     NSWorkspace.shared.open(controller.paths.sharedEnvURL)
+    controller.log("Opened shared.env — save your API keys, then click Refresh Models or Refresh AI in the dashboard.")
   }
 
   @objc private func onOpenDataFolder() {

@@ -350,6 +350,37 @@ async function runPart2() {
       "healthy chat remains visible when another chat fails",
     );
     console.log("PASS [Part 2.4]: dashboard sweep isolates per-chat failures");
+
+    // 5. Domain-agnostic regenerate + instanceContext persistence + shared.env hot-reload
+    const regen = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        instanceContext: "Car export desk — extract offer and handover date",
+      }),
+    });
+    assert.equal(regen.status, 200, "POST /api/triage/regenerate succeeds");
+    assert.equal(regen.body.ok, true);
+    assert.equal(regen.body.instanceContext, "Car export desk — extract offer and handover date");
+    assert.ok(regen.body.card?.draftOptions?.length >= 2, "regenerated card includes 2-3 draft options");
+    const threadAfter = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(threadAfter.status, 200);
+    assert.equal(
+      threadAfter.body.instanceContext,
+      "Car export desk — extract offer and handover date",
+      "thread endpoint returns persisted instanceContext",
+    );
+
+    // Hot-reload shared.env: add OPENAI_API_KEY after boot and verify GET /api/settings sees it
+    fs.appendFileSync(sharedEnv, "OPENAI_API_KEY=sk-hotreload-test-12345678\n");
+    const settingsAfter = await jsonFetch("http://127.0.0.1:4701/api/settings");
+    assert.equal(settingsAfter.status, 200);
+    assert.equal(settingsAfter.body.providers?.openai?.configured, true, "shared.env hot-reload detected");
+    console.log("PASS [Part 2.5]: regenerate + instanceContext + shared.env hot-reload");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

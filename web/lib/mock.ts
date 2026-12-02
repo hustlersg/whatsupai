@@ -1,14 +1,13 @@
 import type { ChatMemorySummary, ChatSummary, DashboardCard, DashboardContact, DashboardPayload, DraftOption, ThreadMessage } from "@/lib/dashboard";
-import type { TriageResult } from "@/lib/triage";
+import { mockTriageResult, type TriageResult } from "@/lib/triage";
 import { mockMemoryUpdate } from "@/lib/memory";
+import { readInstanceSettings, writeInstanceSettings } from "@/lib/settings";
 import type { WaMessage } from "@/lib/wa-daemon";
 
 /**
  * Demo/mock backend: `TRIAGE_MOCK=true` (and Supabase absent) swaps the
  * Supabase-backed dashboard routes for this in-process fixture store, so the
- * full approve/dismiss loop can be demoed with zero external services.
- * Note: `next start` is single-process, so a module-level Map is durable
- * enough for a demo. Not for production use — writes are lost on restart.
+ * full approve/dismiss/regenerate loop can be demoed with zero external services.
  * Memory lives in the same RAM store — mock mode never touches crm.db.
  */
 
@@ -41,48 +40,48 @@ const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOStr
 export function makeContacts(): DashboardContact[] {
   return [
     {
-      id: "c-dave",
-      display_name: "Dave Lim",
+      id: "c-candy",
+      display_name: "First Motoring - Candy",
       phone: "+6591234567",
-      sender_role: "buyer",
-      first_ref_tag: "M1-001",
-      persona: { interest: "2BR near Marina Bay", tone: "direct", language: "English" },
+      sender_role: "partner",
+      first_ref_tag: "EXP-204",
+      persona: { topic: "car export quote & Dec 14 handover", tone: "direct", language: "English" },
       created_at: iso(600),
     },
     {
       id: "c-sarah",
       display_name: "Sarah Koh",
       phone: "+6597654321",
-      sender_role: "co_broke_agent",
-      first_ref_tag: "DUO-204",
-      persona: { interest: "co-broke on Duo Residences", tone: "professional", language: "English" },
+      sender_role: "vendor",
+      first_ref_tag: "INV-881",
+      persona: { topic: "monthly supplier billing", tone: "professional", language: "English" },
       created_at: iso(540),
     },
     {
       id: "c-marcus",
       display_name: "Marcus Chen",
       phone: "+6595550123",
-      sender_role: "buyer",
-      first_ref_tag: "MID-0812",
-      persona: { interest: "Midtown Modern pricing", tone: "curious", language: "English" },
+      sender_role: "customer",
+      first_ref_tag: "ORD-0812",
+      persona: { topic: "bulk order pricing & delivery", tone: "curious", language: "English" },
       created_at: iso(480),
     },
     {
       id: "c-raymond",
       display_name: "Raymond Tan",
       phone: "+6592223344",
-      sender_role: "buyer",
-      first_ref_tag: "AMB-1102",
-      persona: { interest: "renovation timing at Amber Park", tone: "practical", language: "English" },
+      sender_role: "customer",
+      first_ref_tag: "DOC-1102",
+      persona: { topic: "signed agreement & timeline", tone: "practical", language: "English" },
       created_at: iso(420),
     },
     {
       id: "c-fifo",
-      display_name: "FIFO Blaster",
+      display_name: "Promo Blaster",
       phone: "+6590000000",
       sender_role: null,
       first_ref_tag: null,
-      persona: { interest: "loan promotion broadcast", tone: "spammy", language: "English" },
+      persona: { topic: "unsolicited loan promotion", tone: "spammy", language: "English" },
       created_at: iso(460),
     },
   ];
@@ -104,6 +103,7 @@ function triageRecord(
   minutesAgo: number,
   message = summary,
   options?: DraftOption[],
+  extraEntities?: Record<string, unknown>,
 ): MockTriageRecord {
   const draftOptions: DraftOption[] =
     options && options.length > 0 ? options : opts(["Direct", draft]);
@@ -113,7 +113,11 @@ function triageRecord(
     status,
     category,
     urgency_score: urgency,
-    extracted_entities: refTag ? { ref_tag: refTag, mock: true } : { mock: true },
+    extracted_entities: {
+      ...(extraEntities ?? {}),
+      ...(refTag ? { ref_tag: refTag } : {}),
+      mock: true,
+    },
     summary,
     recommended_action: action,
     draft_reply: draft,
@@ -123,58 +127,61 @@ function triageRecord(
   };
 }
 
-const SPAM_DECLINE = "Thanks for your message, but this number is not taking loan promotions. Please remove me from your list — appreciate it!";
+const SPAM_DECLINE =
+  "Thanks for your message, but we're not interested at this time. Please remove this number from your list.";
 
 function makeTriage(): MockTriageRecord[] {
   return [
     triageRecord(
-      "t-dave",
-      "conv-dave",
+      "t-candy",
+      "conv-candy",
       "pending_approval",
-      "schedule_viewing",
+      "pricing_quote",
       5,
-      "Wants to view Marina One 2BR this Sat 3pm.",
-      "Confirm Saturday 3pm slot for Marina One Residences.",
-      "Hi Dave, Saturday 3pm works for the Marina One viewing — I'll meet you at the lobby. Could you reply to confirm so I can hold the slot?",
-      "M1-001",
+      "Following up on the $20k car export quote ahead of the Dec 14 handover.",
+      "Confirm whether the $20k quote still holds or share an updated figure closer to Dec 14.",
+      "Hi Candy, thanks for checking in! Since handover is closer to Dec 14, let's re-confirm the final export quote nearer to the date — I'll keep you posted.",
+      "EXP-204",
       8,
-      "Hi, can I view the Marina One 2BR this Saturday around 3pm?",
+      "Hi, still waiting ur update ya",
       opts(
-        ["Direct", "Hi Dave, Saturday 3pm works for the Marina One viewing — I'll meet you at the lobby. Could you reply to confirm so I can hold the slot?"],
-        ["Warm", "Hi Dave! Great to hear from you — Saturday 3pm is looking good for Marina One. I'll reserve both the 2BR and 3BR stacks so you can compare. See you at the lobby!"],
-        ["Defer", "Hi Dave, thanks for reaching out! Let me double-check the Saturday 3pm slot with the owner and confirm with you by tomorrow morning."],
+        ["Direct", "Hi Candy, thanks for checking in! Since handover is closer to Dec 14, let's re-confirm the final export quote nearer to the date — I'll keep you posted."],
+        ["Warm", "Hi Candy! Thanks for following up — I'm still planning for a Dec 14 handover, so let's touch base closer to then for the updated quote. Appreciate your patience!"],
+        ["Defer", "Hi Candy, thanks for the reminder! Let me check my schedule for the Dec 14 handover and get back to you with an update later today."],
       ),
+      { offer: "$20k", handover_date: "14 Dec 2026", purpose: "export" },
     ),
     triageRecord(
       "t-marcus",
       "conv-marcus",
       "pending_approval",
-      "listing_inquiry",
+      "question_inquiry",
       4,
-      "Asking about availability and PSF at Midtown Modern.",
-      "Share availability factsheet for Midtown Modern.",
-      "Hi Marcus, thanks for reaching out! Midtown Modern 3BR is available — I'll send over the latest factsheet with pricing shortly.",
-      "MID-0812",
+      "Asking about stock availability and bulk pricing for order ORD-0812.",
+      "Share current availability and unit pricing.",
+      "Hi Marcus, thanks for reaching out! Yes, stock is available — I'll send over the updated pricing breakdown shortly.",
+      "ORD-0812",
       25,
-      "Hello, is the Midtown Modern 3BR still available? What's the PSF like now?",
+      "Hello, is the batch still available? What's the unit pricing like for 50 units?",
       opts(
-        ["Direct", "Hi Marcus, thanks for reaching out! Midtown Modern 3BR is available — I'll send over the latest factsheet with pricing shortly."],
-        ["Warm", "Hi Marcus! Yes, the Midtown Modern 3BR is still available. I'll send the latest factsheet with PSF and pricing — and let me know if you'd like to arrange a viewing too."],
-        ["Defer", "Hi Marcus, thanks for your interest! Pricing was just reviewed this week — I'll send you the updated factsheet with the current PSF by end of day."],
+        ["Direct", "Hi Marcus, thanks for reaching out! Yes, stock is available — I'll send over the updated pricing breakdown shortly."],
+        ["Warm", "Hi Marcus! Great to hear from you — yes, we have stock ready for 50 units. Let me send over the pricing sheet and delivery lead time."],
+        ["Defer", "Hi Marcus, thanks for checking! Our team is finalizing this week's pricing sheet — I'll send the updated quote by end of day."],
       ),
+      { quantity: "50 units" },
     ),
     triageRecord(
       "t-spam",
       "conv-spam",
       "pending_approval",
-      "spam_admin",
-      3,
-      "Bulk loan-promotion broadcast; no property intent.",
-      "Dismiss — no genuine listing intent.",
-      "Thanks for your message, but this number is not taking loan promotions. Please remove me from your list — appreciate it!",
+      "spam_noise",
+      1,
+      "Unsolicited loan-promotion broadcast.",
+      "Dismiss — no response needed.",
+      SPAM_DECLINE,
       null,
       40,
-      "Congratulations! You qualify for our lowest-rate home loan. Reply YES to proceed.",
+      "Congratulations! You qualify for our lowest-rate business loan. Reply YES to proceed.",
       opts(
         ["Polite Decline", SPAM_DECLINE],
         ["No Reply (Dismiss)", ""],
@@ -184,32 +191,32 @@ function makeTriage(): MockTriageRecord[] {
       "t-raymond",
       "conv-raymond",
       "pending_approval",
-      "request_document",
+      "document_request",
       3,
-      "Requests floor plan and renovation status at Amber Park.",
-      "Send Amber Park floor plan and reno completion date.",
-      "Hi Raymond, I'll send the Amber Park floor plan over — renovation is due to complete end of next month. Anything else I can help with?",
-      "AMB-1102",
+      "Requests the signed PDF agreement and delivery timeline.",
+      "Send the signed PDF and confirm the delivery date.",
+      "Hi Raymond, I'll send the signed PDF over shortly — delivery is scheduled for end of next week.",
+      "DOC-1102",
       55,
-      "Could you send me the Amber Park floor plan? Also when does the renovation finish?",
+      "Could you send me the signed agreement PDF? Also when is delivery scheduled?",
       opts(
-        ["Direct", "Hi Raymond, I'll send the Amber Park floor plan over — renovation is due to complete end of next month. Anything else I can help with?"],
-        ["Warm", "Hi Raymond! Of course — sending the Amber Park floor plan now. Renovation wraps up end of next month, so it's a great time to plan a viewing around then."],
-        ["Defer", "Hi Raymond, sure thing — I want to confirm the latest floor plan version with the developer first. I'll send it over with the renovation timeline by today."],
+        ["Direct", "Hi Raymond, I'll send the signed PDF over shortly — delivery is scheduled for end of next week."],
+        ["Warm", "Hi Raymond! Of course — sending the signed agreement PDF now. Delivery is lined up for end of next week, let me know if you need anything else!"],
+        ["Defer", "Hi Raymond, sure thing — I'm double-checking the final countersigned copy with our team and will send it over today."],
       ),
     ),
     triageRecord(
       "t-randall",
       "conv-spam-old",
       "dismissed",
-      "spam_admin",
+      "spam_noise",
       1,
-      "Group-chat forwarded promo flyer; admin noise.",
-      "Dismiss — no genuine listing intent.",
+      "Forwarded promotional flyer; noise.",
+      "Dismiss — no response needed.",
       SPAM_DECLINE,
       null,
       90,
-      "Forwarded: LAST CHANCE to book your dream home!!!",
+      "Forwarded: LAST CHANCE for 50% off crypto signals!!!",
       opts(
         ["Polite Decline", SPAM_DECLINE],
         ["No Reply (Dismiss)", ""],
@@ -222,7 +229,7 @@ function makeConversations(): MockConversation[] {
   const contacts = makeContacts();
   const byId = (id: string) => contacts.find((c) => c.id === id)!;
   return [
-    { id: "conv-dave", status: "action_needed", last_message_at: iso(8), created_at: iso(600), contact: byId("c-dave") },
+    { id: "conv-candy", status: "action_needed", last_message_at: iso(8), created_at: iso(600), contact: byId("c-candy") },
     { id: "conv-marcus", status: "action_needed", last_message_at: iso(25), created_at: iso(480), contact: byId("c-marcus") },
     { id: "conv-spam", status: "action_needed", last_message_at: iso(40), created_at: iso(460), contact: byId("c-fifo") },
     { id: "conv-raymond", status: "waiting_on_client", last_message_at: iso(50), created_at: iso(420), contact: byId("c-raymond") },
@@ -232,15 +239,17 @@ function makeConversations(): MockConversation[] {
 
 function makeThreads(): Record<string, ThreadMessage[]> {
   return {
-    "conv-dave": [
-      { direction: "inbound", content: "Hi, can I view the Marina One 2BR this Saturday around 3pm?", created_at: iso(10) },
-      { direction: "outbound", content: "Hi Dave! Thanks for reaching out — great to hear you're interested in Marina One.", created_at: iso(9) },
-      { direction: "inbound", content: "Yes, Saturday works. Would it be possible to see both the 2BR and the 3BR stacks?", created_at: iso(8) },
+    "conv-candy": [
+      { direction: "inbound", content: "Hi, just checked — we'd like to offer around $20k for export, valid for one week.", created_at: iso(120) },
+      { direction: "outbound", content: "Thanks for the update. My handover date will only be closer to Dec 14, so we'll quote again nearer to date?", created_at: iso(90) },
+      { direction: "inbound", content: "yes", created_at: iso(85) },
+      { direction: "inbound", content: "Hello, are u still need quote regarding ur car?", created_at: iso(30) },
+      { direction: "inbound", content: "Hi, still waiting ur update ya", created_at: iso(8) },
     ],
     "conv-raymond": [
-      { direction: "inbound", content: "Could you send me the Amber Park floor plan?", created_at: iso(60) },
-      { direction: "outbound", content: "Hi Raymond, sending the floor plan over now — one moment please.", created_at: iso(55) },
-      { direction: "outbound", content: "Apologies for the delay — I'll confirm the renovation completion date with the developer and revert today.", created_at: iso(50) },
+      { direction: "inbound", content: "Could you send me the signed agreement PDF?", created_at: iso(60) },
+      { direction: "outbound", content: "Hi Raymond, sending the PDF over now — one moment please.", created_at: iso(55) },
+      { direction: "outbound", content: "Apologies for the delay — I'll confirm the delivery date with logistics and revert today.", created_at: iso(50) },
     ],
   };
 }
@@ -263,34 +272,34 @@ function makeMemories(): Record<string, ChatMemorySummary> {
     updated_at: iso(minutesAgo),
   });
   return {
-    "conv-dave": memory(
-      "conv-dave",
-      "Dave Lim: interested in Marina One Residences; wants 2BR (also open to 3BR); asked to view Saturday 3pm.",
-      { name: "Dave Lim", property: "Marina One Residences", bedrooms: "2BR", viewing_time: "saturday 3pm" },
-      "confirm Sat 3pm viewing slot",
+    "conv-candy": memory(
+      "conv-candy",
+      "First Motoring - Candy: offered ~$20k for car export; handover planned around 14 Dec 2026; following up for an update.",
+      { name: "First Motoring - Candy", offer: "$20k", purpose: "export", handover_date: "14 Dec 2026" },
+      "confirm whether to re-quote closer to Dec 14",
       "direct",
       8,
     ),
     "conv-marcus": memory(
       "conv-marcus",
-      "Marcus Chen: asking availability and PSF at Midtown Modern 3BR.",
-      { name: "Marcus Chen", property: "Midtown Modern", bedrooms: "3BR" },
+      "Marcus Chen: asking stock availability and pricing for 50 units (ORD-0812).",
+      { name: "Marcus Chen", reference: "ORD-0812", quantity: "50 units" },
       "-",
       "curious",
       25,
     ),
     "conv-raymond": memory(
       "conv-raymond",
-      "Raymond Tan: waiting on Amber Park floor plan and renovation completion date.",
-      { name: "Raymond Tan", property: "Amber Park" },
-      "send floor plan; confirm renovation end date",
+      "Raymond Tan: waiting on signed agreement PDF and delivery date confirmation.",
+      { name: "Raymond Tan", reference: "DOC-1102" },
+      "send signed PDF; confirm delivery date",
       "practical",
       50,
     ),
     "conv-spam": memory(
       "conv-spam",
-      "FIFO Blaster: bulk loan-promotion broadcast; no property intent.",
-      { name: "FIFO Blaster" },
+      "Promo Blaster: unsolicited loan-promotion broadcast.",
+      { name: "Promo Blaster" },
       "-",
       "spammy",
       40,
@@ -416,7 +425,6 @@ export function mockThreadMessages(conversationId: string): ThreadMessage[] | nu
   if (s.threads[conversationId]) return s.threads[conversationId];
   const conv = s.conversations.find((c) => c.id === conversationId);
   if (!conv) return null;
-  // Triage-created conversations have the raw inbound message at minimum.
   const triage = s.triage.find((r) => r.conversation_id === conversationId);
   if (!triage) return null;
   return [{ direction: "inbound", content: triage.message, created_at: triage.created_at }];
@@ -424,7 +432,6 @@ export function mockThreadMessages(conversationId: string): ThreadMessage[] | nu
 
 // ---- Per-chat mini-memory (RAM-only — mock mode never touches crm.db) ----
 
-/** Memory notes for one conversation; null when the chat has none yet. */
 export function mockChatMemory(conversationId: string): ChatMemorySummary | null {
   return mockState().memories[conversationId] ?? null;
 }
@@ -436,7 +443,6 @@ export interface MockChatMemoryPatch {
   tone?: string;
 }
 
-/** Human drawer edit in RAM: merges provided fields, `last_message_ts` preserved. */
 export function mockUpdateChatMemory(
   conversationId: string,
   patch: MockChatMemoryPatch,
@@ -457,7 +463,111 @@ export function mockUpdateChatMemory(
   return updated;
 }
 
-/** Mirrors the real approve/dismiss flow, then notifies SSE listeners. */
+export function mockRegenerateConversation(
+  conversationId: string,
+  instanceContext?: string,
+): { card: DashboardCard; memory: ChatMemorySummary | null; instanceContext: string } | null {
+  const s = mockState();
+  const conv = s.conversations.find((c) => c.id === conversationId);
+  if (!conv) return null;
+
+  if (instanceContext !== undefined) {
+    writeInstanceSettings({ instance_context: instanceContext });
+  }
+  const effectiveContext =
+    instanceContext !== undefined
+      ? instanceContext.trim()
+      : readInstanceSettings().instance_context.trim();
+
+  const thread = mockThreadMessages(conversationId) ?? [];
+  const waMessages: WaMessage[] = thread.map((m, idx) => ({
+    chat_jid: conversationId,
+    id: `mock-msg-${idx}`,
+    from_me: m.direction === "outbound" ? 1 : 0,
+    sender_jid: null,
+    push_name: m.direction === "inbound" ? conv.contact.display_name : null,
+    text: m.content,
+    status: 0,
+    timestamp: Math.floor(new Date(m.created_at).getTime() / 1000),
+    raw: null,
+  }));
+
+  const existingMem = s.memories[conversationId] ?? null;
+  const existingRow = existingMem
+    ? {
+        conversation_id: existingMem.conversationId,
+        summary: existingMem.summary,
+        facts: existingMem.facts,
+        open_commitments: existingMem.open_commitments,
+        tone: existingMem.tone,
+        last_message_ts: existingMem.last_message_ts,
+        updated_at: existingMem.updated_at,
+      }
+    : null;
+  const memUpdate = mockMemoryUpdate(existingRow, waMessages);
+  const nowIso = new Date().toISOString();
+  const updatedMem: ChatMemorySummary = {
+    conversationId,
+    summary: memUpdate.summary,
+    facts: {
+      ...memUpdate.facts,
+      ...(effectiveContext ? { context_applied: effectiveContext.slice(0, 80) } : {}),
+    },
+    open_commitments: memUpdate.open_commitments,
+    tone: memUpdate.tone,
+    last_message_ts: Math.max(existingMem?.last_message_ts ?? 0, ...waMessages.map((m) => m.timestamp)),
+    updated_at: nowIso,
+  };
+  s.memories[conversationId] = updatedMem;
+
+  const latestInbound = [...thread].reverse().find((m) => m.direction === "inbound");
+  const latestText = latestInbound?.content ?? thread[thread.length - 1]?.content ?? "";
+  const triage = mockTriageResult(latestText);
+
+  let record = s.triage.find((r) => r.conversation_id === conversationId && r.status === "pending_approval")
+    ?? s.triage.find((r) => r.conversation_id === conversationId);
+  if (!record) {
+    s.seq += 1;
+    record = {
+      id: `t-regen-${s.seq}`,
+      conversation_id: conversationId,
+      status: "pending_approval",
+      category: triage.category,
+      urgency_score: triage.urgency,
+      extracted_entities: { ...triage.extracted_entities, mock: true },
+      summary: triage.summary,
+      recommended_action: triage.recommended_action,
+      draft_reply: triage.draft_reply,
+      draft_options: triage.draft_replies,
+      created_at: nowIso,
+      message: latestText,
+    };
+    s.triage.push(record);
+  } else {
+    record.status = "pending_approval";
+    record.category = triage.category;
+    record.urgency_score = triage.urgency;
+    record.extracted_entities = {
+      ...triage.extracted_entities,
+      ...(effectiveContext ? { context: effectiveContext.slice(0, 60) } : {}),
+      mock: true,
+    };
+    record.summary = effectiveContext
+      ? `${triage.summary} (Context: ${effectiveContext.slice(0, 60)})`
+      : triage.summary;
+    record.recommended_action = triage.recommended_action;
+    record.draft_reply = triage.draft_reply;
+    record.draft_options = triage.draft_replies;
+  }
+  conv.status = "action_needed";
+  notifyListeners();
+  return {
+    card: cardFromTriage(record, "pending_approval"),
+    memory: updatedMem,
+    instanceContext: effectiveContext,
+  };
+}
+
 export function mockTriageAction(
   action: "approve" | "dismiss",
   triageId: string,
@@ -503,14 +613,6 @@ export function notifyListeners(): void {
   }
 }
 
-/**
- * Mock-mode equivalent of the real runTriage Supabase writes: appends the
- * triaged message into the fixture store (new conversation + triage record),
- * bumps the conversation to action_needed, updates the per-chat mini-memory
- * (mockMemoryUpdate — the same heuristic Stage 1 falls back to), and fires
- * the SSE listeners so the dashboard refreshes. Mirrors /api/dashboard's read
- * model.
- */
 export function addMockTriagedMessage(
   messageId: string,
   conversationId: string,
@@ -548,7 +650,6 @@ export function addMockTriagedMessage(
     ];
   }
 
-  // Stage 1 equivalent: merge the new inbound into the chat's mini-memory.
   const existingMemory = s.memories[conversationId] ?? null;
   const existingRow = existingMemory
     ? {

@@ -29,6 +29,7 @@ import { notifyLocal } from "@/lib/local-events";
 import { readInstanceSettings } from "@/lib/settings";
 import {
   ensureTriageWorkerStarted,
+  regenerateConversationTriage,
   syncAndSweepDirectChats,
 } from "@/lib/triage-worker";
 import {
@@ -306,6 +307,17 @@ export function localUpdateChatMemory(
   const row = updateChatMemoryNotes(conversationId, patch);
   notifyLocal();
   return toChatMemorySummary(row);
+}
+
+export async function localRegenerateConversation(
+  conversationId: string,
+  opts?: { triageId?: string; instanceContext?: string },
+): Promise<{ card: DashboardCard; memory: ChatMemorySummary | null; instanceContext: string }> {
+  const { row, memory, instanceContext } = await regenerateConversationTriage(conversationId, opts);
+  const contact = getContact(conversationId) ?? undefined;
+  const memorySummary = memory ? toChatMemorySummary(memory) : null;
+  const card = triageCard(row, contact, row.status, memorySummary);
+  return { card, memory: memorySummary, instanceContext };
 }
 
 export interface LocalActionResult {

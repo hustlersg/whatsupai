@@ -87,7 +87,7 @@ export default function DashboardPage() {
               </span>
             </span>
             <p className="text-xs text-slate-500 font-medium hidden sm:block">
-              Tap-to-Chat Real Estate Triage CRM
+              Multi-Instance WhatsApp AI Triage &amp; Reply Dashboard
             </p>
           </div>
         </div>

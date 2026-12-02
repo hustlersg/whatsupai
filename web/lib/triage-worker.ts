@@ -1,19 +1,24 @@
 import http from "node:http";
 import {
+  type ChatMemoryRow,
   type InsertTriageInput,
+  type TriageRow,
   hasTriageRecord,
   recordInboundTriageAtomic,
   reconcileOutboundMessage,
   upsertContact,
   upsertConversation,
+  upsertRegeneratedTriageAtomic,
 } from "@/lib/crm-db";
+import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
 import { resolveLlmTarget } from "@/lib/llm";
 import { enrichMessagesWithTranscripts } from "@/lib/asr";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { sanitizeError } from "@/lib/secrets";
+import { readInstanceSettings, writeInstanceSettings } from "@/lib/settings";
 import { loadVisionAttachments } from "@/lib/vision";
-import { notifyLocalEvent } from "@/lib/local-events";
+import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
 import {
   type WaChat,
   type WaMessage,
@@ -153,6 +158,7 @@ async function classifyMessage(
   history: WaMessage[],
   targetMsg: WaMessage,
   memoryContext?: string,
+  instanceContext?: string,
 ): Promise<TriageResult> {
   if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
   const contextText = history
@@ -172,6 +178,7 @@ async function classifyMessage(
       provider: target.provider,
       model: target.model,
       memoryContext,
+      instanceContext,
       images,
     });
   } catch (error) {
@@ -786,4 +793,88 @@ export function stopTriageWorker(): void {
   state.loop.abort?.abort();
   state.loop.abort = null;
   state.loop.streamOpen = false;
+}
+
+export interface RegenerateTriageResult {
+  row: TriageRow;
+  memory: ChatMemoryRow | null;
+  instanceContext: string;
+}
+
+/**
+ * Manually regenerate Stage 1 mini-memory and Stage 2 triage/drafts for one
+ * conversation (triggered from the ReviewDrawer Refresh AI button after
+ * editing instance context, memory notes, or API keys). Serialized through the
+ * conversation's queue slot so it never races background SSE triage.
+ */
+export async function regenerateConversationTriage(
+  chatJid: string,
+  opts?: { triageId?: string; instanceContext?: string },
+): Promise<RegenerateTriageResult> {
+  reloadInstanceAndSharedEnv();
+  if (opts?.instanceContext !== undefined) {
+    writeInstanceSettings({ instance_context: opts.instanceContext });
+  }
+  const effectiveContext =
+    opts?.instanceContext !== undefined
+      ? opts.instanceContext.trim()
+      : readInstanceSettings().instance_context.trim();
+
+  return enqueueOnConversation(chatJid, async () => {
+    const rawHistory = await fetchMessages(chatJid, 30);
+    if (rawHistory.length === 0) {
+      throw new Error("No messages found for this conversation");
+    }
+    const latestInbound = [...rawHistory].reverse().find((m) => m.from_me === 0);
+    const targetMsg = latestInbound ?? rawHistory[rawHistory.length - 1];
+    const createdAt = isoFromTs(targetMsg.timestamp);
+
+    upsertContact({
+      id: chatJid,
+      phone: phoneFromJid(chatJid),
+      display_name: targetMsg.from_me === 0 ? (targetMsg.push_name || null) : null,
+      created_at: createdAt,
+    });
+    upsertConversation({
+      id: chatJid,
+      contact_id: chatJid,
+      last_message_at: createdAt,
+      created_at: createdAt,
+    });
+
+    const enriched = await enrichMessagesWithTranscripts(chatJid, rawHistory, targetMsg);
+    const stageHistory = enriched.messages;
+    const effectiveTarget = enriched.targetMsg;
+
+    const memory = await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
+      force: true,
+      instanceContext: effectiveContext,
+    });
+    const result = await classifyMessage(
+      chatJid,
+      stageHistory,
+      effectiveTarget,
+      formatMemoryForPrompt(memory),
+      effectiveContext,
+    );
+
+    const row = upsertRegeneratedTriageAtomic({
+      id: opts?.triageId || `${chatJid}|${effectiveTarget.id}`,
+      targetTriageId: opts?.triageId,
+      message_id: effectiveTarget.id,
+      conversation_id: chatJid,
+      category: result.category,
+      urgency_score: result.urgency,
+      extracted_entities: result.extracted_entities,
+      summary: result.summary,
+      recommended_action: result.recommended_action,
+      draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
+      draft_options: result.draft_replies,
+      raw_message: targetMsg.text,
+      created_at: createdAt,
+    });
+
+    notifyLocal();
+    return { row, memory, instanceContext: effectiveContext };
+  });
 }

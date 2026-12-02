@@ -46,6 +46,7 @@ interface InstanceSettingsShape {
   draft_model: string;
   asr_provider: string;
   asr_model: string;
+  instance_context: string;
   retention_days: number;
   images_enabled: boolean;
   voice_enabled: boolean;
@@ -283,6 +284,7 @@ export default function SettingsPanel() {
       if (!res.ok) throw new Error(`Model refresh failed (${res.status})`);
       const catalog = (await res.json()) as ModelCatalog;
       const configured = Object.values(catalog.providers).filter((p) => p.status === "configured").length;
+      setData((prev) => (prev ? { ...prev, catalog } : prev));
       setBanner({
         kind: "ok",
         text: `Model discovery complete — ${configured}/5 providers responded, ${catalog.models.length} models listed.`,
@@ -310,6 +312,7 @@ export default function SettingsPanel() {
           draft_model: form.draft_model,
           asr_provider: form.asr_provider,
           asr_model: form.asr_model,
+          instance_context: form.instance_context,
           retention_days: form.retention_days,
           images_enabled: form.images_enabled,
           voice_enabled: form.voice_enabled,
@@ -391,6 +394,10 @@ export default function SettingsPanel() {
         a.provider.localeCompare(b.provider),
       )
     : [];
+  const realProviderKeys = Object.entries(data.providers)
+    .filter(([name]) => name !== "mock")
+    .sort(([a], [b]) => a.localeCompare(b));
+  const anyRealKeyConfigured = realProviderKeys.some(([, info]) => info.configured);
 
   return (
     <main className="flex-1 overflow-y-auto p-4 sm:p-6">
@@ -408,8 +415,19 @@ export default function SettingsPanel() {
         )}
         {data.mode.mock && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-            Demo/mock mode is active — settings are kept in memory only and no database file is
-            created. Unset <code className="font-mono">TRIAGE_MOCK</code> for persistent settings.
+            Mock Mode is active (<code className="font-mono">TRIAGE_MOCK=true</code>) — AI triage
+            and drafts are forced to <code className="font-mono">mock / mock</code> and settings
+            stay in memory only. Uncheck <strong>Mock Mode</strong> in the WhatsUpAI Launcher (or
+            unset <code className="font-mono">TRIAGE_MOCK</code>) and restart Preview to run real AI
+            models and persist settings.
+          </div>
+        )}
+        {!data.mode.mock && !anyRealKeyConfigured && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+            No LLM API keys are loaded yet — AI triage falls back to{" "}
+            <code className="font-mono">[MOCK]</code> heuristics. Add a key in{" "}
+            <code className="font-mono">shared.env</code> (via <strong>Edit shared.env</strong> in
+            the launcher) and click <strong>Refresh Models</strong>.
           </div>
         )}
 
@@ -433,11 +451,20 @@ export default function SettingsPanel() {
           </div>
 
           <div className="flex flex-wrap gap-2">
-            {catalogEntries.length === 0 && (
-              <p className="text-xs text-slate-500 italic">
-                No discovery run yet — click Refresh Models to list available models and capability flags.
-              </p>
-            )}
+            {catalogEntries.length === 0 &&
+              realProviderKeys.map(([provider, info]) => (
+                <div
+                  key={provider}
+                  className={`border rounded-full px-3 py-1.5 text-xs font-semibold flex items-center gap-2 ${
+                    info.configured ? STATUS_PILL.configured : STATUS_PILL["missing-key"]
+                  }`}
+                >
+                  <span className="capitalize">{provider}</span>
+                  <span className="font-medium opacity-80">
+                    {info.configured ? "Key loaded" : "Missing Key"}
+                  </span>
+                </div>
+              ))}
             {catalogEntries.map((entry) => (
               <div
                 key={entry.provider}
@@ -453,6 +480,28 @@ export default function SettingsPanel() {
               </div>
             ))}
           </div>
+          {catalogEntries.length === 0 && (
+            <p className="text-xs text-slate-500 italic mt-2.5">
+              Click <strong>Refresh Models</strong> to fetch live model lists and capability flags.
+            </p>
+          )}
+        </section>
+
+        {/* PER-INSTANCE CONTEXT / INSTRUCTIONS */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+          <h2 className="font-bold text-slate-900 mb-1">Instance context &amp; instructions</h2>
+          <p className="text-xs text-slate-500 mb-3">
+            Optional instructions for this WhatsApp number (blank = completely generic, context-driven
+            replies). You can also edit this directly inside any chat&apos;s review drawer and click{" "}
+            <strong>Refresh AI</strong>.
+          </p>
+          <textarea
+            rows={3}
+            value={form.instance_context}
+            onChange={(e) => setForm({ ...form, instance_context: e.target.value })}
+            placeholder="Optional: describe your role, tone, or specific facts to extract (e.g. 'Car export desk — extract vehicle, offer amount, handover date; keep replies concise')."
+            className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
+          />
         </section>
 
         {/* ROLE MODELS */}

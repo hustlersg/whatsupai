@@ -7,6 +7,7 @@ import {
 import { generateStructured, resolveLlmTarget, type LlmProvider } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
 import { sanitizeError } from "@/lib/secrets";
+import { readInstanceSettings } from "@/lib/settings";
 import { loadVisionAttachments } from "@/lib/vision";
 import type { WaMessage } from "@/lib/wa-daemon";
 
@@ -16,15 +17,9 @@ import type { WaMessage } from "@/lib/wa-daemon";
  * [new messages since last update]`, updates `chat_memory` in crm.db, and
  * feeds `formatMemoryForPrompt(memory)` into Stage 2's triage prompt.
  *
- * The LLM schema models `facts` as an ARRAY of `{key, value}` pairs — NOT
- * `z.record(...)`: OpenAI strict mode and Gemini's `responseSchema` reject
- * dynamic-key record schemas. The pairs are converted to a plain
- * `Record<string, string>` at the persistence boundary.
- *
- * Provider resolution uses `resolveLlmTarget("memory")` (settings re-read on
- * every call, so a Settings model switch applies to the very next message);
- * the mock provider and any LLM failure degrade to deterministic heuristics
- * so Stage 2 still receives updated memory.
+ * Domain-agnostic by design: extracts concrete facts, dates, amounts,
+ * commitments, and tone from whatever topic the conversation covers, honoring
+ * optional per-instance operator instructions (`instance_context`).
  */
 
 export const MemoryFactSchema = z.object({
@@ -42,19 +37,21 @@ export const ChatMemoryUpdateSchema = z.object({
 export type ChatMemoryUpdate = z.infer<typeof ChatMemoryUpdateSchema>;
 
 const MEMORY_SYSTEM_PROMPT =
-  `You maintain a rolling per-chat mini-memory for a real-estate WhatsApp ` +
-  `assistant. You are given the chat's CURRENT memory (if any) and the NEW ` +
-  `inbound/outbound messages since the last update.\n\n` +
+  `You maintain a rolling per-chat mini-memory for a WhatsApp conversation. ` +
+  `You are given the chat's CURRENT memory (if any), optional operator ` +
+  `instructions/context for this WhatsApp number, and the conversation messages.\n\n` +
   `Return ONE JSON object with:\n` +
-  `- summary: 1-2 concise sentences describing who this contact is and where ` +
-  `the conversation stands (merge prior context with the new messages).\n` +
-  `- facts: an array of {key, value} pairs — the durable specifics (budget, ` +
-  `preferred unit/bedrooms, property names, viewing time, agency/co-broke ` +
-  `status, contact name). Keep at most 8 pairs; reuse the existing keys when ` +
-  `a value changes. Use empty strings sparingly — omit irrelevant facts.\n` +
-  `- open_commitments: short free-text list of things anyone still owes ` +
-  `(e.g. "send floor plan", "confirm Sat 3pm viewing"). "-" when none.\n` +
-  `- tone: one short label for the contact's tone (direct/warm/formal/` +
+  `- summary: 1-2 concise sentences describing who this contact is, what the ` +
+  `conversation is about, and where things currently stand (merge prior context ` +
+  `with the new messages).\n` +
+  `- facts: an array of {key, value} pairs — concrete specifics mentioned in the ` +
+  `chat (names, dates, deadlines, amounts/prices, items/topics, reference numbers, ` +
+  `locations, preferences, or anything requested in the operator instructions). ` +
+  `Keep at most 10 pairs; reuse existing keys when a value changes. Omit empty or ` +
+  `irrelevant facts.\n` +
+  `- open_commitments: short free-text list of things either side still owes or ` +
+  `promised (e.g. "send updated quote by Friday", "confirm handover date"). "-" when none.\n` +
+  `- tone: one short label for the contact's tone (direct/warm/formal/casual/` +
   `urgent/spammy). "-" when unclear.\n\n` +
   `Never invent facts that are not supported by the messages.`;
 
@@ -95,19 +92,12 @@ function existingFacts(existing: ChatMemoryRow | null): Record<string, string> {
   return out;
 }
 
-const BUDGET_RE = /(?:budget|up to|around|below|under|max|above)\s*([$€£¥]?\s*[\d][\d,.]*\s*[kKmM]?)/;
-const CURRENCY_RE = /([$€£¥])\s?([\d][\d,]*(?:\.\d+)?)\s*([kKmM]?)/;
-const VIEWING_RE = /\b(view|viewing|tour|visit|come by|see the)\b/i;
-const TIME_RE =
-  /\b(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend|weekday|lunch|afternoon|evening|morning)\b(?:\s+(?:at|around|~)?\s*[\d]{1,2}(?::[\d]{2})?\s*(?:am|pm)?)?|\b[\d]{1,2}(?::[\d]{2})?\s*(?:am|pm)\b/i;
-const UNIT_RE = /\bunit\s*#?([\d]+[\w-]*)/i;
-const BEDROOMS_RE = /\b(\d)\s?(?:br|bedroom|bedrooms)\b/i;
-const PROPERTY_RE =
-  /\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)*\s+(?:Residences|Park|Towers|Heights|Bay|Modern|Cove|Ville|Court|Gardens|Green|Walk|One|Homes))\b/;
-const COBROKE_RE = /\b(co-?broke|cobroke|commission|realtor|broker)\b/i;
-const AGENT_RE = /\b(?:agent|from)\s+([A-Z][\w&.-]+(?:\s+[A-Z][\w&.-]+)?)/;
-const URGENT_RE = /\b(urgent|asap|immediately|right away)\b/i;
-const SPAM_RE = /\b(loan|prize|winner|crypto|promotion|subscribe|click here)\b/i;
+const AMOUNT_RE = /(?:[$€£¥]\s?[\d][\d,.]*\s*[kKmM]?|\b(?:SGD|USD|EUR|MYR)\s?[\d][\d,.]*\s*[kKmM]?)/i;
+const DATE_TIME_RE =
+  /\b(?:\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+\d{2,4})?|today|tonight|tomorrow|next\s+(?:week|month)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i;
+const REF_RE = /\b(?:ref|order|invoice|quote|ticket|id)\s*[:#-]?\s*([A-Z0-9-]{3,20})/i;
+const URGENT_RE = /\b(urgent|asap|immediately|right away|deadline)\b/i;
+const SPAM_RE = /\b(loan|prize|winner|crypto|promotion|subscribe|click here|free money)\b/i;
 
 function firstMatch(texts: string[], re: RegExp): string | null {
   for (const text of texts) {
@@ -121,10 +111,10 @@ function firstMatch(texts: string[], re: RegExp): string | null {
 }
 
 /**
- * Deterministic merger used by the mock provider AND as the fallback when a
- * real LLM call fails: preserves existing facts/commitments/tone, extracts
- * simple real-estate cues from the new messages, and refreshes the summary.
- * Never throws, never calls the network.
+ * Domain-agnostic deterministic merger used by the mock provider AND as the
+ * fallback when a real LLM call fails: preserves existing facts/commitments/tone,
+ * extracts generic cues (name, amounts, dates, references), and refreshes the
+ * summary. Never throws, never calls the network.
  */
 export function mockMemoryUpdate(
   existing: ChatMemoryRow | null,
@@ -140,33 +130,17 @@ export function mockMemoryUpdate(
     .find((candidate) => candidate.length > 0);
   if (name && !facts.name) facts.name = name;
 
-  const budget = firstMatch(texts, BUDGET_RE) ?? firstMatch(texts, CURRENCY_RE);
-  if (budget) facts.budget = budget;
-  const bedrooms = firstMatch(texts, BEDROOMS_RE);
-  if (bedrooms) facts.bedrooms = `${bedrooms}BR`;
-  const unit = firstMatch(texts, UNIT_RE);
-  if (unit) facts.unit = unit;
-  const property = firstMatch(texts, PROPERTY_RE);
-  if (property && !facts.property) facts.property = property;
-  const viewingTime = texts.some((text) => VIEWING_RE.test(text))
-    ? firstMatch(texts, TIME_RE)
-    : null;
-  if (viewingTime) facts.viewing_time = viewingTime;
-  if (texts.some((text) => COBROKE_RE.test(text))) facts.co_broke = "mentioned";
-  const agency = firstMatch(texts, AGENT_RE);
-  if (agency && texts.some((text) => COBROKE_RE.test(text) || /\bagent\b/i.test(text))) {
-    facts.agency = agency;
-  }
+  const amount = firstMatch(texts, AMOUNT_RE);
+  if (amount) facts.amount = amount;
+  const dateOrTime = firstMatch(texts, DATE_TIME_RE);
+  if (dateOrTime) facts.date_or_time = dateOrTime;
+  const ref = firstMatch(texts, REF_RE);
+  if (ref) facts.reference = ref;
 
-  const wantsViewing = texts.some((text) => VIEWING_RE.test(text));
   const cueParts: string[] = [];
-  if (facts.property) cueParts.push(`interested in ${facts.property}`);
-  if (facts.bedrooms) cueParts.push(`wants ${facts.bedrooms}`);
-  if (facts.budget) cueParts.push(`budget ${facts.budget}`);
-  if (facts.viewing_time) cueParts.push(`viewing around ${facts.viewing_time}`);
-  else if (wantsViewing) cueParts.push("asked to view the property");
-  if (facts.co_broke) cueParts.push("co-broke agent inquiry");
-  if (facts.unit) cueParts.push(`unit ${facts.unit}`);
+  if (facts.amount) cueParts.push(`amount ${facts.amount}`);
+  if (facts.date_or_time) cueParts.push(`timing ${facts.date_or_time}`);
+  if (facts.reference) cueParts.push(`ref ${facts.reference}`);
 
   const latest = texts[texts.length - 1] ?? "";
   const contact = name ?? facts.name ?? "";
@@ -177,15 +151,15 @@ export function mockMemoryUpdate(
       (latest ? ` — latest: "${latest.slice(0, 80)}${latest.length > 80 ? "…" : ""}"` : "");
   } else if (latest) {
     summary =
-      `${contact ? `${contact}: ` : ""}latest inbound: "${latest.slice(0, 100)}${latest.length > 100 ? "…" : ""}"` +
-      ` (${newMessages.length} new message${newMessages.length === 1 ? "" : "s"})`;
+      `${contact ? `${contact}: ` : ""}latest message: "${latest.slice(0, 100)}${latest.length > 100 ? "…" : ""}"` +
+      ` (${newMessages.length} message${newMessages.length === 1 ? "" : "s"})`;
   } else {
     summary = existing?.summary ?? "";
   }
 
   const spammy = texts.some((text) => SPAM_RE.test(text));
   let tone: string;
-  if (spammy && !wantsViewing) tone = "spammy";
+  if (spammy) tone = "spammy";
   else if (texts.some((text) => URGENT_RE.test(text))) tone = "urgent";
   else tone = existing?.tone?.trim() || "neutral";
 
@@ -247,19 +221,14 @@ function structuredOutputsFor(provider: LlmProvider, model: string): boolean | u
   }
 }
 
-/**
- * Stage 1: update this chat's `chat_memory` from `[existing memory] + [new
- * messages since last_message_ts]` and persist the result. Returns the fresh
- * (or untouched) memory row, or null when the chat has no memory and nothing
- * new to record.
- *
- * Incremental watermark: only messages with text and
- * `timestamp > existing.last_message_ts` are new. Same-second edge case: when
- * nothing is strictly newer, `targetMsg` is still included when it is at or
- * after the watermark and has text — a same-timestamp follow-up must not be
- * silently dropped. When there is nothing new at all and a memory already
- * exists, the existing row is returned WITHOUT any LLM call.
- */
+function readInstanceContextSafe(): string {
+  try {
+    return readInstanceSettings().instance_context.trim();
+  } catch {
+    return "";
+  }
+}
+
 function hasMemoryContent(m: WaMessage | undefined): boolean {
   if (!m) return false;
   if (m.media?.kind === "image" || m.media?.kind === "audio") return true;
@@ -269,38 +238,62 @@ function hasMemoryContent(m: WaMessage | undefined): boolean {
   return true;
 }
 
+export interface UpdateMemoryOptions {
+  /** Force a fresh LLM pass over recent messages even if watermark matches. */
+  force?: boolean;
+  /** Optional per-instance instructions/context override. */
+  instanceContext?: string;
+}
+
 export async function updateChatMemoryStage1(
   chatJid: string,
   messages: WaMessage[],
   targetMsg?: WaMessage,
+  opts?: UpdateMemoryOptions,
 ): Promise<ChatMemoryRow | null> {
   if (process.env.TRIAGE_MOCK === "true") return null; // mock mode never opens crm.db
 
   const existing = getChatMemory(chatJid);
   const watermark = existing?.last_message_ts ?? 0;
 
-  let newMessages = messages.filter((m) => hasMemoryContent(m) && m.timestamp > watermark);
-  if (newMessages.length === 0) {
-    const targetUsable =
-      hasMemoryContent(targetMsg) &&
-      (!existing || (targetMsg?.timestamp ?? 0) >= watermark);
-    if (targetUsable) {
+  let newMessages: WaMessage[];
+  if (opts?.force) {
+    newMessages = messages.filter(hasMemoryContent).slice(-20);
+    if (newMessages.length === 0 && hasMemoryContent(targetMsg)) {
       newMessages = [targetMsg as WaMessage];
-    } else if (existing) {
-      return existing; // nothing new — no LLM call
-    } else {
-      return null; // no memory yet AND nothing new
+    }
+    if (newMessages.length === 0) return existing;
+  } else {
+    newMessages = messages.filter((m) => hasMemoryContent(m) && m.timestamp > watermark);
+    if (newMessages.length === 0) {
+      const targetUsable =
+        hasMemoryContent(targetMsg) &&
+        (!existing || (targetMsg?.timestamp ?? 0) >= watermark);
+      if (targetUsable) {
+        newMessages = [targetMsg as WaMessage];
+      } else if (existing) {
+        return existing; // nothing new — no LLM call
+      } else {
+        return null; // no memory yet AND nothing new
+      }
     }
   }
+
+  const instanceContext =
+    opts?.instanceContext !== undefined ? opts.instanceContext.trim() : readInstanceContextSafe();
 
   let update: { summary: string; facts: Record<string, string>; open_commitments: string; tone: string };
   const target = resolveLlmTarget("memory");
   if (target.provider === "mock") {
     update = mockMemoryUpdate(existing, newMessages);
   } else {
+    const contextSection = instanceContext
+      ? `Operator instructions / context for this WhatsApp number:\n${instanceContext}\n\n`
+      : "";
     const userPrompt =
+      `${contextSection}` +
       `Current chat memory:\n${serializeExistingMemory(existing)}\n\n` +
-      `New messages (earliest first):\n${serializeMessages(newMessages)}`;
+      `${opts?.force ? "Recent messages" : "New messages"} (earliest first):\n${serializeMessages(newMessages)}`;
     try {
       const images = await loadVisionAttachments(
         chatJid,

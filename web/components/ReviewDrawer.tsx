@@ -8,14 +8,29 @@ interface Props {
   thread: ThreadMessage[];
   threadLoading: boolean;
   memory: ChatMemorySummary | null;
+  instanceContext: string;
   /** Called after a successful PUT /api/memory with the persisted memory. */
   onMemorySaved: (memory: ChatMemorySummary) => void | Promise<void>;
+  /** Called after POST /api/triage/regenerate updates memory, card, and context. */
+  onRegenerated: (
+    card: DashboardCard,
+    memory: ChatMemorySummary | null,
+    instanceContext: string,
+  ) => void | Promise<void>;
   error: string | null;
   onClose: () => void;
   onApprove: (draftText: string) => void | Promise<void>;
   onDismiss: () => void | Promise<void>;
   onHandle: () => void | Promise<void>;
 }
+
+type DrawerDensity = "comfortable" | "compact";
+
+const FONT_SIZE_KEY = "whatsupai.drawer.fontSize";
+const DENSITY_KEY = "whatsupai.drawer.density";
+const MIN_FONT_SIZE = 11;
+const MAX_FONT_SIZE = 20;
+const DEFAULT_FONT_SIZE = 13;
 
 /** Footer pill labels for cards whose actions are no longer available. */
 const STATUS_PILLS: Record<string, { label: string; className: string }> = {
@@ -25,7 +40,10 @@ const STATUS_PILLS: Record<string, { label: string; className: string }> = {
   closed: { label: "Handled", className: "bg-emerald-100 text-emerald-800" },
 };
 
-function entityPills(entities: Record<string, unknown> | null | undefined) {
+function entityPills(
+  entities: Record<string, unknown> | null | undefined,
+  fontSize: number,
+) {
   if (!entities || typeof entities !== "object") return null;
   const entries = Object.entries(entities).filter(
     ([, v]) => v !== null && v !== undefined && v !== "",
@@ -36,6 +54,7 @@ function entityPills(entities: Record<string, unknown> | null | undefined) {
       {entries.map(([key, value]) => (
         <span
           key={key}
+          style={{ fontSize: `${Math.max(10, fontSize - 1)}px` }}
           className="bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-medium"
         >
           {key}: {String(value)}
@@ -50,7 +69,9 @@ export default function ReviewDrawer({
   thread,
   threadLoading,
   memory,
+  instanceContext,
   onMemorySaved,
+  onRegenerated,
   error,
   onClose,
   onApprove,
@@ -60,14 +81,47 @@ export default function ReviewDrawer({
   const [draft, setDraft] = useState(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
   const [busy, setBusy] = useState(false);
 
+  // ---- Drawer typography & density preferences ----
+  const [fontSize, setFontSize] = useState<number>(DEFAULT_FONT_SIZE);
+  const [density, setDensity] = useState<DrawerDensity>("comfortable");
+
+  useEffect(() => {
+    try {
+      const savedSize = Number.parseInt(window.localStorage.getItem(FONT_SIZE_KEY) ?? "", 10);
+      if (Number.isInteger(savedSize) && savedSize >= MIN_FONT_SIZE && savedSize <= MAX_FONT_SIZE) {
+        setFontSize(savedSize);
+      }
+      const savedDensity = window.localStorage.getItem(DENSITY_KEY);
+      if (savedDensity === "comfortable" || savedDensity === "compact") {
+        setDensity(savedDensity);
+      }
+    } catch {
+      // Ignore storage errors in restricted contexts.
+    }
+  }, []);
+
+  const updateFontSize = (delta: number) => {
+    setFontSize((prev) => {
+      const next = Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, prev + delta));
+      try {
+        window.localStorage.setItem(FONT_SIZE_KEY, String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const updateDensity = (next: DrawerDensity) => {
+    setDensity(next);
+    try {
+      window.localStorage.setItem(DENSITY_KEY, next);
+    } catch {}
+  };
+
   useEffect(() => {
     setDraft(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
     setBusy(false);
   }, [card]);
 
-  // Await the callback so `busy` only clears when the action truly finished
-  // (success or failure) — a send failure keeps the drawer open with the
-  // buttons re-enabled and the error shown.
   const run = async (fn: () => void | Promise<void>) => {
     if (busy) return;
     setBusy(true);
@@ -86,6 +140,21 @@ export default function ReviewDrawer({
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
   );
 
+  // ---- Per-instance context + Refresh AI ----
+  const [ctxDraft, setCtxDraft] = useState(instanceContext);
+  const [regenBusy, setRegenBusy] = useState(false);
+  const [regenError, setRegenError] = useState<string | null>(null);
+  const [regenFlash, setRegenFlash] = useState(false);
+
+  useEffect(() => {
+    setCtxDraft(instanceContext);
+  }, [instanceContext]);
+
+  useEffect(() => {
+    setRegenError(null);
+    setRegenFlash(false);
+  }, [card.conversationId]);
+
   // ---- Per-chat mini-memory (Stage 1) view + edit ----
   const [memoryEditing, setMemoryEditing] = useState(false);
   const [memoryBusy, setMemoryBusy] = useState(false);
@@ -99,8 +168,6 @@ export default function ReviewDrawer({
   const dash = (value: string | undefined): string =>
     value && value.trim() && value.trim() !== "-" ? value.trim() : "";
 
-  // Re-sync the edit form whenever the memory snapshot changes (drawer open,
-  // thread fetch, or a successful save).
   useEffect(() => {
     setMemSummary(memory?.summary ?? "");
     setMemCommitments(dash(memory?.open_commitments));
@@ -112,7 +179,6 @@ export default function ReviewDrawer({
     setMemoryError(null);
   }, [memory]);
 
-  // A different card always clears the saved flash and edit mode.
   useEffect(() => {
     setMemorySavedFlash(false);
     setMemoryEditing(false);
@@ -139,39 +205,45 @@ export default function ReviewDrawer({
     );
   };
 
+  const persistMemoryEdits = async (): Promise<ChatMemorySummary | null> => {
+    const facts: Record<string, string> = {};
+    for (const row of memFacts) {
+      const key = row.key.trim();
+      if (!key) continue;
+      facts[key] = row.value.trim();
+    }
+    const res = await fetch("/api/memory", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: card.conversationId,
+        summary: memSummary,
+        facts,
+        open_commitments: memCommitments,
+        tone: memTone,
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      memory?: ChatMemorySummary;
+      message?: string;
+    };
+    if (!res.ok || !body.memory) {
+      throw new Error(body.message ?? `Memory save failed (${res.status})`);
+    }
+    return body.memory;
+  };
+
   const saveMemory = async (): Promise<void> => {
     if (memoryBusy) return;
     setMemoryBusy(true);
     setMemoryError(null);
     try {
-      const facts: Record<string, string> = {};
-      for (const row of memFacts) {
-        const key = row.key.trim();
-        if (!key) continue;
-        facts[key] = row.value.trim();
-      }
-      const res = await fetch("/api/memory", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          conversationId: card.conversationId,
-          summary: memSummary,
-          facts,
-          open_commitments: memCommitments,
-          tone: memTone,
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as {
-        memory?: ChatMemorySummary;
-        message?: string;
-      };
-      if (!res.ok || !body.memory) {
-        throw new Error(body.message ?? `Memory save failed (${res.status})`);
-      }
+      const saved = await persistMemoryEdits();
+      if (!saved) return;
       setMemoryEditing(false);
       setMemorySavedFlash(true);
       window.setTimeout(() => setMemorySavedFlash(false), 2500);
-      await onMemorySaved(body.memory);
+      await onMemorySaved(saved);
     } catch (e) {
       setMemoryError(e instanceof Error ? e.message : "Memory save failed");
     } finally {
@@ -179,19 +251,79 @@ export default function ReviewDrawer({
     }
   };
 
+  const refreshAi = async (): Promise<void> => {
+    if (regenBusy) return;
+    setRegenBusy(true);
+    setRegenError(null);
+    setRegenFlash(false);
+    try {
+      if (memoryEditing) {
+        const saved = await persistMemoryEdits();
+        if (saved) {
+          setMemoryEditing(false);
+          await onMemorySaved(saved);
+        }
+      }
+      const res = await fetch("/api/triage/regenerate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          conversationId: card.conversationId,
+          triageId: card.triageId,
+          instanceContext: ctxDraft,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        card?: DashboardCard;
+        memory?: ChatMemorySummary | null;
+        instanceContext?: string;
+        message?: string;
+      };
+      if (!res.ok || !body.ok || !body.card) {
+        throw new Error(body.message ?? `Refresh AI failed (${res.status})`);
+      }
+      setRegenFlash(true);
+      window.setTimeout(() => setRegenFlash(false), 2500);
+      await onRegenerated(
+        body.card,
+        body.memory ?? null,
+        typeof body.instanceContext === "string" ? body.instanceContext : ctxDraft,
+      );
+    } catch (e) {
+      setRegenError(e instanceof Error ? e.message : "Refresh AI failed");
+    } finally {
+      setRegenBusy(false);
+    }
+  };
+
+  const compact = density === "compact";
+  const bodySpacing = compact ? "p-3.5 space-y-3" : "p-6 space-y-5";
+  const cardPad = compact ? "p-2.5 space-y-1.5" : "p-4 space-y-2.5";
+  const threadPad = compact ? "p-2 space-y-1" : "p-3.5 space-y-2";
+  const bubblePad = compact ? "p-1.5 leading-snug" : "p-2.5 leading-relaxed";
+  const labelSize = `${Math.max(10, fontSize - 1)}px`;
+  const metaSize = `${Math.max(10, fontSize - 2)}px`;
+  const bodyTextStyle = { fontSize: `${fontSize}px` };
+  const isMockCard = Boolean(
+    card.entities && typeof card.entities === "object" && card.entities.mock === true,
+  );
+
   return (
     <>
       <div
         onClick={onClose}
         className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-40 transition-opacity"
       />
-      <aside className="fixed right-0 top-0 bottom-0 w-full sm:w-[580px] bg-white shadow-2xl z-50 flex flex-col border-l border-slate-200">
-        {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50 flex-shrink-0">
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="font-bold text-base text-slate-900">{card.displayName ?? "Unknown"}</h3>
-              {card.senderRole && (
+      <aside className="fixed right-0 top-0 bottom-0 w-full sm:w-[780px] max-w-[95vw] bg-white shadow-2xl z-50 flex flex-col border-l border-slate-200">
+        {/* Header + Typography / Density Toolbar */}
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50 flex-shrink-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-bold text-base text-slate-900 truncate">
+                {card.displayName ?? "Unknown"}
+              </h3>
+              {card.senderRole && card.senderRole !== "unknown" && (
                 <span className="bg-blue-50 text-blue-700 text-xs font-semibold px-2.5 py-0.5 rounded-full border border-blue-200">
                   {card.senderRole}
                 </span>
@@ -207,38 +339,102 @@ export default function ReviewDrawer({
               {card.refTag ? ` • Ref: #${card.refTag.replace(/^#/, "")}` : ""}
             </p>
           </div>
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-slate-200 rounded-lg text-slate-500 transition"
-            aria-label="Close"
-          >
-            ✕
-          </button>
+
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {/* Font size adjuster */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden text-xs"
+              title="Adjust panel text size"
+            >
+              <button
+                type="button"
+                onClick={() => updateFontSize(-1)}
+                disabled={fontSize <= MIN_FONT_SIZE}
+                aria-label="Decrease font size"
+                className="px-2 py-1 font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 transition"
+              >
+                −
+              </button>
+              <span className="px-2 py-1 font-mono text-[11px] text-slate-700 border-x border-slate-200 min-w-[42px] text-center">
+                {fontSize}px
+              </span>
+              <button
+                type="button"
+                onClick={() => updateFontSize(1)}
+                disabled={fontSize >= MAX_FONT_SIZE}
+                aria-label="Increase font size"
+                className="px-2 py-1 font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 transition"
+              >
+                +
+              </button>
+            </div>
+
+            {/* Density toggle */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-semibold"
+              role="group"
+              aria-label="Panel density"
+            >
+              <button
+                type="button"
+                onClick={() => updateDensity("comfortable")}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  density === "comfortable"
+                    ? "bg-emerald-600 text-white shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Comfortable
+              </button>
+              <button
+                type="button"
+                onClick={() => updateDensity("compact")}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  density === "compact"
+                    ? "bg-emerald-600 text-white shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Compact
+              </button>
+            </div>
+
+            <button
+              onClick={onClose}
+              className="p-2 hover:bg-slate-200 rounded-lg text-slate-500 transition"
+              aria-label="Close"
+            >
+              ✕
+            </button>
+          </div>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 text-sm">
+        <div className={`flex-1 overflow-y-auto ${bodySpacing}`} style={bodyTextStyle}>
           {error && (
-            <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl p-3">
+            <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-3">
               {error}
             </div>
           )}
 
           {/* Chat history */}
           <section>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-2">
+            <span
+              style={{ fontSize: labelSize }}
+              className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-1.5"
+            >
               WhatsApp Message History
             </span>
-            <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 space-y-2">
+            <div className={`bg-emerald-50/70 border border-emerald-200 rounded-xl ${threadPad}`}>
               {threadLoading ? (
-                <p className="text-xs text-slate-500">Loading thread…</p>
+                <p className="text-slate-500">Loading thread…</p>
               ) : thread.length === 0 ? (
-                <p className="text-xs text-slate-500 italic">No messages recorded.</p>
+                <p className="text-slate-500 italic">No messages recorded.</p>
               ) : (
                 thread.map((m, i) => (
                   <div
                     key={i}
-                    className={`max-w-[85%] p-2.5 rounded-lg text-xs leading-relaxed border ${
+                    className={`max-w-[85%] rounded-lg border ${bubblePad} ${
                       m.direction === "inbound"
                         ? "bg-white border-emerald-100 text-slate-800"
                         : "bg-emerald-600 border-emerald-600 text-white ml-auto"
@@ -260,7 +456,8 @@ export default function ReviewDrawer({
                     )}
                     {m.media?.kind === "image" && !m.media.previewUrl && (
                       <p
-                        className={`text-[11px] italic mb-1 ${
+                        style={{ fontSize: metaSize }}
+                        className={`italic mb-1 ${
                           m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
                         }`}
                       >
@@ -277,7 +474,8 @@ export default function ReviewDrawer({
                     )}
                     {m.media?.kind === "audio" && !m.media.previewUrl && (
                       <p
-                        className={`text-[11px] italic mb-1 ${
+                        style={{ fontSize: metaSize }}
+                        className={`italic mb-1 ${
                           m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
                         }`}
                       >
@@ -286,7 +484,8 @@ export default function ReviewDrawer({
                     )}
                     <p className="whitespace-pre-wrap">{m.content}</p>
                     <p
-                      className={`text-[10px] mt-1 ${
+                      style={{ fontSize: metaSize }}
+                      className={`mt-1 ${
                         m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
                       }`}
                     >
@@ -299,30 +498,87 @@ export default function ReviewDrawer({
             </div>
           </section>
 
+          {/* Instance Context / Instructions + Refresh AI */}
+          <section>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="drawer-instance-context"
+                  style={{ fontSize: labelSize }}
+                  className="font-bold uppercase tracking-wider text-slate-500"
+                >
+                  Instance Context &amp; Instructions
+                </label>
+                {regenFlash && (
+                  <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                    Refreshed.
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={regenBusy}
+                onClick={() => void refreshAi()}
+                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition"
+                style={{ fontSize: labelSize }}
+              >
+                {regenBusy ? "Regenerating…" : "Refresh AI"}
+              </button>
+            </div>
+            <div className={`bg-slate-50 border border-slate-200 rounded-xl ${cardPad}`}>
+              <textarea
+                id="drawer-instance-context"
+                rows={compact ? 2 : 3}
+                value={ctxDraft}
+                onChange={(e) => setCtxDraft(e.target.value)}
+                style={bodyTextStyle}
+                placeholder="Optional instructions for this WhatsApp number (e.g. tone, business context, or specific facts/dates/amounts to extract). Leave blank for generic context-driven replies."
+                className={`w-full bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                  compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
+                }`}
+              />
+              {regenError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2">
+                  {regenError}
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Per-chat mini-memory (Stage 1) */}
           <section>
-            <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center justify-between mb-1.5">
               <div className="flex items-center gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                <span
+                  style={{ fontSize: labelSize }}
+                  className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"
+                >
                   Per-Chat Mini-Memory
                 </span>
                 {memorySavedFlash && (
-                  <span className="text-[11px] font-bold text-emerald-700">Saved.</span>
+                  <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                    Saved.
+                  </span>
                 )}
               </div>
               <button
                 type="button"
                 onClick={() => (memoryEditing ? cancelMemoryEdit() : setMemoryEditing(true))}
-                className="text-[11px] font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition"
+                style={{ fontSize: metaSize }}
+                className="font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition"
               >
                 {memoryEditing ? "Cancel Edit" : "Edit Notes"}
               </button>
             </div>
-            <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-4 space-y-2.5 text-xs">
+            <div className={`bg-indigo-50/60 border border-indigo-200 rounded-xl ${cardPad}`}>
               {memoryEditing ? (
-                <div className="space-y-3">
+                <div className={compact ? "space-y-2" : "space-y-3"}>
                   <div>
-                    <label htmlFor="memory-summary" className="text-slate-400 text-[11px] block font-semibold">
+                    <label
+                      htmlFor="memory-summary"
+                      style={{ fontSize: metaSize }}
+                      className="text-slate-400 block font-semibold"
+                    >
                       Summary
                     </label>
                     <textarea
@@ -330,23 +586,33 @@ export default function ReviewDrawer({
                       rows={2}
                       value={memSummary}
                       onChange={(e) => setMemSummary(e.target.value)}
-                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      style={bodyTextStyle}
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                     />
                   </div>
                   <div>
-                    <label htmlFor="memory-tone" className="text-slate-400 text-[11px] block font-semibold">
+                    <label
+                      htmlFor="memory-tone"
+                      style={{ fontSize: metaSize }}
+                      className="text-slate-400 block font-semibold"
+                    >
                       Tone
                     </label>
                     <input
                       id="memory-tone"
                       value={memTone}
                       onChange={(e) => setMemTone(e.target.value)}
+                      style={bodyTextStyle}
                       placeholder="direct / warm / urgent…"
-                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                     />
                   </div>
                   <div>
-                    <label htmlFor="memory-commitments" className="text-slate-400 text-[11px] block font-semibold">
+                    <label
+                      htmlFor="memory-commitments"
+                      style={{ fontSize: metaSize }}
+                      className="text-slate-400 block font-semibold"
+                    >
                       Open Commitments
                     </label>
                     <textarea
@@ -354,12 +620,18 @@ export default function ReviewDrawer({
                       rows={2}
                       value={memCommitments}
                       onChange={(e) => setMemCommitments(e.target.value)}
-                      placeholder="e.g. send floor plan; confirm Sat 3pm viewing"
-                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      style={bodyTextStyle}
+                      placeholder="e.g. send updated quote by Friday; confirm handover date"
+                      className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                     />
                   </div>
                   <div>
-                    <span className="text-slate-400 text-[11px] block font-semibold">Facts (key: value)</span>
+                    <span
+                      style={{ fontSize: metaSize }}
+                      className="text-slate-400 block font-semibold"
+                    >
+                      Facts (key: value)
+                    </span>
                     <div className="mt-1 space-y-1.5">
                       {memFacts.map((row, i) => (
                         <div key={i} className="flex items-center gap-1.5">
@@ -370,8 +642,9 @@ export default function ReviewDrawer({
                                 rows.map((r, j) => (j === i ? { ...r, key: e.target.value } : r)),
                               )
                             }
+                            style={bodyTextStyle}
                             placeholder="key"
-                            className="w-1/3 bg-white border border-slate-300 rounded-lg p-1.5 text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            className="w-1/3 bg-white border border-slate-300 rounded-lg p-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                           />
                           <input
                             value={row.value}
@@ -380,8 +653,9 @@ export default function ReviewDrawer({
                                 rows.map((r, j) => (j === i ? { ...r, value: e.target.value } : r)),
                               )
                             }
+                            style={bodyTextStyle}
                             placeholder="value"
-                            className="flex-1 bg-white border border-slate-300 rounded-lg p-1.5 text-[11px] text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            className="flex-1 bg-white border border-slate-300 rounded-lg p-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                           />
                           <button
                             type="button"
@@ -396,7 +670,8 @@ export default function ReviewDrawer({
                       <button
                         type="button"
                         onClick={() => setMemFacts((rows) => [...rows, { key: "", value: "" }])}
-                        className="text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
+                        style={{ fontSize: metaSize }}
+                        className="font-semibold text-indigo-700 hover:text-indigo-900"
                       >
                         + Add Fact
                       </button>
@@ -412,7 +687,8 @@ export default function ReviewDrawer({
                       type="button"
                       disabled={memoryBusy}
                       onClick={() => void saveMemory()}
-                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold transition disabled:opacity-50"
+                      style={{ fontSize: metaSize }}
+                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold transition disabled:opacity-50"
                     >
                       {memoryBusy ? "Saving…" : "Save Memory"}
                     </button>
@@ -420,7 +696,8 @@ export default function ReviewDrawer({
                       type="button"
                       disabled={memoryBusy}
                       onClick={cancelMemoryEdit}
-                      className="px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-slate-600 rounded-lg text-[11px] font-semibold transition disabled:opacity-50"
+                      style={{ fontSize: metaSize }}
+                      className="px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-slate-600 rounded-lg font-semibold transition disabled:opacity-50"
                     >
                       Discard
                     </button>
@@ -429,20 +706,25 @@ export default function ReviewDrawer({
               ) : memoryEmpty ? (
                 <p className="text-slate-500 italic">No memory notes yet.</p>
               ) : (
-                <div className="space-y-2">
+                <div className={compact ? "space-y-1.5" : "space-y-2"}>
                   {memory?.summary?.trim() && (
                     <div>
-                      <span className="text-slate-400 text-[11px] block">Summary:</span>
+                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                        Summary:
+                      </span>
                       <p className="font-medium text-slate-800 mt-0.5">{memory.summary}</p>
                     </div>
                   )}
                   {memoryFactEntries.length > 0 && (
                     <div>
-                      <span className="text-slate-400 text-[11px] block">Facts:</span>
+                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                        Facts:
+                      </span>
                       <div className="flex flex-wrap gap-1.5 mt-1">
                         {memoryFactEntries.map(([key, value]) => (
                           <span
                             key={key}
+                            style={{ fontSize: Math.max(10, fontSize - 1) }}
                             className="bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium"
                           >
                             {key}: {String(value)}
@@ -453,14 +735,21 @@ export default function ReviewDrawer({
                   )}
                   {memory?.open_commitments?.trim() && (
                     <div>
-                      <span className="text-slate-400 text-[11px] block">Open commitments:</span>
+                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                        Open commitments:
+                      </span>
                       <p className="font-medium text-slate-800 mt-0.5">{memory.open_commitments}</p>
                     </div>
                   )}
                   {memory?.tone?.trim() && (
                     <div>
-                      <span className="text-slate-400 text-[11px] block">Tone:</span>
-                      <span className="inline-block bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium mt-0.5">
+                      <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                        Tone:
+                      </span>
+                      <span
+                        style={{ fontSize: Math.max(10, fontSize - 1) }}
+                        className="inline-block bg-white border border-indigo-200 text-slate-800 px-2 py-0.5 rounded-md font-medium mt-0.5"
+                      >
                         {memory.tone}
                       </span>
                     </div>
@@ -472,27 +761,44 @@ export default function ReviewDrawer({
 
           {/* Structured triage */}
           <section>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-2">
+            <span
+              style={{ fontSize: labelSize }}
+              className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-1.5"
+            >
               Structured AI Triage Extraction
             </span>
-            <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 space-y-3 text-xs">
+            <div className={`bg-slate-50 rounded-xl border border-slate-200 ${cardPad}`}>
+              {isMockCard && (
+                <div
+                  style={{ fontSize: metaSize }}
+                  className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2.5 py-1.5"
+                >
+                  Generated with mock fallback — add an API key in{" "}
+                  <code className="font-mono">shared.env</code> (and uncheck Mock Mode in the
+                  launcher), then click <strong>Refresh AI</strong> above.
+                </div>
+              )}
               <div>
-                <span className="text-slate-400 text-[11px] block">
-                  Extracted Entities {card.category ? `(category: ${card.category})` : ""}:
+                <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                  Extracted Details {card.category ? `(category: ${card.category})` : ""}:
                 </span>
-                {entityPills(card.entities) ?? (
+                {entityPills(card.entities, fontSize) ?? (
                   <p className="text-slate-500 italic mt-1">None extracted.</p>
                 )}
               </div>
               {card.summary && (
                 <div>
-                  <span className="text-slate-400 text-[11px] block">Summary:</span>
+                  <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                    Summary:
+                  </span>
                   <p className="font-medium text-slate-800 mt-0.5">{card.summary}</p>
                 </div>
               )}
               {card.recommendedAction && (
                 <div>
-                  <span className="text-slate-400 text-[11px] block">Recommended Action:</span>
+                  <span style={{ fontSize: metaSize }} className="text-slate-400 block">
+                    Recommended Action:
+                  </span>
                   <p className="font-semibold text-slate-800 mt-0.5">{card.recommendedAction}</p>
                 </div>
               )}
@@ -500,10 +806,11 @@ export default function ReviewDrawer({
           </section>
 
           {/* Draft */}
-          <section className="space-y-2">
+          <section className={compact ? "space-y-1.5" : "space-y-2"}>
             <label
               htmlFor="drawer-draft"
-              className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
+              style={{ fontSize: labelSize }}
+              className="font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
             >
               Suggested WhatsApp Draft Reply (editable)
             </label>
@@ -517,7 +824,8 @@ export default function ReviewDrawer({
                       type="button"
                       title={opt.text || "(no reply — dismiss)"}
                       onClick={() => setDraft(opt.text)}
-                      className={`flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border text-xs font-semibold transition ${
+                      style={{ fontSize: Math.max(11, fontSize - 1) }}
+                      className={`flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border font-semibold transition ${
                         selected
                           ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
                           : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400 hover:text-emerald-700"
@@ -525,7 +833,7 @@ export default function ReviewDrawer({
                     >
                       <span>{opt.label}</span>
                       <span
-                        className={`max-w-[200px] truncate font-normal ${
+                        className={`max-w-[240px] truncate font-normal ${
                           selected ? "text-emerald-100" : "text-slate-400"
                         }`}
                       >
@@ -538,10 +846,13 @@ export default function ReviewDrawer({
             )}
             <textarea
               id="drawer-draft"
-              rows={4}
+              rows={compact ? 3 : 4}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium leading-relaxed shadow-sm"
+              style={bodyTextStyle}
+              className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                compact ? "p-2 leading-snug" : "p-3 leading-relaxed"
+              }`}
             />
           </section>
         </div>

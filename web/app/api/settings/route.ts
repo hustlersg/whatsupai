@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ASR_PROVIDERS, isAsrProvider, resolveAsrTarget } from "@/lib/asr";
 import { verifySameOrigin } from "@/lib/csrf";
+import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
@@ -46,6 +47,7 @@ const settingsPatchSchema = z
     draft_model: z.string().max(200),
     asr_provider: asrProviderOrAuto,
     asr_model: z.string().max(200),
+    instance_context: z.string().max(4000),
     retention_days: z.number().int().min(0).max(3650),
     images_enabled: z.boolean(),
     voice_enabled: z.boolean(),
@@ -89,6 +91,7 @@ function badRequest(message: string): NextResponse {
 }
 
 export async function GET(): Promise<NextResponse> {
+  reloadInstanceAndSharedEnv();
   const settings = readInstanceSettings();
   const providers = Object.fromEntries(
     LLM_PROVIDERS.map((provider) => [
@@ -122,6 +125,7 @@ export async function GET(): Promise<NextResponse> {
 async function saveSettings(request: Request): Promise<NextResponse> {
   const csrfError = verifySameOrigin(request);
   if (csrfError) return csrfError;
+  reloadInstanceAndSharedEnv();
 
   let raw: unknown;
   try {

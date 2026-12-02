@@ -5,10 +5,10 @@ import fs from "node:fs";
  * preview or CLI). Matches `backend/whatsapp/index.js` precedence:
  *   real process.env > INSTANCE_ENV > SHARED_ENV
  *
- * `override: false` semantics: an already-set `process.env[key]` is never
- * overwritten, so loading `INSTANCE_ENV` first and `SHARED_ENV` second lets
- * per-instance overrides win over shared secrets while `systemd`
- * `EnvironmentFile` values always win over both.
+ * Tracks keys present in `process.env` at boot (`bootEnvKeys`) so `systemd`
+ * `EnvironmentFile` and explicit shell overrides are never clobbered, while
+ * `reloadInstanceAndSharedEnv()` can hot-reload edits made to `shared.env` or
+ * `instance.env` (e.g. adding an API key in the macOS `.app` preview).
  */
 function parseEnvLine(rawLine: string): [string, string] | null {
   const trimmed = rawLine.trim();
@@ -41,26 +41,83 @@ function parseEnvLine(rawLine: string): [string, string] | null {
   return [key, value];
 }
 
-function loadOneEnvFile(filePath: string | undefined): void {
+function readEnvFile(filePath: string | undefined): Record<string, string> {
   const target = filePath?.trim();
-  if (!target || !fs.existsSync(target)) return;
+  if (!target || !fs.existsSync(target)) return {};
   let content: string;
   try {
     content = fs.readFileSync(target, "utf8");
   } catch {
-    return;
+    return {};
   }
+  const out: Record<string, string> = {};
   for (const line of content.split(/\r?\n/)) {
     const parsed = parseEnvLine(line);
     if (!parsed) continue;
-    const [key, value] = parsed;
-    if (process.env[key] === undefined) {
-      process.env[key] = value;
+    out[parsed[0]] = parsed[1];
+  }
+  return out;
+}
+
+interface EnvLoaderState {
+  initialized: boolean;
+  bootEnvKeys: Set<string>;
+  fileManagedKeys: Set<string>;
+}
+
+const ENV_LOADER_KEY = Symbol.for("whatsupai.envLoaderState");
+
+function loaderState(): EnvLoaderState {
+  const g = globalThis as unknown as Record<symbol, EnvLoaderState | undefined>;
+  let state = g[ENV_LOADER_KEY];
+  if (!state) {
+    state = {
+      initialized: false,
+      bootEnvKeys: new Set<string>(),
+      fileManagedKeys: new Set<string>(),
+    };
+    g[ENV_LOADER_KEY] = state;
+  }
+  return state;
+}
+
+function applyEnvFiles(allowReload: boolean): void {
+  const state = loaderState();
+  if (!state.initialized) {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && v.trim() !== "") {
+        state.bootEnvKeys.add(k);
+      }
     }
+    state.initialized = true;
+  } else if (!allowReload) {
+    return;
+  }
+
+  // SHARED_ENV first, then INSTANCE_ENV overrides it; bootEnvKeys always win.
+  const merged: Record<string, string> = {
+    ...readEnvFile(process.env.SHARED_ENV),
+    ...readEnvFile(process.env.INSTANCE_ENV),
+  };
+
+  for (const key of state.fileManagedKeys) {
+    if (!state.bootEnvKeys.has(key) && !(key in merged)) {
+      delete process.env[key];
+    }
+  }
+  state.fileManagedKeys.clear();
+
+  for (const [key, value] of Object.entries(merged)) {
+    if (state.bootEnvKeys.has(key)) continue;
+    process.env[key] = value;
+    state.fileManagedKeys.add(key);
   }
 }
 
 export function loadInstanceAndSharedEnv(): void {
-  loadOneEnvFile(process.env.INSTANCE_ENV);
-  loadOneEnvFile(process.env.SHARED_ENV);
+  applyEnvFiles(false);
+}
+
+export function reloadInstanceAndSharedEnv(): void {
+  applyEnvFiles(true);
 }

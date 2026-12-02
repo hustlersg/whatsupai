@@ -579,6 +579,116 @@ export function recordInboundTriageAtomic(input: InsertTriageInput): boolean {
 }
 
 /**
+ * Persist a regenerated triage result (triggered manually from the drawer after
+ * updating instance context, memory notes, or API keys). Updates an existing
+ * row for `targetTriageId` or `message_id` in place (respecting the UNIQUE
+ * `message_id` constraint) or inserts a fresh `pending_approval` row, and
+ * returns the persisted `TriageRow`.
+ */
+export function upsertRegeneratedTriageAtomic(
+  input: InsertTriageInput & { targetTriageId?: string },
+): TriageRow {
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction((): TriageRow => {
+    database
+      .prepare(
+        `insert or ignore into contacts
+           (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now);
+    database
+      .prepare(
+        `insert or ignore into conversations
+           (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, input.created_at, now);
+
+    const existingByMsg = database
+      .prepare("select id from triage_records where message_id = ?")
+      .get(input.message_id) as { id: string } | undefined;
+    const existingByTarget = input.targetTriageId
+      ? (database
+          .prepare("select id from triage_records where id = ? and conversation_id = ?")
+          .get(input.targetTriageId, input.conversation_id) as { id: string } | undefined)
+      : undefined;
+
+    const activeId = existingByMsg?.id ?? existingByTarget?.id ?? input.id;
+
+    database
+      .prepare(
+        `update triage_records set status = 'superseded'
+         where conversation_id = ? and status = 'pending_approval' and id != ?`,
+      )
+      .run(input.conversation_id, activeId);
+
+    if (existingByMsg || existingByTarget) {
+      database
+        .prepare(
+          `update triage_records
+           set category = ?,
+               urgency_score = ?,
+               extracted_entities_json = ?,
+               summary = ?,
+               recommended_action = ?,
+               draft_reply = ?,
+               draft_options_json = ?,
+               raw_message = ?,
+               status = 'pending_approval'
+           where id = ?`,
+        )
+        .run(
+          input.category,
+          input.urgency_score,
+          JSON.stringify(input.extracted_entities ?? {}),
+          input.summary,
+          input.recommended_action ?? null,
+          input.draft_reply ?? null,
+          JSON.stringify(input.draft_options ?? []),
+          input.raw_message ?? null,
+          activeId,
+        );
+    } else {
+      database
+        .prepare(
+          `insert into triage_records
+             (id, message_id, conversation_id, category, urgency_score,
+              extracted_entities_json, summary, recommended_action, draft_reply,
+              draft_options_json, raw_message, status, created_at)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)`,
+        )
+        .run(
+          activeId,
+          input.message_id,
+          input.conversation_id,
+          input.category,
+          input.urgency_score,
+          JSON.stringify(input.extracted_entities ?? {}),
+          input.summary,
+          input.recommended_action ?? null,
+          input.draft_reply ?? null,
+          JSON.stringify(input.draft_options ?? []),
+          input.raw_message ?? null,
+          input.created_at,
+        );
+    }
+
+    database
+      .prepare(
+        `update conversations
+         set status = 'action_needed', last_message_at = max(last_message_at, ?)
+         where id = ?`,
+      )
+      .run(input.created_at, input.conversation_id);
+
+    return getTriageRecord(activeId)!;
+  });
+  return tx();
+}
+
+/**
  * Reconcile an outbound (agent-sent) WhatsApp message: any pending draft for
  * this chat whose slot the reply consumed becomes `superseded`, and the
  * conversation moves to `waiting_on_client` (never clobbering `closed`).

@@ -30,9 +30,9 @@ export default function ContactDirectory({ contacts }: { contacts: DashboardCont
       <div className="max-w-6xl mx-auto space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div>
-            <h2 className="text-lg font-bold text-slate-900">Prospect &amp; Contact Directory</h2>
+            <h2 className="text-lg font-bold text-slate-900">Contact Directory</h2>
             <p className="text-xs text-slate-500">
-              Everyone who tapped your NFC card, scanned your QR, or messaged your WhatsApp.
+              Contacts synced from your connected WhatsApp conversations.
             </p>
           </div>
           <input
@@ -48,10 +48,10 @@ export default function ContactDirectory({ contacts }: { contacts: DashboardCont
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase text-[10px] tracking-wider">
               <tr>
-                <th className="p-3.5">Prospect</th>
+                <th className="p-3.5">Contact</th>
                 <th className="p-3.5">Role</th>
-                <th className="p-3.5">First Entry Ref</th>
-                <th className="p-3.5 hidden md:table-cell">Persona</th>
+                <th className="p-3.5">Ref</th>
+                <th className="p-3.5 hidden md:table-cell">Notes</th>
                 <th className="p-3.5">Created</th>
               </tr>
             </thead>
