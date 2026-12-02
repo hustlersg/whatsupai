@@ -273,12 +273,26 @@ export default function DashboardPage() {
             )}
           </span>
           <button
+            type="button"
             onClick={refresh}
             disabled={refreshing}
-            className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-600 transition disabled:opacity-50"
-            title="Refresh board now"
+            aria-label="Refresh board now"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 hover:border-slate-300 text-slate-700 shadow-xs transition disabled:opacity-50"
+            title="Sync board from database now (does not re-run AI)"
           >
-            <span className={refreshing ? "inline-block animate-spin" : "inline-block"}>⟳</span>
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2.2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
           </button>
         </div>
       </div>

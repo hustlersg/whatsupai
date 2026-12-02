@@ -495,7 +495,7 @@ export default function KanbanBoard({
       }
       if (warnings.length > 0) {
         setBulkWarning(
-          `Some cards fell back or failed during Refresh AI (${warnings.length}/${targets.length}): ${warnings[0]}`,
+          `Some cards fell back or failed during Re-run AI (${warnings.length}/${targets.length}): ${warnings[0]}`,
         );
       }
     } finally {
@@ -633,13 +633,13 @@ export default function KanbanBoard({
                 type="button"
                 onClick={() => void refreshAllPendingAi()}
                 title="Re-run Stage 1 + Stage 2 AI sequentially across visible Action Needed cards"
-                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition ${
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition whitespace-nowrap ${
                   bulkProgress
                     ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
                     : "bg-white border-slate-300 text-slate-700 hover:border-emerald-500 hover:text-emerald-700"
                 }`}
               >
-                {bulkProgress ? `Refreshing ${bulkProgress.done}/${bulkProgress.total} · Stop` : "Refresh AI"}
+                {bulkProgress ? `Re-running ${bulkProgress.done}/${bulkProgress.total} · Stop` : "Re-run AI"}
               </button>
             )}
           </div>
