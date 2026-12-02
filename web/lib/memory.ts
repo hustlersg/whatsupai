@@ -241,8 +241,10 @@ function hasMemoryContent(m: WaMessage | undefined): boolean {
 export interface UpdateMemoryOptions {
   /** Force a fresh LLM pass over recent messages even if watermark matches. */
   force?: boolean;
-  /** Optional per-instance instructions/context override. */
+  /** Optional per-instance default instructions/context override. */
   instanceContext?: string;
+  /** Optional per-chat custom instructions override. */
+  chatInstructions?: string;
   /** Optional callback invoked with a sanitized reason when LLM falls back to heuristics. */
   onFallback?: (reason: string) => void;
 }
@@ -283,15 +285,26 @@ export async function updateChatMemoryStage1(
 
   const instanceContext =
     opts?.instanceContext !== undefined ? opts.instanceContext.trim() : readInstanceContextSafe();
+  const chatInstructions =
+    opts?.chatInstructions !== undefined
+      ? opts.chatInstructions.trim()
+      : (existing?.custom_instructions ?? "").trim();
 
   let update: { summary: string; facts: Record<string, string>; open_commitments: string; tone: string };
   const target = resolveLlmTarget("memory");
   if (target.provider === "mock") {
     update = mockMemoryUpdate(existing, newMessages);
   } else {
-    const contextSection = instanceContext
-      ? `Operator instructions / context for this WhatsApp number:\n${instanceContext}\n\n`
-      : "";
+    const contextParts: string[] = [];
+    if (instanceContext) {
+      contextParts.push(`Default instructions for this WhatsApp number (all chats):\n${instanceContext}`);
+    }
+    if (chatInstructions) {
+      contextParts.push(
+        `Custom instructions for THIS specific chat (override defaults if they conflict):\n${chatInstructions}`,
+      );
+    }
+    const contextSection = contextParts.length > 0 ? `${contextParts.join("\n\n")}\n\n` : "";
     const userPrompt =
       `${contextSection}` +
       `Current chat memory:\n${serializeExistingMemory(existing)}\n\n` +

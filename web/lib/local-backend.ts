@@ -128,6 +128,7 @@ function toChatMemorySummary(row: ChatMemoryRow): ChatMemorySummary {
     facts: row.facts,
     open_commitments: row.open_commitments,
     tone: row.tone,
+    customInstructions: row.custom_instructions ?? "",
     last_message_ts: row.last_message_ts,
     updated_at: row.updated_at,
   };
@@ -296,6 +297,7 @@ export interface ChatMemoryPatch {
   facts?: Record<string, string>;
   open_commitments?: string;
   tone?: string;
+  custom_instructions?: string;
 }
 
 /**
@@ -314,21 +316,26 @@ export function localUpdateChatMemory(
 
 export async function localRegenerateConversation(
   conversationId: string,
-  opts?: { triageId?: string; instanceContext?: string },
+  opts?: { triageId?: string; instanceContext?: string; chatInstructions?: string },
 ): Promise<{
   card: DashboardCard;
   memory: ChatMemorySummary | null;
   instanceContext: string;
+  chatInstructions: string;
   warning?: string;
 }> {
-  const { row, memory, instanceContext, warning } = await regenerateConversationTriage(
-    conversationId,
-    opts,
-  );
+  const { row, memory, instanceContext, chatInstructions, warning } =
+    await regenerateConversationTriage(conversationId, opts);
   const contact = getContact(conversationId) ?? undefined;
   const memorySummary = memory ? toChatMemorySummary(memory) : null;
   const card = triageCard(row, contact, row.status, memorySummary);
-  return { card, memory: memorySummary, instanceContext, ...(warning ? { warning } : {}) };
+  return {
+    card,
+    memory: memorySummary,
+    instanceContext,
+    chatInstructions,
+    ...(warning ? { warning } : {}),
+  };
 }
 
 export interface LocalActionResult {

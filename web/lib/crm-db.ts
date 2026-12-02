@@ -75,6 +75,7 @@ export interface ChatMemoryRow {
   facts: Record<string, string>;
   open_commitments: string;
   tone: string;
+  custom_instructions: string;
   last_message_ts: number;
   updated_at: string;
 }
@@ -98,6 +99,10 @@ export function crmDb(): Database.Database {
   opened.pragma("journal_size_limit = 67108864");
   opened.pragma("foreign_keys = ON");
   opened.exec(SCHEMA);
+  const memCols = opened.prepare("pragma table_info(chat_memory)").all() as { name: string }[];
+  if (!memCols.some((c) => c.name === "custom_instructions")) {
+    opened.exec("alter table chat_memory add column custom_instructions text not null default ''");
+  }
   db = opened;
   return db;
 }
@@ -156,6 +161,7 @@ create table if not exists chat_memory (
   facts_json text not null default '{}',
   open_commitments text not null default '',
   tone text not null default '',
+  custom_instructions text not null default '',
   last_message_ts integer not null default 0,
   updated_at text not null
 );
@@ -243,6 +249,7 @@ interface ChatMemorySqlRow {
   facts_json: string;
   open_commitments: string;
   tone: string;
+  custom_instructions?: string;
   last_message_ts: number;
   updated_at: string;
 }
@@ -839,6 +846,7 @@ function toChatMemory(row: ChatMemorySqlRow): ChatMemoryRow {
     facts: toFacts(parseJson(row.facts_json)),
     open_commitments: row.open_commitments,
     tone: row.tone,
+    custom_instructions: row.custom_instructions ?? "",
     last_message_ts: row.last_message_ts,
     updated_at: row.updated_at,
   };
@@ -931,7 +939,13 @@ export function upsertChatMemory(input: UpsertChatMemoryInput): ChatMemoryRow {
  */
 export function updateChatMemoryNotes(
   conversationId: string,
-  patch: { summary?: string; facts?: Record<string, string>; open_commitments?: string; tone?: string },
+  patch: {
+    summary?: string;
+    facts?: Record<string, string>;
+    open_commitments?: string;
+    tone?: string;
+    custom_instructions?: string;
+  },
 ): ChatMemoryRow {
   const now = new Date().toISOString();
   const database = crmDb();
@@ -955,16 +969,18 @@ export function updateChatMemoryNotes(
     const facts = patch.facts ?? existing?.facts ?? {};
     const openCommitments = patch.open_commitments ?? existing?.open_commitments ?? "";
     const tone = patch.tone ?? existing?.tone ?? "";
+    const customInstructions = patch.custom_instructions ?? existing?.custom_instructions ?? "";
     database
       .prepare(
         `insert into chat_memory
-           (conversation_id, summary, facts_json, open_commitments, tone, last_message_ts, updated_at)
-         values (?, ?, ?, ?, ?, ?, ?)
+           (conversation_id, summary, facts_json, open_commitments, tone, custom_instructions, last_message_ts, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?)
          on conflict(conversation_id) do update set
            summary = excluded.summary,
            facts_json = excluded.facts_json,
            open_commitments = excluded.open_commitments,
            tone = excluded.tone,
+           custom_instructions = excluded.custom_instructions,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -973,6 +989,7 @@ export function updateChatMemoryNotes(
         JSON.stringify(facts),
         openCommitments,
         tone,
+        customInstructions,
         existing?.last_message_ts ?? 0,
         now,
       );

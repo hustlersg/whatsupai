@@ -12,12 +12,13 @@ const regenerateSchema = z.object({
   conversationId: z.string().min(1).max(200),
   triageId: z.string().min(1).max(200).optional(),
   instanceContext: z.string().max(4000).optional(),
+  chatInstructions: z.string().max(4000).optional(),
 });
 
 /**
  * Regenerate Stage 1 mini-memory and Stage 2 triage/drafts for one chat
  * (triggered from the ReviewDrawer Refresh AI button after updating
- * per-instance context/instructions, memory notes, or API keys).
+ * per-chat custom instructions, memory notes, or API keys).
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const csrfError = verifySameOrigin(request);
@@ -38,10 +39,10 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  const { conversationId, triageId, instanceContext } = parsed.data;
+  const { conversationId, triageId, instanceContext, chatInstructions } = parsed.data;
 
   if (process.env.TRIAGE_MOCK === "true") {
-    const result = mockRegenerateConversation(conversationId, instanceContext);
+    const result = mockRegenerateConversation(conversationId, instanceContext, chatInstructions);
     if (!result) {
       return NextResponse.json(
         { error: "not_found", message: "Unknown conversation" },
@@ -62,6 +63,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const result = await localRegenerateConversation(conversationId, {
       triageId,
       instanceContext,
+      chatInstructions,
     });
     return NextResponse.json({ ok: true, ...result });
   } catch (error) {

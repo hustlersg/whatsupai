@@ -37,16 +37,27 @@ const memoryPatchSchema = z
     facts: z.record(z.string().max(200), z.string().max(2000)),
     open_commitments: z.string().max(4000),
     tone: z.string().max(200),
+    customInstructions: z.string().max(4000),
   })
   .strict()
-  .partial({ summary: true, facts: true, open_commitments: true, tone: true })
+  .partial({
+    summary: true,
+    facts: true,
+    open_commitments: true,
+    tone: true,
+    customInstructions: true,
+  })
   .refine(
     (value) =>
       value.summary !== undefined ||
       value.facts !== undefined ||
       value.open_commitments !== undefined ||
-      value.tone !== undefined,
-    { message: "at least one of summary, facts, open_commitments or tone is required" },
+      value.tone !== undefined ||
+      value.customInstructions !== undefined,
+    {
+      message:
+        "at least one of summary, facts, open_commitments, tone or customInstructions is required",
+    },
   );
 
 type MemoryPatch = z.infer<typeof memoryPatchSchema>;
@@ -101,15 +112,21 @@ async function saveMemory(request: Request): Promise<NextResponse> {
     return badRequest(issues);
   }
   const patch = parsed.data as MemoryPatch;
-  const { conversationId, ...fields } = patch;
+  const { conversationId, customInstructions, ...fields } = patch;
 
   if (process.env.TRIAGE_MOCK === "true") {
-    const memory = mockUpdateChatMemory(conversationId, fields);
+    const memory = mockUpdateChatMemory(conversationId, {
+      ...fields,
+      ...(customInstructions !== undefined ? { customInstructions } : {}),
+    });
     return NextResponse.json({ ok: true, memory });
   }
   if (isBackendConfigured()) {
     try {
-      const memory = localUpdateChatMemory(conversationId, fields);
+      const memory = localUpdateChatMemory(conversationId, {
+        ...fields,
+        ...(customInstructions !== undefined ? { custom_instructions: customInstructions } : {}),
+      });
       return NextResponse.json({ ok: true, memory });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown database error";

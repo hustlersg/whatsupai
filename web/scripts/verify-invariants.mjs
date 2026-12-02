@@ -215,6 +215,7 @@ async function runPart2() {
   // - GET /v1beta/models (paginated) verifies nextPageToken + non-chat filtering
   // - generateContent returns 400 echoing ?key=... to verify C2.1 secret redaction
   const seenMaxOutputTokens = {};
+  const seenPrompts = {};
   const gemini = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     let reqBody = "";
@@ -223,8 +224,14 @@ async function runPart2() {
       try {
         const parsed = JSON.parse(reqBody || "{}");
         const modelMatch = u.pathname.match(/\/models\/([^:]+):generateContent/);
-        if (modelMatch && parsed?.generationConfig?.maxOutputTokens !== undefined) {
-          seenMaxOutputTokens[modelMatch[1]] = parsed.generationConfig.maxOutputTokens;
+        if (modelMatch) {
+          if (parsed?.generationConfig?.maxOutputTokens !== undefined) {
+            seenMaxOutputTokens[modelMatch[1]] = parsed.generationConfig.maxOutputTokens;
+          }
+          const promptText = parsed?.contents?.[0]?.parts?.[0]?.text;
+          if (typeof promptText === "string") {
+            seenPrompts[modelMatch[1]] = promptText;
+          }
         }
       } catch {}
     }
@@ -554,6 +561,53 @@ async function runPart2() {
     assert.equal(seenMaxOutputTokens["gemma-4-26b-a4b-it"], 4096, "Stage 1 forwards memory_max_tokens");
     assert.equal(seenMaxOutputTokens["gemma-4-31b-it"], 8192, "Stage 2 forwards draft_max_tokens");
     console.log("PASS [Part 2.8]: Configurable Stage 1/2 maxOutputTokens persisted & forwarded");
+
+    // 10. Per-chat custom instructions layer on top of global Settings default without overwriting it
+    const regenChatInstr = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        chatInstructions: "VIP buyer — prioritize same-day pickup",
+      }),
+    });
+    assert.equal(regenChatInstr.status, 200);
+    assert.equal(regenChatInstr.body.chatInstructions, "VIP buyer — prioritize same-day pickup");
+    assert.equal(
+      regenChatInstr.body.instanceContext,
+      "Car export desk — extract offer and handover date",
+      "per-chat custom instructions must not overwrite global instanceContext",
+    );
+    assert.equal(
+      regenChatInstr.body.memory?.customInstructions,
+      "VIP buyer — prioritize same-day pickup",
+    );
+    assert.ok(
+      seenPrompts["gemma-4-26b-a4b-it"]?.includes("Car export desk — extract offer and handover date") &&
+        seenPrompts["gemma-4-26b-a4b-it"]?.includes("VIP buyer — prioritize same-day pickup"),
+      "Stage 1 receives both global default and per-chat custom instructions",
+    );
+    assert.ok(
+      seenPrompts["gemma-4-31b-it"]?.includes("Car export desk — extract offer and handover date") &&
+        seenPrompts["gemma-4-31b-it"]?.includes("VIP buyer — prioritize same-day pickup"),
+      "Stage 2 receives both global default and per-chat custom instructions",
+    );
+    const settingsCheck = await jsonFetch("http://127.0.0.1:4701/api/settings");
+    assert.equal(
+      settingsCheck.body.settings?.instance_context,
+      "Car export desk — extract offer and handover date",
+      "Settings global default remains intact after per-chat customization",
+    );
+    const threadCheck = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(
+      threadCheck.body.memory?.customInstructions,
+      "VIP buyer — prioritize same-day pickup",
+      "thread endpoint returns persisted per-chat customInstructions",
+    );
+    console.log("PASS [Part 2.10]: Per-chat custom instructions layer cleanly over global Settings default");
 
     // 9. Per-chat triage debounce setting + POST /api/chats/send CSRF & reconcile
     const debounceSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {

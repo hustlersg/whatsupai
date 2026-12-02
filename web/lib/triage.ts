@@ -258,8 +258,10 @@ export interface CallTriageOptions {
   maxTokens?: number;
   /** Optional per-chat memory notes, prepended to the prompt (Stage 1 output). */
   memoryContext?: string;
-  /** Optional per-instance operator instructions/context. */
+  /** Optional per-instance default operator instructions/context. */
   instanceContext?: string;
+  /** Optional per-chat custom instructions layered on top of instanceContext. */
+  chatInstructions?: string;
   /** Optional Base64 image attachments (caller gates on model vision support). */
   images?: ImageAttachment[];
 }
@@ -304,9 +306,17 @@ export async function callTriageLLM(
 
   const instanceContext =
     opts?.instanceContext !== undefined ? opts.instanceContext.trim() : readInstanceContextSafe();
-  const operatorSection = instanceContext
-    ? `Operator instructions / context for this WhatsApp number:\n${instanceContext}\n\n`
-    : "";
+  const chatInstructions = opts?.chatInstructions?.trim() ?? "";
+  const operatorParts: string[] = [];
+  if (instanceContext) {
+    operatorParts.push(`Default instructions for this WhatsApp number (all chats):\n${instanceContext}`);
+  }
+  if (chatInstructions) {
+    operatorParts.push(
+      `Custom instructions for THIS specific chat (override defaults if they conflict):\n${chatInstructions}`,
+    );
+  }
+  const operatorSection = operatorParts.length > 0 ? `${operatorParts.join("\n\n")}\n\n` : "";
   const memorySection = opts?.memoryContext?.trim()
     ? `\n\nPer-chat memory notes (Stage 1):\n${opts.memoryContext.trim()}\n`
     : "";

@@ -441,6 +441,7 @@ export interface MockChatMemoryPatch {
   facts?: Record<string, string>;
   open_commitments?: string;
   tone?: string;
+  customInstructions?: string;
 }
 
 export function mockUpdateChatMemory(
@@ -455,6 +456,7 @@ export function mockUpdateChatMemory(
     facts: patch.facts ?? existing?.facts ?? {},
     open_commitments: patch.open_commitments ?? existing?.open_commitments ?? "",
     tone: patch.tone ?? existing?.tone ?? "",
+    customInstructions: patch.customInstructions ?? existing?.customInstructions ?? "",
     last_message_ts: existing?.last_message_ts ?? 0,
     updated_at: new Date().toISOString(),
   };
@@ -466,7 +468,13 @@ export function mockUpdateChatMemory(
 export function mockRegenerateConversation(
   conversationId: string,
   instanceContext?: string,
-): { card: DashboardCard; memory: ChatMemorySummary | null; instanceContext: string } | null {
+  chatInstructions?: string,
+): {
+  card: DashboardCard;
+  memory: ChatMemorySummary | null;
+  instanceContext: string;
+  chatInstructions: string;
+} | null {
   const s = mockState();
   const conv = s.conversations.find((c) => c.id === conversationId);
   if (!conv) return null;
@@ -493,6 +501,10 @@ export function mockRegenerateConversation(
   }));
 
   const existingMem = s.memories[conversationId] ?? null;
+  const effectiveChatInstructions =
+    chatInstructions !== undefined
+      ? chatInstructions.trim()
+      : (existingMem?.customInstructions ?? "").trim();
   const existingRow = existingMem
     ? {
         conversation_id: existingMem.conversationId,
@@ -500,21 +512,25 @@ export function mockRegenerateConversation(
         facts: existingMem.facts,
         open_commitments: existingMem.open_commitments,
         tone: existingMem.tone,
+        custom_instructions: existingMem.customInstructions ?? "",
         last_message_ts: existingMem.last_message_ts,
         updated_at: existingMem.updated_at,
       }
     : null;
   const memUpdate = mockMemoryUpdate(existingRow, waMessages);
   const nowIso = new Date().toISOString();
+  const combinedNote = effectiveChatInstructions || effectiveContext;
   const updatedMem: ChatMemorySummary = {
     conversationId,
     summary: memUpdate.summary,
     facts: {
       ...memUpdate.facts,
-      ...(effectiveContext ? { context_applied: effectiveContext.slice(0, 80) } : {}),
+      ...(effectiveContext ? { default_context: effectiveContext.slice(0, 80) } : {}),
+      ...(effectiveChatInstructions ? { chat_instructions: effectiveChatInstructions.slice(0, 80) } : {}),
     },
     open_commitments: memUpdate.open_commitments,
     tone: memUpdate.tone,
+    customInstructions: effectiveChatInstructions,
     last_message_ts: Math.max(existingMem?.last_message_ts ?? 0, ...waMessages.map((m) => m.timestamp)),
     updated_at: nowIso,
   };
@@ -549,11 +565,11 @@ export function mockRegenerateConversation(
     record.urgency_score = triage.urgency;
     record.extracted_entities = {
       ...triage.extracted_entities,
-      ...(effectiveContext ? { context: effectiveContext.slice(0, 60) } : {}),
+      ...(combinedNote ? { context: combinedNote.slice(0, 60) } : {}),
       mock: true,
     };
-    record.summary = effectiveContext
-      ? `${triage.summary} (Context: ${effectiveContext.slice(0, 60)})`
+    record.summary = combinedNote
+      ? `${triage.summary} (Context: ${combinedNote.slice(0, 60)})`
       : triage.summary;
     record.recommended_action = triage.recommended_action;
     record.draft_reply = triage.draft_reply;
@@ -565,6 +581,7 @@ export function mockRegenerateConversation(
     card: cardFromTriage(record, "pending_approval"),
     memory: updatedMem,
     instanceContext: effectiveContext,
+    chatInstructions: effectiveChatInstructions,
   };
 }
 
@@ -699,6 +716,7 @@ export function addMockTriagedMessage(
         facts: existingMemory.facts,
         open_commitments: existingMemory.open_commitments,
         tone: existingMemory.tone,
+        custom_instructions: existingMemory.customInstructions ?? "",
         last_message_ts: existingMemory.last_message_ts,
         updated_at: existingMemory.updated_at,
       }
@@ -723,6 +741,7 @@ export function addMockTriagedMessage(
     facts: update.facts,
     open_commitments: update.open_commitments,
     tone: update.tone,
+    customInstructions: existingMemory?.customInstructions ?? "",
     last_message_ts: Math.max(existingRow?.last_message_ts ?? 0, nowTs),
     updated_at: nowIso,
   };

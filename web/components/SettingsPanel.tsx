@@ -570,8 +570,8 @@ export default function SettingsPanel() {
           <h2 className="font-bold text-slate-900 mb-1">Instance context &amp; instructions</h2>
           <p className="text-xs text-slate-500 mb-3">
             Default instructions applied to all conversations on this WhatsApp number (leave blank
-            for generic replies). Editing this in any chat&apos;s Reply Overlay updates the same
-            shared default.
+            for generic replies). You can add per-chat custom instructions inside any chat&apos;s
+            Reply Overlay.
           </p>
           <textarea
             rows={3}

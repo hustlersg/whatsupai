@@ -72,6 +72,7 @@ export interface ChatMemorySummary {
   facts: Record<string, string>;
   open_commitments: string;
   tone: string;
+  customInstructions?: string;
   last_message_ts: number;
   updated_at: string;
 }

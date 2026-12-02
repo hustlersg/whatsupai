@@ -183,15 +183,17 @@ export default function ReviewDrawer({
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
   );
 
-  // ---- Per-instance context + Refresh AI ----
-  const [ctxDraft, setCtxDraft] = useState(instanceContext);
+  // ---- Per-chat custom instructions + Refresh AI ----
+  const [chatInstructionsDraft, setChatInstructionsDraft] = useState(
+    memory?.customInstructions ?? "",
+  );
   const [regenBusy, setRegenBusy] = useState(false);
   const [regenError, setRegenError] = useState<string | null>(null);
   const [regenFlash, setRegenFlash] = useState(false);
 
   useEffect(() => {
-    setCtxDraft(instanceContext);
-  }, [instanceContext]);
+    setChatInstructionsDraft(memory?.customInstructions ?? "");
+  }, [card.conversationId, memory?.customInstructions]);
 
   useEffect(() => {
     setRegenError(null);
@@ -320,7 +322,7 @@ export default function ReviewDrawer({
         body: JSON.stringify({
           conversationId: card.conversationId,
           triageId: card.triageId,
-          instanceContext: ctxDraft,
+          chatInstructions: chatInstructionsDraft,
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -328,6 +330,7 @@ export default function ReviewDrawer({
         card?: DashboardCard;
         memory?: ChatMemorySummary | null;
         instanceContext?: string;
+        chatInstructions?: string;
         warning?: string;
         message?: string;
       };
@@ -345,7 +348,7 @@ export default function ReviewDrawer({
       await onRegenerated(
         body.card,
         body.memory ?? null,
-        typeof body.instanceContext === "string" ? body.instanceContext : ctxDraft,
+        typeof body.instanceContext === "string" ? body.instanceContext : instanceContext,
       );
     } catch (e) {
       setRegenError(e instanceof Error ? e.message : "Refresh AI failed");
@@ -480,16 +483,16 @@ export default function ReviewDrawer({
           <div
             className={`min-h-0 md:overflow-y-auto border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 ${paneSpacing}`}
           >
-            {/* Instance Context / Instructions + Refresh AI */}
+            {/* Per-Chat Custom Instructions + Refresh AI */}
             <section>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <div className="flex items-center gap-2">
                   <label
-                    htmlFor="drawer-instance-context"
+                    htmlFor="drawer-chat-instructions"
                     style={{ fontSize: labelSize }}
                     className="font-bold uppercase tracking-wider text-slate-500"
                   >
-                    Instance Context &amp; Instructions
+                    Custom Instructions (This Chat)
                   </label>
                   {regenFlash && (
                     <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
@@ -508,13 +511,21 @@ export default function ReviewDrawer({
                 </button>
               </div>
               <div className={`bg-white border border-slate-200 rounded-xl ${cardPad}`}>
+                <p style={{ fontSize: metaSize }} className="text-slate-500 leading-snug">
+                  <strong className="text-slate-600">Global default (Settings):</strong>{" "}
+                  {instanceContext.trim() ? (
+                    <span className="text-slate-700">{instanceContext.trim()}</span>
+                  ) : (
+                    <span className="italic text-slate-400">None (generic replies)</span>
+                  )}
+                </p>
                 <textarea
-                  id="drawer-instance-context"
+                  id="drawer-chat-instructions"
                   rows={compact ? 2 : 3}
-                  value={ctxDraft}
-                  onChange={(e) => setCtxDraft(e.target.value)}
+                  value={chatInstructionsDraft}
+                  onChange={(e) => setChatInstructionsDraft(e.target.value)}
                   style={bodyTextStyle}
-                  placeholder="Shared default instructions for all chats on this number (role, tone, facts to extract). Leave blank for generic replies."
+                  placeholder="Optional instructions for this chat only (layered on top of Settings default). Leave blank to use only the global default."
                   className={`w-full bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
                     compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
                   }`}

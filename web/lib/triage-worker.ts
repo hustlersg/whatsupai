@@ -3,10 +3,12 @@ import {
   type ChatMemoryRow,
   type InsertTriageInput,
   type TriageRow,
+  getChatMemory,
   getTriageRecord,
   hasTriageRecord,
   recordInboundTriageAtomic,
   reconcileOutboundMessage,
+  updateChatMemoryNotes,
   upsertContact,
   upsertConversation,
   upsertRegeneratedTriageAtomic,
@@ -169,6 +171,7 @@ async function classifyMessage(
   memoryContext?: string,
   instanceContext?: string,
   onFallback?: (reason: string) => void,
+  chatInstructions?: string,
 ): Promise<TriageResult> {
   if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
   const contextText = history
@@ -191,6 +194,7 @@ async function classifyMessage(
       model: target.model,
       memoryContext,
       instanceContext,
+      chatInstructions,
       images,
     });
   } catch (error) {
@@ -268,6 +272,9 @@ async function triagePipeline(
       stageHistory,
       effectiveTarget,
       formatMemoryForPrompt(memory),
+      undefined,
+      undefined,
+      memory?.custom_instructions,
     );
 
     const input: InsertTriageInput = {
@@ -852,27 +859,35 @@ export interface RegenerateTriageResult {
   row: TriageRow;
   memory: ChatMemoryRow | null;
   instanceContext: string;
+  chatInstructions: string;
   warning?: string;
 }
 
 /**
  * Manually regenerate Stage 1 mini-memory and Stage 2 triage/drafts for one
  * conversation (triggered from the ReviewDrawer Refresh AI button after
- * editing instance context, memory notes, or API keys). Serialized through the
- * conversation's queue slot so it never races background SSE triage.
+ * editing per-chat custom instructions, memory notes, or API keys). Serialized
+ * through the conversation's queue slot so it never races background SSE triage.
  */
 export async function regenerateConversationTriage(
   chatJid: string,
-  opts?: { triageId?: string; instanceContext?: string },
+  opts?: { triageId?: string; instanceContext?: string; chatInstructions?: string },
 ): Promise<RegenerateTriageResult> {
   reloadInstanceAndSharedEnv();
   if (opts?.instanceContext !== undefined) {
     writeInstanceSettings({ instance_context: opts.instanceContext });
   }
+  if (opts?.chatInstructions !== undefined) {
+    updateChatMemoryNotes(chatJid, { custom_instructions: opts.chatInstructions });
+  }
   const effectiveContext =
     opts?.instanceContext !== undefined
       ? opts.instanceContext.trim()
       : readInstanceSettings().instance_context.trim();
+  const effectiveChatInstructions =
+    opts?.chatInstructions !== undefined
+      ? opts.chatInstructions.trim()
+      : (getChatMemory(chatJid)?.custom_instructions ?? "").trim();
 
   return enqueueOnConversation(chatJid, async () => {
     const rawHistory = await fetchMessages(chatJid, 30);
@@ -904,6 +919,7 @@ export async function regenerateConversationTriage(
     const memory = await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
       force: true,
       instanceContext: effectiveContext,
+      chatInstructions: effectiveChatInstructions,
       onFallback: (reason) => warnings.push(reason),
     });
     let stage2Failed = false;
@@ -917,6 +933,7 @@ export async function regenerateConversationTriage(
         stage2Failed = true;
         warnings.push(reason);
       },
+      effectiveChatInstructions,
     );
 
     const existingRecord = opts?.triageId ? getTriageRecord(opts.triageId) : null;
@@ -948,6 +965,7 @@ export async function regenerateConversationTriage(
       row,
       memory,
       instanceContext: effectiveContext,
+      chatInstructions: effectiveChatInstructions,
       ...(warnings.length > 0 ? { warning: warnings.join(" | ") } : {}),
     };
   });

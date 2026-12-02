@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChatMemorySummary, DashboardCard, ThreadMessage } from "@/lib/dashboard";
+import { URGENCY_LABELS, type ChatMemorySummary, type DashboardCard, type ThreadMessage } from "@/lib/dashboard";
 import ReviewDrawer from "@/components/ReviewDrawer";
 import Card from "@/components/Card";
 
@@ -17,6 +17,9 @@ interface Props {
 
 const ACTION_URGENCY_ORDER = (a: DashboardCard, b: DashboardCard) =>
   (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt);
+
+const URGENCY_LEVELS = [5, 4, 3, 2, 1] as const;
+const URGENCY_FILTER_KEY = "whatsupai.kanban.urgencyFilter";
 
 type ColumnId = "action" | "pending" | "handled" | "dismissed";
 const COL_WIDTHS_KEY = "whatsupai.kanban.colWidths";
@@ -44,8 +47,10 @@ interface ColumnProps {
   title: string;
   dotClass: string;
   badge: "rose" | "slate";
+  badgeText?: string;
   suffix?: string;
   headerAction?: React.ReactNode;
+  emptyState?: React.ReactNode;
   cards: DashboardCard[];
   tone: "normal" | "muted";
   width: number;
@@ -61,8 +66,10 @@ function Column({
   title,
   dotClass,
   badge,
+  badgeText,
   suffix,
   headerAction,
+  emptyState,
   cards,
   tone,
   width,
@@ -127,7 +134,7 @@ function Column({
               badge === "rose" ? "bg-rose-100 text-rose-700" : "bg-slate-200 text-slate-700"
             }`}
           >
-            {cards.length}
+            {badgeText ?? cards.length}
           </span>
         </div>
         {(suffix || headerAction) && (
@@ -138,9 +145,8 @@ function Column({
         )}
       </div>
       <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-        {cards.length === 0 && (
-          <p className="text-xs text-slate-500 px-2 py-4 text-center">No cards</p>
-        )}
+        {cards.length === 0 &&
+          (emptyState ?? <p className="text-xs text-slate-500 px-2 py-4 text-center">No cards</p>)}
         {cards.map((card) => {
           const cardKey = `${card.kind}-${card.triageId ?? card.conversationId}`;
           return (
@@ -181,12 +187,68 @@ export default function KanbanBoard({
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkWarning, setBulkWarning] = useState<string | null>(null);
   const bulkCancelRef = useRef(false);
+  const [selectedUrgencies, setSelectedUrgencies] = useState<number[]>([]);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement | null>(null);
   const [colWidths, setColWidths] = useState<Record<ColumnId, number>>({
     action: DEFAULT_COL_WIDTH,
     pending: DEFAULT_COL_WIDTH,
     handled: DEFAULT_COL_WIDTH,
     dismissed: DEFAULT_COL_WIDTH,
   });
+
+  useEffect(() => {
+    try {
+      const rawFilter = window.localStorage.getItem(URGENCY_FILTER_KEY);
+      if (rawFilter) {
+        const parsed = JSON.parse(rawFilter) as unknown;
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(
+            (n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 5,
+          );
+          setSelectedUrgencies(Array.from(new Set(valid)).sort((a, b) => a - b));
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (filterRef.current && !filterRef.current.contains(e.target as Node)) {
+        setFilterOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFilterOpen(false);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [filterOpen]);
+
+  const updateUrgencyFilter = useCallback((next: number[]) => {
+    const normalized = Array.from(new Set(next)).sort((a, b) => a - b);
+    setSelectedUrgencies(normalized);
+    try {
+      if (normalized.length === 0) window.localStorage.removeItem(URGENCY_FILTER_KEY);
+      else window.localStorage.setItem(URGENCY_FILTER_KEY, JSON.stringify(normalized));
+    } catch {}
+  }, []);
+
+  const toggleUrgencyLevel = useCallback(
+    (level: number) => {
+      updateUrgencyFilter(
+        selectedUrgencies.includes(level)
+          ? selectedUrgencies.filter((n) => n !== level)
+          : [...selectedUrgencies, level],
+      );
+    },
+    [selectedUrgencies, updateUrgencyFilter],
+  );
 
   useEffect(() => {
     try {
@@ -381,12 +443,20 @@ export default function KanbanBoard({
     [onChanged],
   );
 
+  const sortedActionNeeded = [...actionNeeded].sort(ACTION_URGENCY_ORDER);
+  const filteredActionNeeded =
+    selectedUrgencies.length > 0
+      ? sortedActionNeeded.filter((c) => selectedUrgencies.includes(c.urgencyScore ?? 0))
+      : sortedActionNeeded;
+  const activeFilterLabel =
+    selectedUrgencies.length > 0 ? selectedUrgencies.map((n) => `P${n}`).join(", ") : null;
+
   const refreshAllPendingAi = useCallback(async () => {
     if (bulkProgress) {
       bulkCancelRef.current = true;
       return;
     }
-    const targets = [...actionNeeded].sort(ACTION_URGENCY_ORDER);
+    const targets = filteredActionNeeded;
     if (targets.length === 0) return;
     bulkCancelRef.current = false;
     setBulkWarning(null);
@@ -432,7 +502,7 @@ export default function KanbanBoard({
       setBulkProgress(null);
       bulkCancelRef.current = false;
     }
-  }, [actionNeeded, bulkProgress, onChanged]);
+  }, [filteredActionNeeded, bulkProgress, onChanged]);
 
   const handleQuickApprove = useCallback(
     (c: DashboardCard, draftText: string) => {
@@ -480,24 +550,115 @@ export default function KanbanBoard({
         title="Action Needed (AI Draft Ready)"
         dotClass="bg-rose-500 animate-pulse"
         badge="rose"
-        suffix="Urgency Order"
-        headerAction={
-          actionNeeded.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => void refreshAllPendingAi()}
-              title="Re-run Stage 1 + Stage 2 AI sequentially across all Action Needed cards to refresh urgency order and drafts"
-              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition ${
-                bulkProgress
-                  ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
-                  : "bg-white border-slate-300 text-slate-700 hover:border-emerald-500 hover:text-emerald-700"
-              }`}
-            >
-              {bulkProgress ? `Refreshing ${bulkProgress.done}/${bulkProgress.total} · Stop` : "Refresh AI"}
-            </button>
-          ) : null
+        badgeText={
+          activeFilterLabel
+            ? `${filteredActionNeeded.length}/${actionNeeded.length}`
+            : String(actionNeeded.length)
         }
-        cards={[...actionNeeded].sort(ACTION_URGENCY_ORDER)}
+        headerAction={
+          <div className="flex items-center gap-1.5">
+            <div ref={filterRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={filterOpen}
+                aria-label="Filter Action Needed by urgency level"
+                onClick={() => setFilterOpen((open) => !open)}
+                title="Filter by urgency level (P1–P5, multi-select)"
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition flex items-center gap-1 ${
+                  activeFilterLabel
+                    ? "bg-emerald-50 border-emerald-400 text-emerald-800 hover:bg-emerald-100"
+                    : "bg-white border-slate-300 text-slate-600 hover:border-slate-400 hover:text-slate-900"
+                }`}
+              >
+                <span>{activeFilterLabel ?? "Filter"}</span>
+                <span className="text-[9px] opacity-75">▾</span>
+              </button>
+              {filterOpen && (
+                <div className="absolute right-0 top-full mt-1.5 w-56 bg-white border border-slate-200 rounded-xl shadow-xl p-2.5 z-30">
+                  <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-slate-100">
+                    <span className="text-[11px] font-bold text-slate-700">
+                      Urgency Filter (P1–P5)
+                    </span>
+                    {selectedUrgencies.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => updateUrgencyFilter([])}
+                        className="text-[10px] font-semibold text-emerald-700 hover:text-emerald-900"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    {URGENCY_LEVELS.map((level) => {
+                      const checked = selectedUrgencies.includes(level);
+                      const count = actionNeeded.filter((c) => c.urgencyScore === level).length;
+                      return (
+                        <label
+                          key={level}
+                          className="flex items-center justify-between gap-2 px-1.5 py-1 rounded-lg hover:bg-slate-50 cursor-pointer text-xs"
+                        >
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleUrgencyLevel(level)}
+                              className="w-3.5 h-3.5 accent-emerald-600 rounded"
+                            />
+                            <span
+                              className={`font-semibold ${
+                                level >= 5
+                                  ? "text-rose-700"
+                                  : level === 4
+                                    ? "text-amber-700"
+                                    : "text-slate-700"
+                              }`}
+                            >
+                              {URGENCY_LABELS[level] ?? `P${level}`}
+                            </span>
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400">{count}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-2 pt-1.5 border-t border-slate-100">
+                    Sorted P5 → P1. Uncheck all to show every card.
+                  </p>
+                </div>
+              )}
+            </div>
+            {filteredActionNeeded.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void refreshAllPendingAi()}
+                title="Re-run Stage 1 + Stage 2 AI sequentially across visible Action Needed cards"
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition ${
+                  bulkProgress
+                    ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
+                    : "bg-white border-slate-300 text-slate-700 hover:border-emerald-500 hover:text-emerald-700"
+                }`}
+              >
+                {bulkProgress ? `Refreshing ${bulkProgress.done}/${bulkProgress.total} · Stop` : "Refresh AI"}
+              </button>
+            )}
+          </div>
+        }
+        emptyState={
+          activeFilterLabel && actionNeeded.length > 0 ? (
+            <div className="text-center py-6 px-3 space-y-2">
+              <p className="text-xs text-slate-500">No cards match {activeFilterLabel}.</p>
+              <button
+                type="button"
+                onClick={() => updateUrgencyFilter([])}
+                className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 underline"
+              >
+                Clear filter
+              </button>
+            </div>
+          ) : undefined
+        }
+        cards={filteredActionNeeded}
         tone="normal"
         width={colWidths.action}
         busyCardId={busyCardId}
