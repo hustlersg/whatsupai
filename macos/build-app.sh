@@ -210,12 +210,23 @@ if [[ "${SKIP_DMG:-0}" != "1" ]]; then
   cp -a "$APP_DIR" "$DMG_STAGE/WhatsUpAI.app"
   ln -s /Applications "$DMG_STAGE/Applications"
   rm -f "$DMG_PATH"
-  hdiutil create \
-    -volname "WhatsUpAI" \
-    -srcfolder "$DMG_STAGE" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH"
+  for attempt in 1 2 3; do
+    if hdiutil create \
+      -volname "WhatsUpAI" \
+      -srcfolder "$DMG_STAGE" \
+      -ov \
+      -format UDZO \
+      "$DMG_PATH"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "ERROR: hdiutil create failed after 3 attempts" >&2
+      exit 1
+    fi
+    echo "hdiutil create attempt $attempt failed; retrying in 3s..." >&2
+    rm -f "$DMG_PATH"
+    sleep 3
+  done
   hdiutil verify "$DMG_PATH"
   echo "Built DMG: $DMG_PATH ($(du -h "$DMG_PATH" | awk '{print $1}'))"
 fi
