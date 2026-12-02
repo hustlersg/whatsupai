@@ -14,11 +14,11 @@ const regenerateSchema = z.object({
   instanceContext: z.string().max(4000).optional(),
   chatInstructions: z.string().max(4000).optional(),
   stage2Only: z.boolean().optional(),
+  mode: z.enum(["both", "stage1", "stage2"]).optional(),
 });
 
 /**
- * Regenerate Stage 1 mini-memory + Stage 2 triage/drafts (or Stage 2 drafts
- * only when `stage2Only: true`) for one chat.
+ * Regenerate Stage 1 mini-memory, Stage 2 triage/drafts, or both for one chat.
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const csrfError = verifySameOrigin(request);
@@ -39,7 +39,8 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  const { conversationId, triageId, instanceContext, chatInstructions, stage2Only } = parsed.data;
+  const { conversationId, triageId, instanceContext, chatInstructions, stage2Only, mode } =
+    parsed.data;
 
   if (process.env.TRIAGE_MOCK === "true") {
     const result = mockRegenerateConversation(
@@ -47,6 +48,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       instanceContext,
       chatInstructions,
       stage2Only,
+      mode,
     );
     if (!result) {
       return NextResponse.json(
@@ -70,6 +72,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       instanceContext,
       chatInstructions,
       stage2Only,
+      mode,
     });
     return NextResponse.json({ ok: true, ...result });
   } catch (error) {

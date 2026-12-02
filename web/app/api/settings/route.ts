@@ -6,8 +6,10 @@ import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
+  MAX_AI_HISTORY_LIMIT,
   MAX_DEBOUNCE_SECONDS,
   MAX_OUTPUT_TOKENS,
+  MIN_AI_HISTORY_LIMIT,
   MIN_OUTPUT_TOKENS,
   pruneDaemonRaw,
   readInstanceSettings,
@@ -54,6 +56,7 @@ const settingsPatchSchema = z
     asr_model: z.string().max(200),
     instance_context: z.string().max(4000),
     triage_debounce_seconds: z.number().int().min(0).max(MAX_DEBOUNCE_SECONDS),
+    ai_history_limit: z.number().int().min(MIN_AI_HISTORY_LIMIT).max(MAX_AI_HISTORY_LIMIT),
     retention_days: z.number().int().min(0).max(3650),
     images_enabled: z.boolean(),
     voice_enabled: z.boolean(),

@@ -654,6 +654,51 @@ async function runPart2() {
     );
     console.log("PASS [Part 2.11]: Stage 2-only Refresh Drafts skips Stage 1 and preserves memory notes");
 
+    // 12. ai_history_limit setting persistence + Stage 1-only Refresh Context & Memory
+    const histSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ai_history_limit: 50 }),
+    });
+    assert.equal(histSet.status, 200);
+    assert.equal(histSet.body.settings?.ai_history_limit, 50);
+    const histReset = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ai_history_limit: 30 }),
+    });
+    assert.equal(histReset.status, 200);
+    assert.equal(histReset.body.settings?.ai_history_limit, 30);
+
+    const s1Before = seenCallCounts["gemma-4-26b-a4b-it"] ?? 0;
+    const s2Before = seenCallCounts["gemma-4-31b-it"] ?? 0;
+    const regenStage1Only = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        mode: "stage1",
+      }),
+    });
+    assert.equal(regenStage1Only.status, 200);
+    assert.equal(
+      seenCallCounts["gemma-4-26b-a4b-it"] ?? 0,
+      s1Before + 1,
+      "mode=stage1 must run Stage 1 LLM call",
+    );
+    assert.equal(
+      seenCallCounts["gemma-4-31b-it"] ?? 0,
+      s2Before,
+      "mode=stage1 must skip Stage 2 LLM call",
+    );
+    assert.equal(
+      regenStage1Only.body.memory?.facts?.offer,
+      "$20k",
+      "mode=stage1 updates Stage 1 memory",
+    );
+    console.log("PASS [Part 2.12]: ai_history_limit setting + Stage 1-only Refresh Context & Memory");
+
     // 9. Per-chat triage debounce setting + POST /api/chats/send CSRF & reconcile
     const debounceSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {
       method: "PUT",

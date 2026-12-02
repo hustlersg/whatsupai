@@ -725,7 +725,7 @@ export default function KanbanBoard({
             onChanged();
           }}
           onRegenerated={(updatedCard, updatedMemory, updatedContext) => {
-            setActive(updatedCard);
+            if (updatedCard) setActive(updatedCard);
             setMemory(updatedMemory);
             setInstanceContext(updatedContext);
             onChanged();

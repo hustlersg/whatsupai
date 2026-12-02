@@ -13,7 +13,7 @@ interface Props {
   onMemorySaved: (memory: ChatMemorySummary) => void | Promise<void>;
   /** Called after POST /api/triage/regenerate updates memory, card, and context. */
   onRegenerated: (
-    card: DashboardCard,
+    card: DashboardCard | null,
     memory: ChatMemorySummary | null,
     instanceContext: string,
   ) => void | Promise<void>;
@@ -308,9 +308,10 @@ export default function ReviewDrawer({
     }
   };
 
-  const refreshAi = async (stage2Only = false): Promise<void> => {
+  const refreshAi = async (mode: "stage1" | "stage2"): Promise<void> => {
     if (regenBusy || draftsBusy) return;
-    if (stage2Only) {
+    const isStage2 = mode === "stage2";
+    if (isStage2) {
       setDraftsBusy(true);
       setDraftsError(null);
       setDraftsFlash(false);
@@ -334,28 +335,29 @@ export default function ReviewDrawer({
           conversationId: card.conversationId,
           triageId: card.triageId,
           chatInstructions: chatInstructionsDraft,
-          ...(stage2Only ? { stage2Only: true } : {}),
+          mode,
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        card?: DashboardCard;
+        card?: DashboardCard | null;
         memory?: ChatMemorySummary | null;
         instanceContext?: string;
         chatInstructions?: string;
         warning?: string;
         message?: string;
       };
-      if (!res.ok || !body.ok || !body.card) {
+      if (!res.ok || !body.ok) {
         throw new Error(
-          body.message ?? `${stage2Only ? "Refresh Drafts" : "Refresh All AI"} failed (${res.status})`,
+          body.message ??
+            `${isStage2 ? "Refresh Drafts" : "Refresh Context & Memory"} failed (${res.status})`,
         );
       }
       if (body.warning) {
         const msg = `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`;
-        if (stage2Only) setDraftsError(msg);
+        if (isStage2) setDraftsError(msg);
         else setRegenError(msg);
-      } else if (stage2Only) {
+      } else if (isStage2) {
         setDraftsFlash(true);
         window.setTimeout(() => setDraftsFlash(false), 2500);
       } else {
@@ -363,17 +365,21 @@ export default function ReviewDrawer({
         window.setTimeout(() => setRegenFlash(false), 2500);
       }
       await onRegenerated(
-        body.card,
+        body.card ?? null,
         body.memory ?? null,
         typeof body.instanceContext === "string" ? body.instanceContext : instanceContext,
       );
     } catch (e) {
       const msg =
-        e instanceof Error ? e.message : stage2Only ? "Refresh Drafts failed" : "Refresh All AI failed";
-      if (stage2Only) setDraftsError(msg);
+        e instanceof Error
+          ? e.message
+          : isStage2
+            ? "Refresh Drafts failed"
+            : "Refresh Context & Memory failed";
+      if (isStage2) setDraftsError(msg);
       else setRegenError(msg);
     } finally {
-      if (stage2Only) setDraftsBusy(false);
+      if (isStage2) setDraftsBusy(false);
       else setRegenBusy(false);
     }
   };
@@ -517,19 +523,19 @@ export default function ReviewDrawer({
                   </label>
                   {regenFlash && (
                     <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
-                      Refreshed.
+                      Memory refreshed.
                     </span>
                   )}
                 </div>
                 <button
                   type="button"
                   disabled={regenBusy || draftsBusy}
-                  onClick={() => void refreshAi(false)}
-                  title="Re-run Stage 1 memory + Stage 2 urgency & reply drafts for this chat"
+                  onClick={() => void refreshAi("stage1")}
+                  title="Re-run Stage 1 only to refresh AI Context & Memory using the latest messages and instructions"
                   className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap flex-shrink-0"
                   style={{ fontSize: labelSize }}
                 >
-                  {regenBusy ? "Refreshing…" : "Refresh All AI"}
+                  {regenBusy ? "Refreshing…" : "Refresh Context & Memory"}
                 </button>
               </div>
               <div className={`bg-white border border-slate-200 rounded-xl ${cardPad}`}>
@@ -730,7 +736,8 @@ export default function ReviewDrawer({
                         Generated with <code className="font-mono">[MOCK]</code> fallback — Mock
                         Mode is on, no API key is loaded, or the model errored/timed out. Check
                         Settings or <code className="font-mono">logs/web.log</code>, then click{" "}
-                        <strong>Refresh All AI</strong> above.
+                        <strong>Refresh Context &amp; Memory</strong> or{" "}
+                        <strong>Refresh Drafts</strong>.
                       </div>
                     )}
                     {(card.category || toneText) && (
@@ -960,7 +967,7 @@ export default function ReviewDrawer({
                       <button
                         type="button"
                         disabled={regenBusy || draftsBusy}
-                        onClick={() => void refreshAi(true)}
+                        onClick={() => void refreshAi("stage2")}
                         title="Re-run Stage 2 only using current memory & instructions — keeps your memory notes intact"
                         style={{ fontSize: metaSize }}
                         className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 hover:border-emerald-500 disabled:opacity-50 text-emerald-700 font-bold transition whitespace-nowrap flex-shrink-0"

@@ -7,7 +7,7 @@ import {
 import { generateStructured, resolveLlmTarget, type LlmProvider } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
 import { sanitizeError } from "@/lib/secrets";
-import { readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
+import { readAiHistoryLimit, readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
 import { loadVisionAttachments } from "@/lib/vision";
 import type { WaMessage } from "@/lib/wa-daemon";
 
@@ -262,7 +262,7 @@ export async function updateChatMemoryStage1(
 
   let newMessages: WaMessage[];
   if (opts?.force) {
-    newMessages = messages.filter(hasMemoryContent).slice(-20);
+    newMessages = messages.filter(hasMemoryContent).slice(-readAiHistoryLimit());
     if (newMessages.length === 0 && hasMemoryContent(targetMsg)) {
       newMessages = [targetMsg as WaMessage];
     }

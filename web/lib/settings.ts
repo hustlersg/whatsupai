@@ -28,6 +28,7 @@ export interface InstanceSettings {
   asr_model: string;
   instance_context: string; // optional per-number instructions/context (blank = generic)
   triage_debounce_seconds: number; // integer 0..300, default 0 (instant)
+  ai_history_limit: number; // integer 5..200, default 30 (messages read per AI run)
   retention_days: number; // integer >= 0, default 7 (0 = off/manual)
   images_enabled: boolean; // default true
   voice_enabled: boolean; // default true
@@ -38,6 +39,9 @@ export const DEFAULT_OUTPUT_TOKENS = 2048;
 export const MIN_OUTPUT_TOKENS = 256;
 export const MAX_OUTPUT_TOKENS = 65536;
 export const MAX_DEBOUNCE_SECONDS = 300;
+export const DEFAULT_AI_HISTORY_LIMIT = 30;
+export const MIN_AI_HISTORY_LIMIT = 5;
+export const MAX_AI_HISTORY_LIMIT = 200;
 
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   memory_provider: "",
@@ -50,6 +54,7 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   asr_model: "",
   instance_context: "",
   triage_debounce_seconds: 0,
+  ai_history_limit: DEFAULT_AI_HISTORY_LIMIT,
   retention_days: 7,
   images_enabled: true,
   voice_enabled: true,
@@ -67,6 +72,7 @@ const SETTINGS_KEYS = [
   "asr_model",
   "instance_context",
   "triage_debounce_seconds",
+  "ai_history_limit",
   "retention_days",
   "images_enabled",
   "voice_enabled",
@@ -136,6 +142,16 @@ function parseDebounceSeconds(value: string | undefined): number {
     : DEFAULT_INSTANCE_SETTINGS.triage_debounce_seconds;
 }
 
+function parseAiHistoryLimit(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") {
+    return DEFAULT_AI_HISTORY_LIMIT;
+  }
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= MIN_AI_HISTORY_LIMIT && parsed <= MAX_AI_HISTORY_LIMIT
+    ? parsed
+    : DEFAULT_AI_HISTORY_LIMIT;
+}
+
 function coerceSettings(raw: Record<string, string>): InstanceSettings {
   return {
     memory_provider: raw.memory_provider ?? DEFAULT_INSTANCE_SETTINGS.memory_provider,
@@ -148,6 +164,7 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
     asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
     instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
     triage_debounce_seconds: parseDebounceSeconds(raw.triage_debounce_seconds),
+    ai_history_limit: parseAiHistoryLimit(raw.ai_history_limit),
     retention_days: parseRetention(raw.retention_days),
     images_enabled: raw.images_enabled !== "false",
     voice_enabled: raw.voice_enabled !== "false",
@@ -176,6 +193,15 @@ export function readTriageDebounceSeconds(): number {
     return readInstanceSettings().triage_debounce_seconds;
   } catch {
     return 0;
+  }
+}
+
+/** Read how many recent messages Stage 1 & Stage 2 fetch per chat (5..200, default 30). */
+export function readAiHistoryLimit(): number {
+  try {
+    return readInstanceSettings().ai_history_limit;
+  } catch {
+    return DEFAULT_AI_HISTORY_LIMIT;
   }
 }
 

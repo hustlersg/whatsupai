@@ -20,6 +20,7 @@ import { enrichMessagesWithTranscripts } from "@/lib/asr";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { sanitizeError } from "@/lib/secrets";
 import {
+  readAiHistoryLimit,
   readInstanceSettings,
   readTriageDebounceSeconds,
   writeInstanceSettings,
@@ -247,7 +248,7 @@ async function triagePipeline(
     let stageHistory = history;
     if (stageHistory.length <= 1) {
       try {
-        const fetched = await fetchMessages(chatJid, 20);
+        const fetched = await fetchMessages(chatJid, readAiHistoryLimit());
         if (fetched.length > stageHistory.length) stageHistory = fetched;
       } catch (error) {
         console.error(
@@ -328,8 +329,7 @@ async function runTriageTask(
     let history = prefetchedHistory ?? [];
     if (history.length === 0) {
       try {
-        // 20 messages so Stage 1's first memory update sees real context.
-        history = await fetchMessages(chatJid, 20);
+        history = await fetchMessages(chatJid, readAiHistoryLimit());
       } catch (error) {
         console.error(
           "[triage-worker] history fetch failed:",
@@ -447,7 +447,7 @@ export async function syncAndSweepDirectChats(
         const chat = slice[index];
         index += 1;
         try {
-          const messages = await fetchMessages(chat.jid, 10);
+          const messages = await fetchMessages(chat.jid, readAiHistoryLimit());
           const latest = messages[messages.length - 1];
           if (!latest) continue;
           if (latest.from_me === 1) {
@@ -554,7 +554,7 @@ function scheduleDebouncedTriage(chatJid: string, fallbackMsg: WaMessage, delayS
     void (async () => {
       let messages: WaMessage[] = [];
       try {
-        messages = await fetchMessages(chatJid, 20);
+        messages = await fetchMessages(chatJid, readAiHistoryLimit());
       } catch {
         messages = [fallbackMsg];
       }
@@ -636,7 +636,7 @@ async function handleDaemonEvent(payload: {
         // unanswered latest message (an agent reply may already follow it).
         let messages: WaMessage[] = [];
         try {
-          messages = await fetchMessages(msg.chat_jid, 10);
+          messages = await fetchMessages(msg.chat_jid, readAiHistoryLimit());
         } catch {
           return;
         }
@@ -855,8 +855,10 @@ export function stopTriageWorker(): void {
   state.debounceTimers.clear();
 }
 
+export type RegenerateMode = "both" | "stage1" | "stage2";
+
 export interface RegenerateTriageResult {
-  row: TriageRow;
+  row: TriageRow | null;
   memory: ChatMemoryRow | null;
   instanceContext: string;
   chatInstructions: string;
@@ -864,10 +866,9 @@ export interface RegenerateTriageResult {
 }
 
 /**
- * Manually regenerate Stage 1 mini-memory and Stage 2 triage/drafts for one
- * conversation (triggered from the ReviewDrawer Refresh AI button after
- * editing per-chat custom instructions, memory notes, or API keys). Serialized
- * through the conversation's queue slot so it never races background SSE triage.
+ * Manually regenerate Stage 1 mini-memory, Stage 2 triage/drafts, or both for
+ * one conversation. Serialized through the conversation's queue slot so it
+ * never races background SSE triage.
  */
 export async function regenerateConversationTriage(
   chatJid: string,
@@ -876,6 +877,7 @@ export async function regenerateConversationTriage(
     instanceContext?: string;
     chatInstructions?: string;
     stage2Only?: boolean;
+    mode?: RegenerateMode;
   },
 ): Promise<RegenerateTriageResult> {
   reloadInstanceAndSharedEnv();
@@ -893,9 +895,10 @@ export async function regenerateConversationTriage(
     opts?.chatInstructions !== undefined
       ? opts.chatInstructions.trim()
       : (getChatMemory(chatJid)?.custom_instructions ?? "").trim();
+  const mode: RegenerateMode = opts?.mode ?? (opts?.stage2Only ? "stage2" : "both");
 
   return enqueueOnConversation(chatJid, async () => {
-    const rawHistory = await fetchMessages(chatJid, 30);
+    const rawHistory = await fetchMessages(chatJid, readAiHistoryLimit());
     if (rawHistory.length === 0) {
       throw new Error("No messages found for this conversation");
     }
@@ -921,14 +924,28 @@ export async function regenerateConversationTriage(
     const effectiveTarget = enriched.targetMsg;
 
     const warnings: string[] = [];
-    const memory = opts?.stage2Only
-      ? getChatMemory(chatJid)
-      : await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
-          force: true,
-          instanceContext: effectiveContext,
-          chatInstructions: effectiveChatInstructions,
-          onFallback: (reason) => warnings.push(reason),
-        });
+    const memory =
+      mode === "stage2"
+        ? getChatMemory(chatJid)
+        : await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
+            force: true,
+            instanceContext: effectiveContext,
+            chatInstructions: effectiveChatInstructions,
+            onFallback: (reason) => warnings.push(reason),
+          });
+
+    const existingRecord = opts?.triageId ? getTriageRecord(opts.triageId) : null;
+    if (mode === "stage1") {
+      notifyLocal();
+      return {
+        row: existingRecord,
+        memory,
+        instanceContext: effectiveContext,
+        chatInstructions: effectiveChatInstructions,
+        ...(warnings.length > 0 ? { warning: warnings.join(" | ") } : {}),
+      };
+    }
+
     let stage2Failed = false;
     const result = await classifyMessage(
       chatJid,
@@ -943,7 +960,6 @@ export async function regenerateConversationTriage(
       effectiveChatInstructions,
     );
 
-    const existingRecord = opts?.triageId ? getTriageRecord(opts.triageId) : null;
     const existingWasReal =
       Boolean(existingRecord) &&
       existingRecord?.extracted_entities?.mock !== true;

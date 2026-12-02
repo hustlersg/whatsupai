@@ -50,6 +50,7 @@ interface InstanceSettingsShape {
   asr_model: string;
   instance_context: string;
   triage_debounce_seconds: number;
+  ai_history_limit: number;
   retention_days: number;
   images_enabled: boolean;
   voice_enabled: boolean;
@@ -58,9 +59,12 @@ interface InstanceSettingsShape {
 
 const TOKEN_PRESETS = [2048, 4096, 8192] as const;
 const DEBOUNCE_PRESETS = [0, 10, 20, 30, 60] as const;
+const HISTORY_PRESETS = [10, 20, 30, 50, 100] as const;
 const MIN_OUTPUT_TOKENS = 256;
 const MAX_OUTPUT_TOKENS = 65536;
 const MAX_DEBOUNCE_SECONDS = 300;
+const MIN_AI_HISTORY_LIMIT = 5;
+const MAX_AI_HISTORY_LIMIT = 200;
 
 function clampOutputTokens(value: number): number {
   if (!Number.isFinite(value)) return 2048;
@@ -70,6 +74,11 @@ function clampOutputTokens(value: number): number {
 function clampDebounceSeconds(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(MAX_DEBOUNCE_SECONDS, Math.max(0, Math.round(value)));
+}
+
+function clampHistoryLimit(value: number): number {
+  if (!Number.isFinite(value)) return 30;
+  return Math.min(MAX_AI_HISTORY_LIMIT, Math.max(MIN_AI_HISTORY_LIMIT, Math.round(value)));
 }
 
 interface SettingsResponse {
@@ -388,6 +397,7 @@ export default function SettingsPanel() {
           asr_model: form.asr_model,
           instance_context: form.instance_context,
           triage_debounce_seconds: clampDebounceSeconds(form.triage_debounce_seconds ?? 0),
+          ai_history_limit: clampHistoryLimit(form.ai_history_limit ?? 30),
           retention_days: form.retention_days,
           images_enabled: form.images_enabled,
           voice_enabled: form.voice_enabled,
@@ -504,89 +514,194 @@ export default function SettingsPanel() {
           </div>
         )}
 
-        {/* PROVIDER STATUS & MODEL DISCOVERY */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-            <div>
-              <h2 className="font-bold text-slate-900">Provider status &amp; model discovery</h2>
-              <p className="text-xs text-slate-500">
-                Checked on the server — API keys never leave your machine.
-                {catalog && ` Last refreshed: ${formatRefreshedAt(catalog.refreshedAt)}`}
-              </p>
-            </div>
-            <button
-              onClick={refreshModels}
-              disabled={refreshing}
-              className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-sm transition"
-            >
-              {refreshing ? "Refreshing…" : "Refresh Models"}
-            </button>
+        {/* GROUP 1: MODELS & PROVIDERS */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-5">
+          <div className="border-b border-slate-100 pb-3">
+            <h2 className="font-bold text-base text-slate-900">1. Models &amp; Providers</h2>
+            <p className="text-xs text-slate-500">
+              API key status, model discovery, and Stage 1 / Stage 2 / Voice ASR models.
+            </p>
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {catalogEntries.length === 0 &&
-              realProviderKeys.map(([provider, info]) => (
+          {/* Provider status & model discovery */}
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">Provider status &amp; model discovery</h3>
+                <p className="text-xs text-slate-500">
+                  Checked on the server — API keys never leave your machine.
+                  {catalog && ` Last refreshed: ${formatRefreshedAt(catalog.refreshedAt)}`}
+                </p>
+              </div>
+              <button
+                onClick={refreshModels}
+                disabled={refreshing}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-sm transition"
+              >
+                {refreshing ? "Refreshing…" : "Refresh Models"}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {catalogEntries.length === 0 &&
+                realProviderKeys.map(([provider, info]) => (
+                  <div
+                    key={provider}
+                    className={`border rounded-full px-3 py-1.5 text-xs font-semibold flex items-center gap-2 ${
+                      info.configured ? STATUS_PILL.configured : STATUS_PILL["missing-key"]
+                    }`}
+                  >
+                    <span className="capitalize">{provider}</span>
+                    <span className="font-medium opacity-80">
+                      {info.configured ? "Key loaded" : "Missing Key"}
+                    </span>
+                  </div>
+                ))}
+              {catalogEntries.map((entry) => (
                 <div
-                  key={provider}
-                  className={`border rounded-full px-3 py-1.5 text-xs font-semibold flex items-center gap-2 ${
-                    info.configured ? STATUS_PILL.configured : STATUS_PILL["missing-key"]
-                  }`}
+                  key={entry.provider}
+                  title={entry.error ?? `${entry.modelCount} models discovered`}
+                  className={`border rounded-full px-3 py-1.5 text-xs font-semibold flex items-center gap-2 ${STATUS_PILL[entry.status]}`}
                 >
-                  <span className="capitalize">{provider}</span>
+                  <span className="capitalize">{entry.provider}</span>
                   <span className="font-medium opacity-80">
-                    {info.configured ? "Key loaded" : "Missing Key"}
+                    {STATUS_LABEL[entry.status]}
+                    {entry.status === "configured" ? ` · ${entry.modelCount}` : ""}
                   </span>
+                  {entry.error && <span className="opacity-75 truncate max-w-[220px]">{entry.error}</span>}
                 </div>
               ))}
-            {catalogEntries.map((entry) => (
-              <div
-                key={entry.provider}
-                title={entry.error ?? `${entry.modelCount} models discovered`}
-                className={`border rounded-full px-3 py-1.5 text-xs font-semibold flex items-center gap-2 ${STATUS_PILL[entry.status]}`}
-              >
-                <span className="capitalize">{entry.provider}</span>
-                <span className="font-medium opacity-80">
-                  {STATUS_LABEL[entry.status]}
-                  {entry.status === "configured" ? ` · ${entry.modelCount}` : ""}
-                </span>
-                {entry.error && <span className="opacity-75 truncate max-w-[220px]">{entry.error}</span>}
-              </div>
-            ))}
+            </div>
+            {catalogEntries.length === 0 ? (
+              <p className="text-xs text-slate-500 italic mt-2.5">
+                Click <strong>Refresh Models</strong> to load available models and capabilities.
+              </p>
+            ) : (
+              <p className="text-[11px] text-slate-400 mt-2.5">
+                Shows chat and multimodal models from each provider&apos;s catalog (non-chat
+                endpoints like <code className="font-mono">gemini-decision-1</code> are excluded).
+              </p>
+            )}
           </div>
-          {catalogEntries.length === 0 ? (
-            <p className="text-xs text-slate-500 italic mt-2.5">
-              Click <strong>Refresh Models</strong> to load available models and capabilities.
-            </p>
-          ) : (
-            <p className="text-[11px] text-slate-400 mt-2.5">
-              Shows chat and multimodal models from each provider&apos;s catalog (non-chat
-              endpoints like <code className="font-mono">gemini-decision-1</code> are excluded).
-            </p>
-          )}
+
+          {/* Stage 1, Stage 2, Voice Note ASR */}
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <RoleSection
+              title="Stage 1 — Memory model"
+              subtitle="Maintains each chat's rolling summary, key facts, and tone (MEMORY_PROVIDER / MEMORY_MODEL)."
+              provider={form.memory_provider}
+              model={form.memory_model}
+              maxTokens={form.memory_max_tokens ?? 2048}
+              maxTokensHint="2048 fits fast models; use 4096–8192 for thinking models."
+              resolvedProvider={data.resolved.memory.provider === "mock" ? "mock" : data.resolved.memory.provider}
+              resolved={data.resolved.memory}
+              catalog={catalog}
+              onProviderChange={(value) => setForm({ ...form, memory_provider: value })}
+              onModelChange={(value) => setForm({ ...form, memory_model: value })}
+              onMaxTokensChange={(value) => setForm({ ...form, memory_max_tokens: value })}
+            />
+            <RoleSection
+              title="Stage 2 — Draft model"
+              subtitle="Scores urgency, picks the action, and writes 2–3 reply drafts (DRAFT_PROVIDER / DRAFT_MODEL)."
+              provider={form.draft_provider}
+              model={form.draft_model}
+              maxTokens={form.draft_max_tokens ?? 2048}
+              maxTokensHint="Caps thinking + JSON output. Use 2048 for Flash-Lite, or 4096–8192 for thinking models (e.g. gemini-3.8-flash)."
+              resolvedProvider={data.resolved.draft.provider === "mock" ? "mock" : data.resolved.draft.provider}
+              resolved={data.resolved.draft}
+              catalog={catalog}
+              onProviderChange={(value) => setForm({ ...form, draft_provider: value })}
+              onModelChange={(value) => setForm({ ...form, draft_model: value })}
+              onMaxTokensChange={(value) => setForm({ ...form, draft_max_tokens: value })}
+            />
+            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
+              <div className="flex items-baseline justify-between gap-2 mb-3">
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">Voice Note ASR</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Transcribes voice notes into text before AI triage (ASR_PROVIDER / ASR_MODEL).
+                  </p>
+                </div>
+                {data.resolved.asr && (
+                  <div className="text-right">
+                    <p className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">Resolved now</p>
+                    <p className="text-xs font-mono text-slate-700">
+                      {data.resolved.asr.error ? (
+                        <span className="text-rose-600 font-semibold">{data.resolved.asr.provider} — error</span>
+                      ) : (
+                        `${data.resolved.asr.provider} / ${data.resolved.asr.model}`
+                      )}
+                    </p>
+                  </div>
+                )}
+              </div>
+              {data.resolved.asr?.error && (
+                <p className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1.5 mb-3">
+                  {data.resolved.asr.error}
+                </p>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Provider</span>
+                  <select
+                    value={form.asr_provider}
+                    onChange={(e) => setForm({ ...form, asr_provider: e.target.value })}
+                    className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {ASR_PROVIDER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Model</span>
+                  <input
+                    type="text"
+                    value={form.asr_model}
+                    onChange={(e) => setForm({ ...form, asr_model: e.target.value })}
+                    placeholder="whisper-1 / gemini-3.5-flash-lite / base"
+                    className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
         </section>
 
-        {/* PER-INSTANCE CONTEXT / INSTRUCTIONS */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h2 className="font-bold text-slate-900 mb-1">Instance context &amp; instructions</h2>
-          <p className="text-xs text-slate-500 mb-3">
-            Default instructions applied to all conversations on this WhatsApp number (leave blank
-            for generic replies). You can add per-chat custom instructions inside any chat&apos;s
-            Reply Overlay.
-          </p>
-          <textarea
-            rows={3}
-            value={form.instance_context}
-            onChange={(e) => setForm({ ...form, instance_context: e.target.value })}
-            placeholder="Optional: your role, reply tone, or key facts to extract across all chats (e.g. 'Sales desk — extract item, price, and timeline; keep replies concise')."
-            className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
-          />
-        </section>
+        {/* GROUP 2: AI BEHAVIOR & CONTEXT */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-5">
+          <div className="border-b border-slate-100 pb-3">
+            <h2 className="font-bold text-base text-slate-900">2. AI Behavior &amp; Context</h2>
+            <p className="text-xs text-slate-500">
+              Default instructions, per-chat cooldown, and how many recent messages the AI reads.
+            </p>
+          </div>
 
-        {/* BACKGROUND TRIAGE COOLDOWN (DEBOUNCE) */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Instance context & instructions */}
+          <div>
+            <h3 className="font-bold text-sm text-slate-900 mb-1">Instance context &amp; instructions</h3>
+            <p className="text-xs text-slate-500 mb-2.5">
+              Default instructions applied to all conversations on this WhatsApp number (leave blank
+              for generic replies). You can add per-chat custom instructions inside any chat&apos;s
+              Reply Overlay.
+            </p>
+            <textarea
+              rows={3}
+              value={form.instance_context}
+              onChange={(e) => setForm({ ...form, instance_context: e.target.value })}
+              placeholder="Optional: your role, reply tone, or key facts to extract across all chats (e.g. 'Sales desk — extract item, price, and timeline; keep replies concise')."
+              className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
+            />
+          </div>
+
+          {/* Background triage cooldown (per-chat debounce) */}
+          <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <h2 className="font-bold text-slate-900 mb-1">Background triage cooldown (per-chat debounce)</h2>
+              <h3 className="font-bold text-sm text-slate-900 mb-1">
+                Background triage cooldown (per-chat debounce)
+              </h3>
               <p className="text-xs text-slate-500">
                 Waits this long after a contact&apos;s last message before running AI, batching
                 rapid bursts into one call. Applies per chat only.
@@ -633,99 +748,69 @@ export default function SettingsPanel() {
               />
             </div>
           </div>
-        </section>
 
-        {/* ROLE MODELS */}
-        <section className="space-y-3">
-          <RoleSection
-            title="Stage 1 — Memory model"
-            subtitle="Maintains each chat's rolling summary, key facts, and tone (MEMORY_PROVIDER / MEMORY_MODEL)."
-            provider={form.memory_provider}
-            model={form.memory_model}
-            maxTokens={form.memory_max_tokens ?? 2048}
-            maxTokensHint="2048 fits fast models; use 4096–8192 for thinking models."
-            resolvedProvider={data.resolved.memory.provider === "mock" ? "mock" : data.resolved.memory.provider}
-            resolved={data.resolved.memory}
-            catalog={catalog}
-            onProviderChange={(value) => setForm({ ...form, memory_provider: value })}
-            onModelChange={(value) => setForm({ ...form, memory_model: value })}
-            onMaxTokensChange={(value) => setForm({ ...form, memory_max_tokens: value })}
-          />
-          <RoleSection
-            title="Stage 2 — Draft model"
-            subtitle="Scores urgency, picks the action, and writes 2–3 reply drafts (DRAFT_PROVIDER / DRAFT_MODEL)."
-            provider={form.draft_provider}
-            model={form.draft_model}
-            maxTokens={form.draft_max_tokens ?? 2048}
-            maxTokensHint="Caps thinking + JSON output. Use 2048 for Flash-Lite, or 4096–8192 for thinking models (e.g. gemini-3.8-flash)."
-            resolvedProvider={data.resolved.draft.provider === "mock" ? "mock" : data.resolved.draft.provider}
-            resolved={data.resolved.draft}
-            catalog={catalog}
-            onProviderChange={(value) => setForm({ ...form, draft_provider: value })}
-            onModelChange={(value) => setForm({ ...form, draft_model: value })}
-            onMaxTokensChange={(value) => setForm({ ...form, draft_max_tokens: value })}
-          />
-          <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
-            <div className="flex items-baseline justify-between gap-2 mb-3">
-              <div>
-                <h3 className="font-bold text-sm text-slate-900">Voice Note ASR</h3>
-                <p className="text-[11px] text-slate-500">
-                  Transcribes voice notes into text before AI triage (ASR_PROVIDER / ASR_MODEL).
-                </p>
-              </div>
-              {data.resolved.asr && (
-                <div className="text-right">
-                  <p className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">Resolved now</p>
-                  <p className="text-xs font-mono text-slate-700">
-                    {data.resolved.asr.error ? (
-                      <span className="text-rose-600 font-semibold">{data.resolved.asr.provider} — error</span>
-                    ) : (
-                      `${data.resolved.asr.provider} / ${data.resolved.asr.model}`
-                    )}
-                  </p>
-                </div>
-              )}
-            </div>
-            {data.resolved.asr?.error && (
-              <p className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1.5 mb-3">
-                {data.resolved.asr.error}
+          {/* AI message history window */}
+          <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h3 className="font-bold text-sm text-slate-900 mb-1">
+                AI message history window (latest messages)
+              </h3>
+              <p className="text-xs text-slate-500">
+                How many recent messages Stage 1 and Stage 2 read per chat (5–200). Higher values
+                give deeper context; lower values save tokens.
               </p>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Provider</span>
-                <select
-                  value={form.asr_provider}
-                  onChange={(e) => setForm({ ...form, asr_provider: e.target.value })}
-                  className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                >
-                  {ASR_PROVIDER_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block">
-                <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">ASR Model</span>
-                <input
-                  type="text"
-                  value={form.asr_model}
-                  onChange={(e) => setForm({ ...form, asr_model: e.target.value })}
-                  placeholder="whisper-1 / gemini-3.5-flash-lite / base"
-                  className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                />
-              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 flex-shrink-0">
+              {HISTORY_PRESETS.map((count) => {
+                const active = (form.ai_history_limit ?? 30) === count;
+                return (
+                  <button
+                    key={count}
+                    type="button"
+                    onClick={() => setForm({ ...form, ai_history_limit: count })}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold border transition ${
+                      active
+                        ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
+                        : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400"
+                    }`}
+                  >
+                    {count}
+                  </button>
+                );
+              })}
+              <input
+                type="number"
+                min={MIN_AI_HISTORY_LIMIT}
+                max={MAX_AI_HISTORY_LIMIT}
+                step={5}
+                aria-label="AI message history window"
+                value={form.ai_history_limit ?? 30}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  if (Number.isInteger(parsed)) {
+                    setForm({ ...form, ai_history_limit: parsed });
+                  }
+                }}
+                onBlur={() =>
+                  setForm({
+                    ...form,
+                    ai_history_limit: clampHistoryLimit(form.ai_history_limit ?? 30),
+                  })
+                }
+                className="w-20 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              />
             </div>
           </div>
         </section>
 
-        {/* STORAGE & MEDIA RETENTION */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
-          <h2 className="font-bold text-slate-900 mb-1">Storage &amp; media retention</h2>
-          <p className="text-xs text-slate-500 mb-4">
-            Prunes old raw payloads and downloaded media. Chat text and AI memory are always kept.
-          </p>
+        {/* GROUP 3: HOUSEKEEPING & MEDIA */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+          <div className="border-b border-slate-100 pb-3">
+            <h2 className="font-bold text-base text-slate-900">3. Housekeeping &amp; Media</h2>
+            <p className="text-xs text-slate-500">
+              Prunes old raw payloads and downloaded media. Chat text and AI memory are always kept.
+            </p>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="flex items-end gap-2">

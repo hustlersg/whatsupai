@@ -470,8 +470,9 @@ export function mockRegenerateConversation(
   instanceContext?: string,
   chatInstructions?: string,
   stage2Only?: boolean,
+  mode?: "both" | "stage1" | "stage2",
 ): {
-  card: DashboardCard;
+  card: DashboardCard | null;
   memory: ChatMemorySummary | null;
   instanceContext: string;
   chatInstructions: string;
@@ -479,6 +480,8 @@ export function mockRegenerateConversation(
   const s = mockState();
   const conv = s.conversations.find((c) => c.id === conversationId);
   if (!conv) return null;
+
+  const effectiveMode = mode ?? (stage2Only ? "stage2" : "both");
 
   if (instanceContext !== undefined) {
     writeInstanceSettings({ instance_context: instanceContext });
@@ -509,7 +512,7 @@ export function mockRegenerateConversation(
   const nowIso = new Date().toISOString();
   const combinedNote = effectiveChatInstructions || effectiveContext;
   let updatedMem: ChatMemorySummary | null = existingMem;
-  if (stage2Only) {
+  if (effectiveMode === "stage2") {
     if (existingMem) {
       updatedMem = {
         ...existingMem,
@@ -561,12 +564,23 @@ export function mockRegenerateConversation(
     s.memories[conversationId] = updatedMem;
   }
 
+  let record = s.triage.find((r) => r.conversation_id === conversationId && r.status === "pending_approval")
+    ?? s.triage.find((r) => r.conversation_id === conversationId);
+
+  if (effectiveMode === "stage1") {
+    notifyListeners();
+    return {
+      card: record ? cardFromTriage(record, record.status) : null,
+      memory: updatedMem,
+      instanceContext: effectiveContext,
+      chatInstructions: effectiveChatInstructions,
+    };
+  }
+
   const latestInbound = [...thread].reverse().find((m) => m.direction === "inbound");
   const latestText = latestInbound?.content ?? thread[thread.length - 1]?.content ?? "";
   const triage = mockTriageResult(latestText);
 
-  let record = s.triage.find((r) => r.conversation_id === conversationId && r.status === "pending_approval")
-    ?? s.triage.find((r) => r.conversation_id === conversationId);
   if (!record) {
     s.seq += 1;
     record = {
