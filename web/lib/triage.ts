@@ -320,7 +320,7 @@ export async function callTriageLLM(
     schemaName: "triage_result",
     systemPrompt: TRIAGE_SYSTEM_PROMPT,
     userPrompt,
-    maxTokens: 8192,
+    maxTokens: 2048,
     supportsStructuredOutputs,
     images: opts?.images,
   });

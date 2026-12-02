@@ -376,11 +376,106 @@ async function assertOk(res: Response, provider: string): Promise<void> {
   throw new Error(`${provider} request failed (HTTP ${res.status}): ${safeBody}`);
 }
 
-function parseMessageJson(raw: unknown, schema: z.ZodType<unknown>, provider: string): unknown {
+function toKeyValueArray(value: unknown): { key: string; value: string }[] | unknown {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item && typeof item === "object")
+      .map((item) => {
+        const rec = item as Record<string, unknown>;
+        return {
+          key: String(rec.key ?? rec.name ?? "").trim(),
+          value: rec.value === undefined || rec.value === null ? "" : String(rec.value),
+        };
+      })
+      .filter((item) => item.key.length > 0);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .filter(([k, v]) => k.trim().length > 0 && v !== null && v !== undefined && String(v).trim() !== "")
+      .map(([key, val]) => ({ key: key.trim(), value: String(val) }));
+  }
+  return value;
+}
+
+/**
+ * Normalize minor shape drift from non-strict models (e.g. Gemma returning
+ * `facts: { k: v }` instead of `[{ key, value }]`) before strict Zod parsing.
+ */
+export function normalizeLooseStructuredOutput(value: unknown, schemaName: string): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const obj = { ...(value as Record<string, unknown>) };
+
+  if (schemaName === "chat_memory_update") {
+    if ("facts" in obj) obj.facts = toKeyValueArray(obj.facts);
+    else obj.facts = [];
+    if (Array.isArray(obj.open_commitments)) {
+      obj.open_commitments = obj.open_commitments.map((v) => String(v).trim()).filter(Boolean).join("; ") || "-";
+    } else if (obj.open_commitments === undefined || obj.open_commitments === null || String(obj.open_commitments).trim() === "") {
+      obj.open_commitments = "-";
+    }
+    if (obj.tone === undefined || obj.tone === null || String(obj.tone).trim() === "") {
+      obj.tone = "-";
+    }
+    return obj;
+  }
+
+  if (schemaName === "triage_result") {
+    if ("extracted_details" in obj) obj.extracted_details = toKeyValueArray(obj.extracted_details);
+    else if ("extracted_entities" in obj) obj.extracted_details = toKeyValueArray(obj.extracted_entities);
+    else obj.extracted_details = [];
+
+    if (obj.urgency !== undefined) {
+      const n = Math.round(Number(obj.urgency));
+      if (Number.isFinite(n)) obj.urgency = Math.min(5, Math.max(1, n));
+    }
+    if (Array.isArray(obj.draft_replies)) {
+      const normalizedReplies = obj.draft_replies
+        .map((item, idx) => {
+          if (typeof item === "string") {
+            return { label: idx === 0 ? "Direct" : idx === 1 ? "Warm" : "Defer", text: item };
+          }
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            return {
+              label: String(rec.label ?? (idx === 0 ? "Direct" : idx === 1 ? "Warm" : "Defer")),
+              text: String(rec.text ?? rec.reply ?? ""),
+            };
+          }
+          return null;
+        })
+        .filter((x): x is { label: string; text: string } => x !== null)
+        .slice(0, 3);
+      if (normalizedReplies.length === 1) {
+        normalizedReplies.push({
+          label: "Alternative",
+          text: normalizedReplies[0].text,
+        });
+      }
+      obj.draft_replies = normalizedReplies;
+    }
+    if (
+      (obj.draft_reply === undefined || obj.draft_reply === null) &&
+      Array.isArray(obj.draft_replies) &&
+      obj.draft_replies.length > 0
+    ) {
+      obj.draft_reply = String((obj.draft_replies[0] as { text?: unknown }).text ?? "");
+    }
+    return obj;
+  }
+
+  return obj;
+}
+
+function parseMessageJson(
+  raw: unknown,
+  schema: z.ZodType<unknown>,
+  provider: string,
+  schemaName: string,
+): unknown {
   if (typeof raw !== "string" || !raw.trim()) {
     throw new Error(`${provider} returned no message content`);
   }
-  return schema.parse(stripNullsForZod(parseJsonLoose(raw)));
+  return schema.parse(normalizeLooseStructuredOutput(stripNullsForZod(parseJsonLoose(raw)), schemaName));
 }
 
 type AnthropicImageMediaType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
@@ -472,7 +567,9 @@ async function callOpenAI<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   });
   await assertOk(res, "OpenAI");
   const body = (await res.json()) as ChatCompletionResponse;
-  return opts.schema.parse(parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenAI")) as T;
+  return opts.schema.parse(
+    parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenAI", opts.schemaName),
+  ) as T;
 }
 
 interface GeminiResponse {
@@ -500,7 +597,9 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
     const payload: Record<string, unknown> = {
       contents: [{ role: "user", parts }],
     };
-    const genConfig: Record<string, unknown> = {};
+    const genConfig: Record<string, unknown> = {
+      maxOutputTokens: opts.maxTokens ?? 2048,
+    };
     if (useStructured) {
       payload.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
       genConfig.responseMimeType = "application/json";
@@ -511,9 +610,7 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
     if (includeThinkingMinimal && isGemma4) {
       genConfig.thinkingConfig = { thinkingLevel: "minimal" };
     }
-    if (Object.keys(genConfig).length > 0) {
-      payload.generationConfig = genConfig;
-    }
+    payload.generationConfig = genConfig;
     return payload;
   };
 
@@ -541,7 +638,9 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   const respParts = body.candidates?.[0]?.content?.parts ?? [];
   const text = respParts.map((p) => p.text ?? "").join("");
   if (!text.trim()) throw new Error("Gemini returned no candidate text");
-  return opts.schema.parse(stripNullsForZod(parseJsonLoose(text))) as T;
+  return opts.schema.parse(
+    normalizeLooseStructuredOutput(stripNullsForZod(parseJsonLoose(text)), opts.schemaName),
+  ) as T;
 }
 
 async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
@@ -574,7 +673,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
     await assertOk(res, "OpenRouter");
     const body = (await res.json()) as ChatCompletionResponse;
     return opts.schema.parse(
-      parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter"),
+      parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter", opts.schemaName),
     ) as T;
   };
 
@@ -618,7 +717,7 @@ async function callOpenRouter<T>(opts: GenerateStructuredOptions<T>): Promise<T>
   await assertOk(res, "OpenRouter");
   const body = (await res.json()) as ChatCompletionResponse;
   return opts.schema.parse(
-    parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter"),
+    parseMessageJson(body.choices?.[0]?.message?.content, opts.schema, "OpenRouter", opts.schemaName),
   ) as T;
 }
 
@@ -649,7 +748,7 @@ async function callOllama<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   await assertOk(res, "Ollama");
   const body = (await res.json()) as OllamaResponse;
   return opts.schema.parse(
-    parseMessageJson(body.message?.content, opts.schema, "Ollama"),
+    parseMessageJson(body.message?.content, opts.schema, "Ollama", opts.schemaName),
   ) as T;
 }
 

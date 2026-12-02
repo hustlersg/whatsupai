@@ -244,6 +244,15 @@ function RoleSection({
           </span>
         )}
       </div>
+      {/^gemma-/i.test(model.trim()) && (
+        <p className="mt-1.5 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+          Note: Gemma models do not enforce strict JSON schemas, and{" "}
+          <code className="font-mono">gemma-4-31b-it</code> can be slow or rate-limited on
+          Google&apos;s free tier. For fastest, most reliable triage, use{" "}
+          <code className="font-mono">gemini-3.5-flash-lite</code> or{" "}
+          <code className="font-mono">gemini-3.8-flash</code>.
+        </p>
+      )}
     </div>
   );
 }

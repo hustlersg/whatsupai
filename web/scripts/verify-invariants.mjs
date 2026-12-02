@@ -246,6 +246,59 @@ async function runPart2() {
       );
       return;
     }
+    if (req.method === "POST" && u.pathname.includes("gemma-4-26b-a4b-it:generateContent")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      summary: "Buyer One asked about viewing tomorrow.",
+                      facts: { name: "Buyer One", offer: "$20k" },
+                      open_commitments: ["confirm viewing"],
+                      tone: "direct",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && u.pathname.includes("gemma-4-31b-it:generateContent")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      category: "scheduling_followup",
+                      urgency: "4",
+                      extracted_details: { offer: "$20k" },
+                      summary: "Asking to view tomorrow.",
+                      recommended_action: "Confirm viewing slot.",
+                      draft_replies: [
+                        { label: "Direct", text: "Sure, tomorrow works!" },
+                        { label: "Warm", text: "Happy to arrange tomorrow!" },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: `Bad request at ${req.url}` } }));
   });
@@ -443,6 +496,30 @@ async function runPart2() {
       assert.ok(!geminiIds.includes(excluded), `non-chat model ${excluded} filtered out`);
     }
     console.log("PASS [Part 2.6]: Gemini model discovery pagination + non-chat filtering");
+
+    // 7. Non-strict Gemma object-shaped facts/extracted_details normalization
+    const gemmaSettings = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        memory_provider: "gemini",
+        memory_model: "gemma-4-26b-a4b-it",
+        draft_provider: "gemini",
+        draft_model: "gemma-4-31b-it",
+      }),
+    });
+    assert.equal(gemmaSettings.status, 200);
+    const regenGemma = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, triageId }),
+    });
+    assert.equal(regenGemma.status, 200);
+    assert.equal(regenGemma.body.warning, undefined, "object-shaped Gemma JSON parses with zero fallback");
+    assert.equal(regenGemma.body.memory?.facts?.offer, "$20k");
+    assert.equal(regenGemma.body.card?.entities?.offer, "$20k");
+    assert.equal(regenGemma.body.card?.urgencyScore, 4);
+    console.log("PASS [Part 2.7]: Gemma object-shaped facts/extracted_details normalization");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");
