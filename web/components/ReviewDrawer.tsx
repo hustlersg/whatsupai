@@ -504,7 +504,7 @@ export default function ReviewDrawer({
                   type="button"
                   disabled={regenBusy}
                   onClick={() => void refreshAi()}
-                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition"
+                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap flex-shrink-0"
                   style={{ fontSize: labelSize }}
                 >
                   {regenBusy ? "Regenerating…" : "Refresh AI"}
@@ -558,7 +558,7 @@ export default function ReviewDrawer({
                   type="button"
                   onClick={() => (memoryEditing ? cancelMemoryEdit() : setMemoryEditing(true))}
                   style={{ fontSize: metaSize }}
-                  className="font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition"
+                  className="font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition whitespace-nowrap flex-shrink-0"
                 >
                   {memoryEditing ? "Cancel Edit" : "Edit Notes"}
                 </button>
