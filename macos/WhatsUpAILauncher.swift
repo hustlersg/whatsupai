@@ -1640,6 +1640,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 func runSmokeTest() -> Int32 {
   let args = CommandLine.arguments
   let useMock = args.contains("--mock")
+  let fm = FileManager.default
+  var tempSupportDir: URL? = nil
+  if ProcessInfo.processInfo.environment["WHATSUPAI_APP_SUPPORT"]?.trimmingCharacters(in: .whitespaces).isEmpty ?? true {
+    let dir = fm.temporaryDirectory.appendingPathComponent("whatsupai-smoke-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    setenv("WHATSUPAI_APP_SUPPORT", dir.path, 1)
+    tempSupportDir = dir
+  }
+  defer {
+    if let dir = tempSupportDir {
+      try? fm.removeItem(at: dir)
+    }
+  }
+
   let controller = LauncherController()
   controller.onLog = { line in print(line) }
   // Use dedicated smoke ports so --smoke-test never collides with a live user session on :3001/:3101.
@@ -1656,7 +1670,6 @@ func runSmokeTest() -> Int32 {
   print("SMOKE: Node v\(node.version) at \(node.path)")
 
   // Verify Application Support layout exists and bundle Contents was not written to.
-  let fm = FileManager.default
   guard fm.fileExists(atPath: controller.paths.sharedEnvURL.path),
         fm.fileExists(atPath: controller.paths.launcherConfigURL.path)
   else {

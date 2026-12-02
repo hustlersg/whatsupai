@@ -216,6 +216,7 @@ async function runPart2() {
   // - generateContent returns 400 echoing ?key=... to verify C2.1 secret redaction
   const seenMaxOutputTokens = {};
   const seenPrompts = {};
+  const seenCallCounts = {};
   const gemini = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     let reqBody = "";
@@ -225,6 +226,7 @@ async function runPart2() {
         const parsed = JSON.parse(reqBody || "{}");
         const modelMatch = u.pathname.match(/\/models\/([^:]+):generateContent/);
         if (modelMatch) {
+          seenCallCounts[modelMatch[1]] = (seenCallCounts[modelMatch[1]] ?? 0) + 1;
           if (parsed?.generationConfig?.maxOutputTokens !== undefined) {
             seenMaxOutputTokens[modelMatch[1]] = parsed.generationConfig.maxOutputTokens;
           }
@@ -608,6 +610,49 @@ async function runPart2() {
       "thread endpoint returns persisted per-chat customInstructions",
     );
     console.log("PASS [Part 2.10]: Per-chat custom instructions layer cleanly over global Settings default");
+
+    // 11. Stage 2-only Refresh Drafts skips Stage 1 and preserves manual memory notes
+    const manualMem = await jsonFetch("http://127.0.0.1:4701/api/memory", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        summary: "Manual operator note — keep intact",
+      }),
+    });
+    assert.equal(manualMem.status, 200);
+    const stage1CallsBefore = seenCallCounts["gemma-4-26b-a4b-it"] ?? 0;
+    const stage2CallsBefore = seenCallCounts["gemma-4-31b-it"] ?? 0;
+    const regenDraftsOnly = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        stage2Only: true,
+      }),
+    });
+    assert.equal(regenDraftsOnly.status, 200);
+    assert.equal(
+      seenCallCounts["gemma-4-26b-a4b-it"] ?? 0,
+      stage1CallsBefore,
+      "stage2Only must skip Stage 1 LLM call",
+    );
+    assert.equal(
+      seenCallCounts["gemma-4-31b-it"] ?? 0,
+      stage2CallsBefore + 1,
+      "stage2Only must run Stage 2 LLM call",
+    );
+    assert.equal(
+      regenDraftsOnly.body.memory?.summary,
+      "Manual operator note — keep intact",
+      "stage2Only preserves manual memory notes",
+    );
+    assert.ok(
+      seenPrompts["gemma-4-31b-it"]?.includes("Manual operator note — keep intact"),
+      "stage2Only feeds preserved memory notes into Stage 2 prompt",
+    );
+    console.log("PASS [Part 2.11]: Stage 2-only Refresh Drafts skips Stage 1 and preserves memory notes");
 
     // 9. Per-chat triage debounce setting + POST /api/chats/send CSRF & reconcile
     const debounceSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {

@@ -871,7 +871,12 @@ export interface RegenerateTriageResult {
  */
 export async function regenerateConversationTriage(
   chatJid: string,
-  opts?: { triageId?: string; instanceContext?: string; chatInstructions?: string },
+  opts?: {
+    triageId?: string;
+    instanceContext?: string;
+    chatInstructions?: string;
+    stage2Only?: boolean;
+  },
 ): Promise<RegenerateTriageResult> {
   reloadInstanceAndSharedEnv();
   if (opts?.instanceContext !== undefined) {
@@ -916,12 +921,14 @@ export async function regenerateConversationTriage(
     const effectiveTarget = enriched.targetMsg;
 
     const warnings: string[] = [];
-    const memory = await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
-      force: true,
-      instanceContext: effectiveContext,
-      chatInstructions: effectiveChatInstructions,
-      onFallback: (reason) => warnings.push(reason),
-    });
+    const memory = opts?.stage2Only
+      ? getChatMemory(chatJid)
+      : await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
+          force: true,
+          instanceContext: effectiveContext,
+          chatInstructions: effectiveChatInstructions,
+          onFallback: (reason) => warnings.push(reason),
+        });
     let stage2Failed = false;
     const result = await classifyMessage(
       chatJid,

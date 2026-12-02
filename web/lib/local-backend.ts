@@ -316,7 +316,12 @@ export function localUpdateChatMemory(
 
 export async function localRegenerateConversation(
   conversationId: string,
-  opts?: { triageId?: string; instanceContext?: string; chatInstructions?: string },
+  opts?: {
+    triageId?: string;
+    instanceContext?: string;
+    chatInstructions?: string;
+    stage2Only?: boolean;
+  },
 ): Promise<{
   card: DashboardCard;
   memory: ChatMemorySummary | null;

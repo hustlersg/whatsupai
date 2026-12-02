@@ -469,6 +469,7 @@ export function mockRegenerateConversation(
   conversationId: string,
   instanceContext?: string,
   chatInstructions?: string,
+  stage2Only?: boolean,
 ): {
   card: DashboardCard;
   memory: ChatMemorySummary | null;
@@ -505,36 +506,60 @@ export function mockRegenerateConversation(
     chatInstructions !== undefined
       ? chatInstructions.trim()
       : (existingMem?.customInstructions ?? "").trim();
-  const existingRow = existingMem
-    ? {
-        conversation_id: existingMem.conversationId,
-        summary: existingMem.summary,
-        facts: existingMem.facts,
-        open_commitments: existingMem.open_commitments,
-        tone: existingMem.tone,
-        custom_instructions: existingMem.customInstructions ?? "",
-        last_message_ts: existingMem.last_message_ts,
-        updated_at: existingMem.updated_at,
-      }
-    : null;
-  const memUpdate = mockMemoryUpdate(existingRow, waMessages);
   const nowIso = new Date().toISOString();
   const combinedNote = effectiveChatInstructions || effectiveContext;
-  const updatedMem: ChatMemorySummary = {
-    conversationId,
-    summary: memUpdate.summary,
-    facts: {
-      ...memUpdate.facts,
-      ...(effectiveContext ? { default_context: effectiveContext.slice(0, 80) } : {}),
-      ...(effectiveChatInstructions ? { chat_instructions: effectiveChatInstructions.slice(0, 80) } : {}),
-    },
-    open_commitments: memUpdate.open_commitments,
-    tone: memUpdate.tone,
-    customInstructions: effectiveChatInstructions,
-    last_message_ts: Math.max(existingMem?.last_message_ts ?? 0, ...waMessages.map((m) => m.timestamp)),
-    updated_at: nowIso,
-  };
-  s.memories[conversationId] = updatedMem;
+  let updatedMem: ChatMemorySummary | null = existingMem;
+  if (stage2Only) {
+    if (existingMem) {
+      updatedMem = {
+        ...existingMem,
+        customInstructions: effectiveChatInstructions,
+        updated_at: chatInstructions !== undefined ? nowIso : existingMem.updated_at,
+      };
+      s.memories[conversationId] = updatedMem;
+    } else if (effectiveChatInstructions) {
+      updatedMem = {
+        conversationId,
+        summary: "",
+        facts: {},
+        open_commitments: "",
+        tone: "",
+        customInstructions: effectiveChatInstructions,
+        last_message_ts: 0,
+        updated_at: nowIso,
+      };
+      s.memories[conversationId] = updatedMem;
+    }
+  } else {
+    const existingRow = existingMem
+      ? {
+          conversation_id: existingMem.conversationId,
+          summary: existingMem.summary,
+          facts: existingMem.facts,
+          open_commitments: existingMem.open_commitments,
+          tone: existingMem.tone,
+          custom_instructions: existingMem.customInstructions ?? "",
+          last_message_ts: existingMem.last_message_ts,
+          updated_at: existingMem.updated_at,
+        }
+      : null;
+    const memUpdate = mockMemoryUpdate(existingRow, waMessages);
+    updatedMem = {
+      conversationId,
+      summary: memUpdate.summary,
+      facts: {
+        ...memUpdate.facts,
+        ...(effectiveContext ? { default_context: effectiveContext.slice(0, 80) } : {}),
+        ...(effectiveChatInstructions ? { chat_instructions: effectiveChatInstructions.slice(0, 80) } : {}),
+      },
+      open_commitments: memUpdate.open_commitments,
+      tone: memUpdate.tone,
+      customInstructions: effectiveChatInstructions,
+      last_message_ts: Math.max(existingMem?.last_message_ts ?? 0, ...waMessages.map((m) => m.timestamp)),
+      updated_at: nowIso,
+    };
+    s.memories[conversationId] = updatedMem;
+  }
 
   const latestInbound = [...thread].reverse().find((m) => m.direction === "inbound");
   const latestText = latestInbound?.content ?? thread[thread.length - 1]?.content ?? "";

@@ -183,13 +183,16 @@ export default function ReviewDrawer({
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
   );
 
-  // ---- Per-chat custom instructions + Refresh AI ----
+  // ---- Per-chat custom instructions + Refresh All AI / Refresh Drafts ----
   const [chatInstructionsDraft, setChatInstructionsDraft] = useState(
     memory?.customInstructions ?? "",
   );
   const [regenBusy, setRegenBusy] = useState(false);
+  const [draftsBusy, setDraftsBusy] = useState(false);
   const [regenError, setRegenError] = useState<string | null>(null);
+  const [draftsError, setDraftsError] = useState<string | null>(null);
   const [regenFlash, setRegenFlash] = useState(false);
+  const [draftsFlash, setDraftsFlash] = useState(false);
 
   useEffect(() => {
     setChatInstructionsDraft(memory?.customInstructions ?? "");
@@ -197,7 +200,9 @@ export default function ReviewDrawer({
 
   useEffect(() => {
     setRegenError(null);
+    setDraftsError(null);
     setRegenFlash(false);
+    setDraftsFlash(false);
   }, [card.conversationId]);
 
   // ---- Per-chat mini-memory (Stage 1) view + edit ----
@@ -303,11 +308,17 @@ export default function ReviewDrawer({
     }
   };
 
-  const refreshAi = async (): Promise<void> => {
-    if (regenBusy) return;
-    setRegenBusy(true);
-    setRegenError(null);
-    setRegenFlash(false);
+  const refreshAi = async (stage2Only = false): Promise<void> => {
+    if (regenBusy || draftsBusy) return;
+    if (stage2Only) {
+      setDraftsBusy(true);
+      setDraftsError(null);
+      setDraftsFlash(false);
+    } else {
+      setRegenBusy(true);
+      setRegenError(null);
+      setRegenFlash(false);
+    }
     try {
       if (memoryEditing) {
         const saved = await persistMemoryEdits();
@@ -323,6 +334,7 @@ export default function ReviewDrawer({
           conversationId: card.conversationId,
           triageId: card.triageId,
           chatInstructions: chatInstructionsDraft,
+          ...(stage2Only ? { stage2Only: true } : {}),
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -335,12 +347,17 @@ export default function ReviewDrawer({
         message?: string;
       };
       if (!res.ok || !body.ok || !body.card) {
-        throw new Error(body.message ?? `Refresh AI failed (${res.status})`);
+        throw new Error(
+          body.message ?? `${stage2Only ? "Refresh Drafts" : "Refresh All AI"} failed (${res.status})`,
+        );
       }
       if (body.warning) {
-        setRegenError(
-          `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`,
-        );
+        const msg = `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`;
+        if (stage2Only) setDraftsError(msg);
+        else setRegenError(msg);
+      } else if (stage2Only) {
+        setDraftsFlash(true);
+        window.setTimeout(() => setDraftsFlash(false), 2500);
       } else {
         setRegenFlash(true);
         window.setTimeout(() => setRegenFlash(false), 2500);
@@ -351,9 +368,13 @@ export default function ReviewDrawer({
         typeof body.instanceContext === "string" ? body.instanceContext : instanceContext,
       );
     } catch (e) {
-      setRegenError(e instanceof Error ? e.message : "Refresh AI failed");
+      const msg =
+        e instanceof Error ? e.message : stage2Only ? "Refresh Drafts failed" : "Refresh All AI failed";
+      if (stage2Only) setDraftsError(msg);
+      else setRegenError(msg);
     } finally {
-      setRegenBusy(false);
+      if (stage2Only) setDraftsBusy(false);
+      else setRegenBusy(false);
     }
   };
 
@@ -502,12 +523,13 @@ export default function ReviewDrawer({
                 </div>
                 <button
                   type="button"
-                  disabled={regenBusy}
-                  onClick={() => void refreshAi()}
+                  disabled={regenBusy || draftsBusy}
+                  onClick={() => void refreshAi(false)}
+                  title="Re-run Stage 1 memory + Stage 2 urgency & reply drafts for this chat"
                   className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap flex-shrink-0"
                   style={{ fontSize: labelSize }}
                 >
-                  {regenBusy ? "Regenerating…" : "Refresh AI"}
+                  {regenBusy ? "Refreshing…" : "Refresh All AI"}
                 </button>
               </div>
               <div className={`bg-white border border-slate-200 rounded-xl ${cardPad}`}>
@@ -708,7 +730,7 @@ export default function ReviewDrawer({
                         Generated with <code className="font-mono">[MOCK]</code> fallback — Mock
                         Mode is on, no API key is loaded, or the model errored/timed out. Check
                         Settings or <code className="font-mono">logs/web.log</code>, then click{" "}
-                        <strong>Refresh AI</strong> above.
+                        <strong>Refresh All AI</strong> above.
                       </div>
                     )}
                     {(card.category || toneText) && (
@@ -920,13 +942,40 @@ export default function ReviewDrawer({
               {canApproveOrDismiss ? (
                 <>
                   <section className={compact ? "space-y-1.5" : "space-y-2"}>
-                    <label
-                      htmlFor="drawer-draft"
-                      style={{ fontSize: labelSize }}
-                      className="font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
-                    >
-                      Suggested WhatsApp Draft Reply (editable)
-                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <label
+                          htmlFor="drawer-draft"
+                          style={{ fontSize: labelSize }}
+                          className="font-bold uppercase tracking-wider text-slate-700"
+                        >
+                          Suggested WhatsApp Draft Reply (editable)
+                        </label>
+                        {draftsFlash && (
+                          <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                            Drafts refreshed.
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={regenBusy || draftsBusy}
+                        onClick={() => void refreshAi(true)}
+                        title="Re-run Stage 2 only using current memory & instructions — keeps your memory notes intact"
+                        style={{ fontSize: metaSize }}
+                        className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 hover:border-emerald-500 disabled:opacity-50 text-emerald-700 font-bold transition whitespace-nowrap flex-shrink-0"
+                      >
+                        {draftsBusy ? "Refreshing…" : "Refresh Drafts"}
+                      </button>
+                    </div>
+                    {draftsError && (
+                      <div
+                        style={{ fontSize: metaSize }}
+                        className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2"
+                      >
+                        {draftsError}
+                      </div>
+                    )}
                     {draftOptions.length > 0 && (
                       <div className="flex flex-col gap-1.5">
                         {draftOptions.map((opt, i) => {
