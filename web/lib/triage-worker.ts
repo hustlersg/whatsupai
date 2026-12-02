@@ -3,6 +3,7 @@ import {
   type ChatMemoryRow,
   type InsertTriageInput,
   type TriageRow,
+  getTriageRecord,
   hasTriageRecord,
   recordInboundTriageAtomic,
   reconcileOutboundMessage,
@@ -159,13 +160,16 @@ async function classifyMessage(
   targetMsg: WaMessage,
   memoryContext?: string,
   instanceContext?: string,
+  onFallback?: (reason: string) => void,
 ): Promise<TriageResult> {
   if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
   const contextText = history
     .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
     .join("\n");
+  let targetLabel = "draft";
   try {
     const target = resolveLlmTarget("draft");
+    targetLabel = `${target.provider}/${target.model}`;
     if (target.provider === "mock") return mockTriageResult(targetMsg.text ?? "");
     const images = await loadVisionAttachments(
       chatJid,
@@ -182,10 +186,12 @@ async function classifyMessage(
       images,
     });
   } catch (error) {
+    const reason = sanitizeError(error);
     console.error(
       "[triage-worker] LLM triage failed; falling back to heuristics:",
-      sanitizeError(error),
+      reason,
     );
+    onFallback?.(`Stage 2 (${targetLabel}): ${reason}`);
     return mockTriageResult(targetMsg.text ?? "");
   }
 }
@@ -799,6 +805,7 @@ export interface RegenerateTriageResult {
   row: TriageRow;
   memory: ChatMemoryRow | null;
   instanceContext: string;
+  warning?: string;
 }
 
 /**
@@ -846,35 +853,55 @@ export async function regenerateConversationTriage(
     const stageHistory = enriched.messages;
     const effectiveTarget = enriched.targetMsg;
 
+    const warnings: string[] = [];
     const memory = await updateChatMemoryStage1(chatJid, stageHistory, effectiveTarget, {
       force: true,
       instanceContext: effectiveContext,
+      onFallback: (reason) => warnings.push(reason),
     });
+    let stage2Failed = false;
     const result = await classifyMessage(
       chatJid,
       stageHistory,
       effectiveTarget,
       formatMemoryForPrompt(memory),
       effectiveContext,
+      (reason) => {
+        stage2Failed = true;
+        warnings.push(reason);
+      },
     );
 
-    const row = upsertRegeneratedTriageAtomic({
-      id: opts?.triageId || `${chatJid}|${effectiveTarget.id}`,
-      targetTriageId: opts?.triageId,
-      message_id: effectiveTarget.id,
-      conversation_id: chatJid,
-      category: result.category,
-      urgency_score: result.urgency,
-      extracted_entities: result.extracted_entities,
-      summary: result.summary,
-      recommended_action: result.recommended_action,
-      draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
-      draft_options: result.draft_replies,
-      raw_message: targetMsg.text,
-      created_at: createdAt,
-    });
+    const existingRecord = opts?.triageId ? getTriageRecord(opts.triageId) : null;
+    const existingWasReal =
+      Boolean(existingRecord) &&
+      existingRecord?.extracted_entities?.mock !== true;
+
+    const row =
+      stage2Failed && existingWasReal && existingRecord
+        ? existingRecord
+        : upsertRegeneratedTriageAtomic({
+            id: opts?.triageId || `${chatJid}|${effectiveTarget.id}`,
+            targetTriageId: opts?.triageId,
+            message_id: effectiveTarget.id,
+            conversation_id: chatJid,
+            category: result.category,
+            urgency_score: result.urgency,
+            extracted_entities: result.extracted_entities,
+            summary: result.summary,
+            recommended_action: result.recommended_action,
+            draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
+            draft_options: result.draft_replies,
+            raw_message: targetMsg.text,
+            created_at: createdAt,
+          });
 
     notifyLocal();
-    return { row, memory, instanceContext: effectiveContext };
+    return {
+      row,
+      memory,
+      instanceContext: effectiveContext,
+      ...(warnings.length > 0 ? { warning: warnings.join(" | ") } : {}),
+    };
   });
 }

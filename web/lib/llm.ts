@@ -348,7 +348,8 @@ export interface GenerateStructuredOptions<T> {
   images?: ImageAttachment[];
 }
 
-const REQUEST_TIMEOUT_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 45_000;
+const GEMINI_RETRY_DELAY_MS = 1_500;
 
 /** Extract a JSON value from a possibly-fence-wrapped / prose-wrapped string. */
 export function parseJsonLoose(text: string): unknown {
@@ -485,6 +486,7 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   const url =
     `${baseUrl}/models/${encodeURIComponent(opts.model)}:generateContent?key=${process.env.GEMINI_API_KEY}`;
   const useStructured = opts.supportsStructuredOutputs !== false;
+  const isGemma4 = /^gemma-4/i.test(opts.model);
   const promptText = useStructured
     ? opts.userPrompt
     : `${opts.systemPrompt}\n\nRespond with ONLY a JSON object (no markdown fences) matching this JSON schema:\n` +
@@ -493,22 +495,47 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
   for (const img of opts.images ?? []) {
     parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
   }
-  const payload: Record<string, unknown> = {
-    contents: [{ role: "user", parts }],
-  };
-  if (useStructured) {
-    payload.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
-    payload.generationConfig = {
-      responseMimeType: "application/json",
-      responseSchema: toGeminiSchema(opts.schema),
+
+  const buildPayload = (includeThinkingMinimal: boolean): Record<string, unknown> => {
+    const payload: Record<string, unknown> = {
+      contents: [{ role: "user", parts }],
     };
+    const genConfig: Record<string, unknown> = {};
+    if (useStructured) {
+      payload.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
+      genConfig.responseMimeType = "application/json";
+      genConfig.responseSchema = toGeminiSchema(opts.schema);
+    }
+    // Gemma 4 defaults to high thinking on the Gemini API, which can exceed
+    // interactive timeouts on JSON extraction; "minimal" disables thinking.
+    if (includeThinkingMinimal && isGemma4) {
+      genConfig.thinkingConfig = { thinkingLevel: "minimal" };
+    }
+    if (Object.keys(genConfig).length > 0) {
+      payload.generationConfig = genConfig;
+    }
+    return payload;
+  };
+
+  const sendOnce = async (includeThinkingMinimal: boolean): Promise<Response> =>
+    fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(buildPayload(includeThinkingMinimal)),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+  let res = await sendOnce(true);
+  if (res.status === 400 && isGemma4) {
+    const bodyText = await res.clone().text().catch(() => "");
+    if (/thinking/i.test(bodyText)) {
+      res = await sendOnce(false);
+    }
   }
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
+  if (res.status === 503 || res.status === 429) {
+    await new Promise((r) => setTimeout(r, GEMINI_RETRY_DELAY_MS));
+    res = await sendOnce(true);
+  }
   await assertOk(res, "Gemini");
   const body = (await res.json()) as GeminiResponse;
   const respParts = body.candidates?.[0]?.content?.parts ?? [];

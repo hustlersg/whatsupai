@@ -191,7 +191,7 @@ interface GeminiModelsResponse {
 }
 
 const GEMINI_NON_CHAT_RE =
-  /(?:^|-)(?:tts|imagen|veo|embedding|aqa|robotics|computer-use|deep-research|live|transcribe|translate|image|nano-banana|omni|native-audio|genie)(?:-|$)/i;
+  /(?:^|-)(?:tts|imagen|veo|lyria|antigravity|embedding|aqa|robotics|computer-use|deep-research|live|transcribe|translate|image|nano-banana|omni|native-audio|genie)(?:-|$)/i;
 
 async function discoverGemini(models: DiscoveredModel[]): Promise<void> {
   const baseUrl = (

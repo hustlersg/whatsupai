@@ -313,13 +313,20 @@ export default function ReviewDrawer({
         card?: DashboardCard;
         memory?: ChatMemorySummary | null;
         instanceContext?: string;
+        warning?: string;
         message?: string;
       };
       if (!res.ok || !body.ok || !body.card) {
         throw new Error(body.message ?? `Refresh AI failed (${res.status})`);
       }
-      setRegenFlash(true);
-      window.setTimeout(() => setRegenFlash(false), 2500);
+      if (body.warning) {
+        setRegenError(
+          `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`,
+        );
+      } else {
+        setRegenFlash(true);
+        window.setTimeout(() => setRegenFlash(false), 2500);
+      }
       await onRegenerated(
         body.card,
         body.memory ?? null,
@@ -810,21 +817,28 @@ export default function ReviewDrawer({
 
           {/* Structured triage */}
           <section>
-            <span
-              style={{ fontSize: labelSize }}
-              className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-1.5"
-            >
-              Structured AI Triage Extraction
-            </span>
+            <div className="mb-1.5">
+              <span
+                style={{ fontSize: labelSize }}
+                className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"
+              >
+                Structured AI Triage Extraction
+              </span>
+              <p style={{ fontSize: metaSize }} className="text-slate-400 mt-0.5">
+                Read-only AI analysis of the latest message (edit instructions above or notes in
+                Mini-Memory, then click <strong>Refresh AI</strong>).
+              </p>
+            </div>
             <div className={`bg-slate-50 rounded-xl border border-slate-200 ${cardPad}`}>
               {isMockCard && (
                 <div
                   style={{ fontSize: metaSize }}
                   className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2.5 py-1.5"
                 >
-                  Generated with mock fallback — add an API key in{" "}
-                  <code className="font-mono">shared.env</code> (and uncheck Mock Mode in the
-                  launcher), then click <strong>Refresh AI</strong> above.
+                  Generated with mock fallback — either Mock Mode is on, no API key is loaded, or
+                  the selected model returned an error/timeout (check Settings or{" "}
+                  <code className="font-mono">logs/web.log</code>, then click{" "}
+                  <strong>Refresh AI</strong> above).
                 </div>
               )}
               <div>
@@ -864,7 +878,7 @@ export default function ReviewDrawer({
               Suggested WhatsApp Draft Reply (editable)
             </label>
             {draftOptions.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-col gap-2">
                 {draftOptions.map((opt, i) => {
                   const selected = draft === opt.text;
                   return (
@@ -874,19 +888,27 @@ export default function ReviewDrawer({
                       title={opt.text || "(no reply — dismiss)"}
                       onClick={() => setDraft(opt.text)}
                       style={{ fontSize: Math.max(11, fontSize - 1) }}
-                      className={`flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full border font-semibold transition ${
+                      className={`w-full text-left flex items-start gap-2.5 px-3 py-2 rounded-xl border font-semibold transition ${
                         selected
                           ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
                           : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400 hover:text-emerald-700"
                       }`}
                     >
-                      <span>{opt.label}</span>
                       <span
-                        className={`max-w-[240px] truncate font-normal ${
-                          selected ? "text-emerald-100" : "text-slate-400"
+                        className={`flex-shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          selected
+                            ? "bg-emerald-700/70 text-white"
+                            : "bg-slate-100 text-slate-700"
                         }`}
                       >
-                        {opt.text ? opt.text.slice(0, 60) : "(no reply)"}
+                        {opt.label}
+                      </span>
+                      <span
+                        className={`flex-1 min-w-0 whitespace-normal break-words leading-snug font-normal ${
+                          selected ? "text-emerald-50" : "text-slate-600"
+                        }`}
+                      >
+                        {opt.text || "(no reply — dismiss)"}
                       </span>
                     </button>
                   );

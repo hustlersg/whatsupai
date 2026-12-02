@@ -243,6 +243,8 @@ export interface UpdateMemoryOptions {
   force?: boolean;
   /** Optional per-instance instructions/context override. */
   instanceContext?: string;
+  /** Optional callback invoked with a sanitized reason when LLM falls back to heuristics. */
+  onFallback?: (reason: string) => void;
 }
 
 export async function updateChatMemoryStage1(
@@ -320,10 +322,12 @@ export async function updateChatMemoryStage1(
         tone: parsed.tone.trim(),
       };
     } catch (error) {
+      const reason = sanitizeError(error);
       console.error(
         "[memory] Stage 1 LLM update failed; falling back to heuristics:",
-        sanitizeError(error),
+        reason,
       );
+      opts?.onFallback?.(`Stage 1 (${target.provider}/${target.model}): ${reason}`);
       update = mockMemoryUpdate(existing, newMessages);
     }
   }

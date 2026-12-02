@@ -239,6 +239,8 @@ async function runPart2() {
           models: [
             { name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"] },
             { name: "models/gemini-3.1-flash-tts-preview", displayName: "TTS", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/lyria-3.5", displayName: "Lyria 3.5", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/antigravity-preview-09-2026", displayName: "Antigravity", supportedGenerationMethods: ["generateContent"] },
           ],
         }),
       );
@@ -396,6 +398,10 @@ async function runPart2() {
     assert.equal(regen.body.ok, true);
     assert.equal(regen.body.instanceContext, "Car export desk — extract offer and handover date");
     assert.ok(regen.body.card?.draftOptions?.length >= 2, "regenerated card includes 2-3 draft options");
+    assert.ok(
+      typeof regen.body.warning === "string" && regen.body.warning.includes("Stage 2"),
+      "regenerate surfaces sanitized fallback warning when LLM fails",
+    );
     const threadAfter = await jsonFetch(
       `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
     );
@@ -430,6 +436,8 @@ async function runPart2() {
       "gemini-live-2.5-flash",
       "gemini-2.5-flash-image",
       "gemini-3.1-flash-tts-preview",
+      "lyria-3.5",
+      "antigravity-preview-09-2026",
       "gemini-embedding-001",
     ]) {
       assert.ok(!geminiIds.includes(excluded), `non-chat model ${excluded} filtered out`);
