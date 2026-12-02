@@ -18,8 +18,10 @@ interface Props {
     instanceContext: string,
   ) => void | Promise<void>;
   error: string | null;
+  justSent?: boolean;
   onClose: () => void;
   onApprove: (draftText: string) => void | Promise<void>;
+  onSendFollowUp: (text: string) => Promise<boolean>;
   onDismiss: () => void | Promise<void>;
   onHandle: () => void | Promise<void>;
 }
@@ -73,12 +75,16 @@ export default function ReviewDrawer({
   onMemorySaved,
   onRegenerated,
   error,
+  justSent = false,
   onClose,
   onApprove,
+  onSendFollowUp,
   onDismiss,
   onHandle,
 }: Props) {
   const [draft, setDraft] = useState(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
+  const [followUp, setFollowUp] = useState("");
+  const [followUpFlash, setFollowUpFlash] = useState(false);
   const [busy, setBusy] = useState(false);
 
   // ---- Overlay typography & density ----
@@ -137,6 +143,27 @@ export default function ReviewDrawer({
     setDraft(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
     setBusy(false);
   }, [card]);
+
+  useEffect(() => {
+    setFollowUp("");
+    setFollowUpFlash(false);
+  }, [card.conversationId]);
+
+  const sendFollowUpNow = async () => {
+    const trimmed = followUp.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    try {
+      const ok = await onSendFollowUp(trimmed);
+      if (ok) {
+        setFollowUp("");
+        setFollowUpFlash(true);
+        window.setTimeout(() => setFollowUpFlash(false), 2500);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const run = async (fn: () => void | Promise<void>) => {
     if (busy) return;
@@ -879,82 +906,75 @@ export default function ReviewDrawer({
                 </div>
               )}
 
-              <section className={compact ? "space-y-1.5" : "space-y-2"}>
-                <label
-                  htmlFor="drawer-draft"
-                  style={{ fontSize: labelSize }}
-                  className="font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
-                >
-                  Suggested WhatsApp Draft Reply (editable)
-                </label>
-                {draftOptions.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    {draftOptions.map((opt, i) => {
-                      const selected = draft === opt.text;
-                      return (
-                        <button
-                          key={`${opt.label}-${i}`}
-                          type="button"
-                          title={opt.text || "(no reply — dismiss)"}
-                          onClick={() => setDraft(opt.text)}
-                          style={{ fontSize: Math.max(11, fontSize - 1) }}
-                          className={`w-full text-left flex items-start gap-2.5 px-3 py-1.5 rounded-xl border font-semibold transition ${
-                            selected
-                              ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
-                              : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400 hover:text-emerald-700"
-                          }`}
-                        >
-                          <span
-                            className={`flex-shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold ${
-                              selected
-                                ? "bg-emerald-700/70 text-white"
-                                : "bg-slate-100 text-slate-700"
-                            }`}
-                          >
-                            {opt.label}
-                          </span>
-                          <span
-                            className={`flex-1 min-w-0 whitespace-normal break-words leading-snug font-normal ${
-                              selected ? "text-emerald-50" : "text-slate-600"
-                            }`}
-                          >
-                            {opt.text || "(no reply — dismiss)"}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                <textarea
-                  id="drawer-draft"
-                  rows={compact ? 2 : 3}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  style={bodyTextStyle}
-                  className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
-                    compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
-                  }`}
-                />
-              </section>
-
-              {/* Action Buttons directly under Editable Draft Box */}
-              <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
-                <button
-                  onClick={onClose}
-                  className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-100 rounded-xl text-slate-700 text-xs font-semibold transition"
-                >
-                  Cancel
-                </button>
-                <div className="flex flex-wrap items-center gap-2">
-                  {!hasActions && statusPill && (
-                    <span
-                      className={`text-xs font-bold px-3 py-1.5 rounded-full ${statusPill.className}`}
+              {canApproveOrDismiss ? (
+                <>
+                  <section className={compact ? "space-y-1.5" : "space-y-2"}>
+                    <label
+                      htmlFor="drawer-draft"
+                      style={{ fontSize: labelSize }}
+                      className="font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
                     >
-                      {statusPill.label}
-                    </span>
-                  )}
-                  {canApproveOrDismiss && (
-                    <>
+                      Suggested WhatsApp Draft Reply (editable)
+                    </label>
+                    {draftOptions.length > 0 && (
+                      <div className="flex flex-col gap-1.5">
+                        {draftOptions.map((opt, i) => {
+                          const selected = draft === opt.text;
+                          return (
+                            <button
+                              key={`${opt.label}-${i}`}
+                              type="button"
+                              title={opt.text || "(no reply — dismiss)"}
+                              onClick={() => setDraft(opt.text)}
+                              style={{ fontSize: Math.max(11, fontSize - 1) }}
+                              className={`w-full text-left flex items-start gap-2.5 px-3 py-1.5 rounded-xl border font-semibold transition ${
+                                selected
+                                  ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
+                                  : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400 hover:text-emerald-700"
+                              }`}
+                            >
+                              <span
+                                className={`flex-shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                                  selected
+                                    ? "bg-emerald-700/70 text-white"
+                                    : "bg-slate-100 text-slate-700"
+                                }`}
+                              >
+                                {opt.label}
+                              </span>
+                              <span
+                                className={`flex-1 min-w-0 whitespace-normal break-words leading-snug font-normal ${
+                                  selected ? "text-emerald-50" : "text-slate-600"
+                                }`}
+                              >
+                                {opt.text || "(no reply — dismiss)"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <textarea
+                      id="drawer-draft"
+                      rows={compact ? 2 : 3}
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      style={bodyTextStyle}
+                      className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                        compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
+                      }`}
+                    />
+                  </section>
+
+                  {/* Action Buttons directly under Editable Draft Box */}
+                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      onClick={onClose}
+                      className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-100 rounded-xl text-slate-700 text-xs font-semibold transition"
+                    >
+                      Cancel
+                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         disabled={busy}
                         onClick={() => run(onDismiss)}
@@ -969,19 +989,97 @@ export default function ReviewDrawer({
                       >
                         {busy ? "Working…" : "Approve & Send to WhatsApp"}
                       </button>
-                    </>
-                  )}
-                  {canHandle && (
-                    <button
-                      disabled={busy}
-                      onClick={() => run(onHandle)}
-                      className="px-4 py-2.5 border border-slate-400 bg-white hover:bg-slate-100 text-slate-800 rounded-xl text-xs font-bold transition disabled:opacity-50"
+                      {canHandle && (
+                        <button
+                          disabled={busy}
+                          onClick={() => run(onHandle)}
+                          className="px-4 py-2.5 border border-slate-400 bg-white hover:bg-slate-100 text-slate-800 rounded-xl text-xs font-bold transition disabled:opacity-50"
+                        >
+                          Mark Handled
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {justSent && (
+                    <div
+                      style={{ fontSize: metaSize }}
+                      className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl px-3 py-2 font-medium"
                     >
-                      Mark Handled
-                    </button>
+                      Sent to WhatsApp — card moved to <strong>Pending on Recipient</strong>. Type a quick follow-up below or click <strong>Done</strong>.
+                    </div>
                   )}
-                </div>
-              </div>
+                  <section className={compact ? "space-y-1.5" : "space-y-2"}>
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="drawer-followup"
+                        style={{ fontSize: labelSize }}
+                        className="font-bold uppercase tracking-wider text-slate-700"
+                      >
+                        Send Follow-up Message
+                      </label>
+                      {followUpFlash && (
+                        <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                          Follow-up sent.
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      id="drawer-followup"
+                      rows={compact ? 2 : 3}
+                      value={followUp}
+                      onChange={(e) => setFollowUp(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void sendFollowUpNow();
+                        }
+                      }}
+                      style={bodyTextStyle}
+                      placeholder="Type a follow-up WhatsApp message… (Enter to send, Shift+Enter for newline)"
+                      className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                        compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
+                      }`}
+                    />
+                  </section>
+                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      onClick={onClose}
+                      className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-100 rounded-xl text-slate-700 text-xs font-semibold transition"
+                    >
+                      Done
+                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!hasActions && statusPill && (
+                        <span
+                          className={`text-xs font-bold px-3 py-1.5 rounded-full ${statusPill.className}`}
+                        >
+                          {statusPill.label}
+                        </span>
+                      )}
+                      {canHandle && (
+                        <button
+                          disabled={busy}
+                          onClick={() => run(onHandle)}
+                          className="px-4 py-2.5 border border-slate-400 bg-white hover:bg-slate-100 text-slate-800 rounded-xl text-xs font-bold transition disabled:opacity-50"
+                        >
+                          Mark Handled
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy || !followUp.trim()}
+                        onClick={() => void sendFollowUpNow()}
+                        className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white rounded-xl text-xs font-bold shadow-md transition"
+                      >
+                        {busy ? "Sending…" : "Send Follow-up"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

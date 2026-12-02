@@ -11,6 +11,8 @@ interface Props {
   handled: DashboardCard[];
   dismissed: DashboardCard[];
   onChanged: () => void;
+  resetWidthsTick?: number;
+  onCustomWidthsChange?: (hasCustom: boolean) => void;
 }
 
 const ACTION_URGENCY_ORDER = (a: DashboardCard, b: DashboardCard) =>
@@ -43,6 +45,7 @@ interface ColumnProps {
   dotClass: string;
   badge: "rose" | "slate";
   suffix?: string;
+  headerAction?: React.ReactNode;
   cards: DashboardCard[];
   tone: "normal" | "muted";
   width: number;
@@ -59,6 +62,7 @@ function Column({
   dotClass,
   badge,
   suffix,
+  headerAction,
   cards,
   tone,
   width,
@@ -126,7 +130,12 @@ function Column({
             {cards.length}
           </span>
         </div>
-        {suffix && <span className="text-[11px] text-slate-500 font-medium flex-shrink-0">{suffix}</span>}
+        {(suffix || headerAction) && (
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            {suffix && <span className="text-[11px] text-slate-500 font-medium">{suffix}</span>}
+            {headerAction}
+          </div>
+        )}
       </div>
       <div className="flex-1 overflow-y-auto space-y-3 pr-1">
         {cards.length === 0 && (
@@ -157,6 +166,8 @@ export default function KanbanBoard({
   handled,
   dismissed,
   onChanged,
+  resetWidthsTick = 0,
+  onCustomWidthsChange,
 }: Props) {
   const [active, setActive] = useState<DashboardCard | null>(null);
   const activeConvRef = useRef<string | null>(null);
@@ -165,7 +176,11 @@ export default function KanbanBoard({
   const [memory, setMemory] = useState<ChatMemorySummary | null>(null);
   const [instanceContext, setInstanceContext] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [justSent, setJustSent] = useState(false);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkWarning, setBulkWarning] = useState<string | null>(null);
+  const bulkCancelRef = useRef(false);
   const [colWidths, setColWidths] = useState<Record<ColumnId, number>>({
     action: DEFAULT_COL_WIDTH,
     pending: DEFAULT_COL_WIDTH,
@@ -202,25 +217,30 @@ export default function KanbanBoard({
     });
   }, []);
 
-  const resetColWidths = useCallback(() => {
-    const defaults: Record<ColumnId, number> = {
+  useEffect(() => {
+    if (resetWidthsTick <= 0) return;
+    setColWidths({
       action: DEFAULT_COL_WIDTH,
       pending: DEFAULT_COL_WIDTH,
       handled: DEFAULT_COL_WIDTH,
       dismissed: DEFAULT_COL_WIDTH,
-    };
-    setColWidths(defaults);
+    });
     try {
       window.localStorage.removeItem(COL_WIDTHS_KEY);
     } catch {}
-  }, []);
+  }, [resetWidthsTick]);
 
   const hasCustomWidths = Object.values(colWidths).some((w) => w !== DEFAULT_COL_WIDTH);
+
+  useEffect(() => {
+    onCustomWidthsChange?.(hasCustomWidths);
+  }, [hasCustomWidths, onCustomWidthsChange]);
 
   const openDrawer = useCallback((card: DashboardCard) => {
     setActive(card);
     activeConvRef.current = card.conversationId;
     setActionError(null);
+    setJustSent(false);
     setThread([]);
     setThreadLoading(true);
     setMemory(card.memory ?? null);
@@ -248,7 +268,11 @@ export default function KanbanBoard({
   // Esc closes the drawer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { activeConvRef.current = null; setActive(null); }
+      if (e.key === "Escape") {
+        activeConvRef.current = null;
+        setActive(null);
+        setJustSent(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -257,10 +281,16 @@ export default function KanbanBoard({
   const closeDrawer = () => {
     activeConvRef.current = null;
     setActive(null);
+    setJustSent(false);
   };
 
   const doAction = useCallback(
-    async (card: DashboardCard, action: "approve" | "dismiss" | "handle", draftText?: string): Promise<void> => {
+    async (
+      card: DashboardCard,
+      action: "approve" | "dismiss" | "handle",
+      draftText?: string,
+      opts?: { keepOpen?: boolean },
+    ): Promise<void> => {
       setActionError(null);
       const cardKey = card.triageId ?? card.conversationId;
       setBusyCardId(cardKey);
@@ -276,8 +306,32 @@ export default function KanbanBoard({
         });
         const body = (await res.json()) as { message?: string };
         if (!res.ok) throw new Error(body.message ?? `Action failed (${res.status})`);
+        if (action === "approve" && opts?.keepOpen) {
+          const sentText = (draftText ?? card.draftReply ?? "").trim();
+          if (sentText) {
+            setThread((prev) => [
+              ...prev,
+              {
+                direction: "outbound",
+                content: sentText,
+                created_at: new Date().toISOString(),
+                senderName: null,
+                media: null,
+              },
+            ]);
+          }
+          setActive((prev) =>
+            prev && prev.conversationId === card.conversationId
+              ? { ...prev, kind: "conversation", status: "waiting_on_client" }
+              : prev,
+          );
+          setJustSent(true);
+          onChanged();
+          return;
+        }
         activeConvRef.current = null;
         setActive(null);
+        setJustSent(false);
         onChanged();
       } catch (e) {
         setActionError(e instanceof Error ? e.message : "Action failed");
@@ -287,6 +341,98 @@ export default function KanbanBoard({
     },
     [onChanged],
   );
+
+  const sendFollowUp = useCallback(
+    async (conversationId: string, text: string): Promise<boolean> => {
+      setActionError(null);
+      try {
+        const res = await fetch("/api/chats/send", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ conversationId, text }),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: ThreadMessage | string;
+        };
+        if (!res.ok || !body.ok) {
+          throw new Error(
+            typeof body.message === "string" ? body.message : `Send failed (${res.status})`,
+          );
+        }
+        const appended: ThreadMessage =
+          body.message && typeof body.message === "object"
+            ? body.message
+            : {
+                direction: "outbound",
+                content: text,
+                created_at: new Date().toISOString(),
+                senderName: null,
+                media: null,
+              };
+        setThread((prev) => [...prev, appended]);
+        onChanged();
+        return true;
+      } catch (e) {
+        setActionError(e instanceof Error ? e.message : "Follow-up send failed");
+        return false;
+      }
+    },
+    [onChanged],
+  );
+
+  const refreshAllPendingAi = useCallback(async () => {
+    if (bulkProgress) {
+      bulkCancelRef.current = true;
+      return;
+    }
+    const targets = [...actionNeeded].sort(ACTION_URGENCY_ORDER);
+    if (targets.length === 0) return;
+    bulkCancelRef.current = false;
+    setBulkWarning(null);
+    setBulkProgress({ done: 0, total: targets.length });
+    const warnings: string[] = [];
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (bulkCancelRef.current) break;
+        const card = targets[i];
+        try {
+          const res = await fetch("/api/triage/regenerate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              conversationId: card.conversationId,
+              triageId: card.triageId,
+            }),
+          });
+          const body = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            warning?: string;
+            message?: string;
+          };
+          if (!res.ok || !body.ok) {
+            warnings.push(`${card.displayName ?? card.conversationId}: ${body.message ?? `HTTP ${res.status}`}`);
+          } else if (body.warning) {
+            warnings.push(`${card.displayName ?? card.conversationId}: ${body.warning}`);
+          }
+        } catch (e) {
+          warnings.push(
+            `${card.displayName ?? card.conversationId}: ${e instanceof Error ? e.message : "failed"}`,
+          );
+        }
+        setBulkProgress({ done: i + 1, total: targets.length });
+        onChanged();
+      }
+      if (warnings.length > 0) {
+        setBulkWarning(
+          `Some cards fell back or failed during Refresh AI (${warnings.length}/${targets.length}): ${warnings[0]}`,
+        );
+      }
+    } finally {
+      setBulkProgress(null);
+      bulkCancelRef.current = false;
+    }
+  }, [actionNeeded, bulkProgress, onChanged]);
 
   const handleQuickApprove = useCallback(
     (c: DashboardCard, draftText: string) => {
@@ -304,14 +450,15 @@ export default function KanbanBoard({
 
   return (
     <section className="flex-1 overflow-x-auto p-4 sm:p-6 flex flex-col gap-3">
-      {hasCustomWidths && (
-        <div className="hidden sm:flex items-center justify-start sticky left-0">
+      {bulkWarning && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-xl px-4 py-2.5 flex items-center justify-between">
+          <span>{bulkWarning}</span>
           <button
             type="button"
-            onClick={resetColWidths}
-            className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 bg-white/80 border border-slate-300 rounded-lg px-2.5 py-1 transition"
+            onClick={() => setBulkWarning(null)}
+            className="font-bold px-2 hover:text-amber-950"
           >
-            Reset column widths
+            ✕
           </button>
         </div>
       )}
@@ -334,6 +481,22 @@ export default function KanbanBoard({
         dotClass="bg-rose-500 animate-pulse"
         badge="rose"
         suffix="Urgency Order"
+        headerAction={
+          actionNeeded.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void refreshAllPendingAi()}
+              title="Re-run Stage 1 + Stage 2 AI sequentially across all Action Needed cards to refresh urgency order and drafts"
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition ${
+                bulkProgress
+                  ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
+                  : "bg-white border-slate-300 text-slate-700 hover:border-emerald-500 hover:text-emerald-700"
+              }`}
+            >
+              {bulkProgress ? `Refreshing ${bulkProgress.done}/${bulkProgress.total} · Stop` : "Refresh AI"}
+            </button>
+          ) : null
+        }
         cards={[...actionNeeded].sort(ACTION_URGENCY_ORDER)}
         tone="normal"
         width={colWidths.action}
@@ -407,8 +570,10 @@ export default function KanbanBoard({
             onChanged();
           }}
           error={actionError}
+          justSent={justSent}
           onClose={closeDrawer}
-          onApprove={(draftText) => doAction(active, "approve", draftText)}
+          onApprove={(draftText) => doAction(active, "approve", draftText, { keepOpen: true })}
+          onSendFollowUp={(text) => sendFollowUp(active.conversationId, text)}
           onDismiss={() => doAction(active, "dismiss")}
           onHandle={() => doAction(active, "handle")}
         />

@@ -21,6 +21,9 @@ export default function DashboardPage() {
   const [live, setLive] = useState<"connecting" | "live" | "offline">("connecting");
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [realtimeTick, setRealtimeTick] = useState(0);
+  const [hasCustomColWidths, setHasCustomColWidths] = useState(false);
+  const [resetColWidthsTick, setResetColWidthsTick] = useState(0);
   const [instanceLabel, setInstanceLabel] = useState<string | null>(null);
   const [workerHealth, setWorkerHealth] = useState<{
     mock: boolean;
@@ -91,6 +94,7 @@ export default function DashboardPage() {
     es.addEventListener("ready", () => setLive("live"));
     const onChange = () => {
       setLive("live");
+      setRealtimeTick((n) => n + 1);
       refresh();
     };
     es.addEventListener("triage", onChange);
@@ -246,6 +250,15 @@ export default function DashboardPage() {
           </button>
         </div>
         <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2">
+          {tab === "kanban" && hasCustomColWidths && (
+            <button
+              type="button"
+              onClick={() => setResetColWidthsTick((n) => n + 1)}
+              className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg px-2.5 py-1 transition"
+            >
+              Reset column widths
+            </button>
+          )}
           <span>
             Auto-refresh: <strong className="text-emerald-600">Active</strong>
             {lastUpdatedAt && (
@@ -295,9 +308,15 @@ export default function DashboardPage() {
           handled={handled}
           dismissed={dismissed}
           onChanged={refresh}
+          resetWidthsTick={resetColWidthsTick}
+          onCustomWidthsChange={setHasCustomColWidths}
         />
       ) : tab === "chats" ? (
-        <AllChats chats={payload.chats ?? []} />
+        <AllChats
+          chats={payload.chats ?? []}
+          realtimeTick={realtimeTick}
+          onSent={refresh}
+        />
       ) : (
         <ContactDirectory contacts={payload.contacts} />
       )}

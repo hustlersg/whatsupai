@@ -585,12 +585,53 @@ export function mockTriageAction(
     notifyListeners();
     return { ok: true };
   }
-  void draftText;
+  const nowIso = new Date().toISOString();
+  const sentText = (draftText ?? record.draft_reply ?? "").trim();
+  if (sentText) {
+    const existingThread = s.threads[record.conversation_id] ?? mockThreadMessages(record.conversation_id) ?? [];
+    s.threads[record.conversation_id] = [
+      ...existingThread,
+      { direction: "outbound", content: sentText, created_at: nowIso },
+    ];
+  }
   record.status = "approved";
   conversation.status = "waiting_on_client";
-  conversation.last_message_at = new Date().toISOString();
+  conversation.last_message_at = nowIso;
   notifyListeners();
   return { ok: true };
+}
+
+export function mockSendChatMessage(
+  conversationId: string,
+  text: string,
+): { ok: true; message: ThreadMessage } | { ok: false; status: 400 | 404; message: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return { ok: false, status: 400, message: "Message text is required" };
+  const s = mockState();
+  const conv = s.conversations.find((c) => c.id === conversationId);
+  if (!conv) return { ok: false, status: 404, message: "Conversation not found" };
+
+  const nowIso = new Date().toISOString();
+  const existingThread = s.threads[conversationId] ?? mockThreadMessages(conversationId) ?? [];
+  const msg: ThreadMessage = {
+    direction: "outbound",
+    content: trimmed,
+    created_at: nowIso,
+    senderName: null,
+    media: null,
+  };
+  s.threads[conversationId] = [...existingThread, msg];
+  conv.last_message_at = nowIso;
+  for (const rec of s.triage) {
+    if (rec.conversation_id === conversationId && rec.status === "pending_approval") {
+      rec.status = "superseded";
+    }
+  }
+  if (conv.status !== "closed") {
+    conv.status = "waiting_on_client";
+  }
+  notifyListeners();
+  return { ok: true, message: msg };
 }
 
 // ---- In-process SSE emitter shared by triage-action and /api/realtime ----

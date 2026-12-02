@@ -17,7 +17,11 @@ import { resolveLlmTarget } from "@/lib/llm";
 import { enrichMessagesWithTranscripts } from "@/lib/asr";
 import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { sanitizeError } from "@/lib/secrets";
-import { readInstanceSettings, writeInstanceSettings } from "@/lib/settings";
+import {
+  readInstanceSettings,
+  readTriageDebounceSeconds,
+  writeInstanceSettings,
+} from "@/lib/settings";
 import { loadVisionAttachments } from "@/lib/vision";
 import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
 import {
@@ -75,6 +79,7 @@ interface CatchUpState {
 interface TriageWorkerState {
   inFlightByRecordId: Map<string, Promise<boolean>>;
   queueByConversation: Map<string, Promise<void>>;
+  debounceTimers: Map<string, ReturnType<typeof setTimeout>>;
   catchUp: CatchUpState;
   loop: WorkerLoopState;
   signalsInstalled: boolean;
@@ -89,6 +94,7 @@ function workerState(): TriageWorkerState {
     state = {
       inFlightByRecordId: new Map<string, Promise<boolean>>(),
       queueByConversation: new Map<string, Promise<void>>(),
+      debounceTimers: new Map<string, ReturnType<typeof setTimeout>>(),
       catchUp: { running: null, rerunRequested: false, lastRunAt: null },
       loop: {
         running: false,
@@ -102,6 +108,8 @@ function workerState(): TriageWorkerState {
       signalsInstalled: false,
     };
     g[WORKER_KEY] = state;
+  } else if (!state.debounceTimers) {
+    state.debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   }
   return state;
 }
@@ -523,6 +531,35 @@ function sleep(ms: number, signal: AbortSignal | null): Promise<void> {
   });
 }
 
+function clearDebounceTimer(chatJid: string): void {
+  const timers = workerState().debounceTimers;
+  const existing = timers.get(chatJid);
+  if (existing) {
+    clearTimeout(existing);
+    timers.delete(chatJid);
+  }
+}
+
+function scheduleDebouncedTriage(chatJid: string, fallbackMsg: WaMessage, delaySeconds: number): void {
+  clearDebounceTimer(chatJid);
+  const timer = setTimeout(() => {
+    workerState().debounceTimers.delete(chatJid);
+    void (async () => {
+      let messages: WaMessage[] = [];
+      try {
+        messages = await fetchMessages(chatJid, 20);
+      } catch {
+        messages = [fallbackMsg];
+      }
+      const latest = messages[messages.length - 1] ?? fallbackMsg;
+      if (latest.from_me === 1 || !isTriageableInbound(latest)) return;
+      await triageInboundMessage(chatJid, latest, messages);
+    })();
+  }, delaySeconds * 1000);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  workerState().debounceTimers.set(chatJid, timer);
+}
+
 /** Handle one parsed daemon event. Returns false when the payload is unknown. */
 async function handleDaemonEvent(payload: {
   type?: string;
@@ -573,6 +610,7 @@ async function handleDaemonEvent(payload: {
         // `append` = history backfill of old outbound messages — never a
         // signal that a current draft lost its slot.
         if (payload.source !== "append") {
+          clearDebounceTimer(msg.chat_jid);
           const changed = reconcileOutboundMessage(msg.chat_jid, createdAt);
           if (changed) {
             notifyLocalEvent("triage", {
@@ -601,7 +639,12 @@ async function handleDaemonEvent(payload: {
         }
         return;
       }
-      void triageInboundMessage(msg.chat_jid, msg);
+      const debounceSec = readTriageDebounceSeconds();
+      if (debounceSec > 0) {
+        scheduleDebouncedTriage(msg.chat_jid, msg, debounceSec);
+      } else {
+        void triageInboundMessage(msg.chat_jid, msg);
+      }
       return;
     }
     default:
@@ -799,6 +842,10 @@ export function stopTriageWorker(): void {
   state.loop.abort?.abort();
   state.loop.abort = null;
   state.loop.streamOpen = false;
+  for (const timer of state.debounceTimers.values()) {
+    clearTimeout(timer);
+  }
+  state.debounceTimers.clear();
 }
 
 export interface RegenerateTriageResult {

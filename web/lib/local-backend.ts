@@ -23,9 +23,11 @@ import {
   listTriageByStatus,
   listVoiceTranscripts,
   markOutboxFailed,
+  markOutboxSent,
+  reconcileOutboundMessage,
   updateChatMemoryNotes,
 } from "@/lib/crm-db";
-import { notifyLocal } from "@/lib/local-events";
+import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
 import { readInstanceSettings } from "@/lib/settings";
 import {
   ensureTriageWorkerStarted,
@@ -277,6 +279,7 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
       direction: m.from_me === 1 ? "outbound" : "inbound",
       content,
       created_at: new Date(m.timestamp * 1000).toISOString(),
+      senderName: m.from_me === 0 ? (m.push_name ?? null) : null,
       media,
     };
   });
@@ -463,4 +466,80 @@ export async function localTriageAction(
   } finally {
     inFlightApprovals.delete(triageId);
   }
+}
+
+export interface LocalSendChatResult {
+  ok: boolean;
+  status: number;
+  message?: ThreadMessage;
+  error?: string;
+}
+
+/**
+ * Send a human-typed message directly to any WhatsApp chat (direct or group)
+ * from All Chats or as a follow-up inside the Reply Overlay. Follows the
+ * outbox-first rule, reconciles any pending triage card for direct chats, and
+ * emits SSE updates without invoking any LLM.
+ */
+export async function localSendChatMessage(
+  conversationId: string,
+  text: string,
+): Promise<LocalSendChatResult> {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { ok: false, status: 400, error: "Message text is required" };
+  }
+  const toPhone = getContact(conversationId)?.phone ?? phoneFromJid(conversationId) ?? conversationId;
+  let outboxId: string;
+  try {
+    outboxId = insertOutbox({
+      conversation_id: conversationId,
+      to_phone: toPhone,
+      message_text: trimmed,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "Failed to queue outbox row";
+    return { ok: false, status: 500, error: msg };
+  }
+
+  try {
+    await sendText(conversationId, trimmed);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "Send via WhatsApp backend failed";
+    try {
+      markOutboxFailed(outboxId, msg);
+    } catch {}
+    return { ok: false, status: 503, error: msg };
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    markOutboxSent(outboxId);
+  } catch {}
+  try {
+    const changed = reconcileOutboundMessage(conversationId, nowIso);
+    if (changed) notifyLocal();
+  } catch {}
+  notifyLocalEvent("conversation", {
+    eventType: "message.new",
+    conversationId,
+    at: Date.now(),
+  });
+  notifyLocalEvent("outbox", {
+    eventType: "sent",
+    conversationId,
+    at: Date.now(),
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    message: {
+      direction: "outbound",
+      content: trimmed,
+      created_at: nowIso,
+      senderName: null,
+      media: null,
+    },
+  };
 }

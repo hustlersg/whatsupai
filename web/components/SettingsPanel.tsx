@@ -49,6 +49,7 @@ interface InstanceSettingsShape {
   asr_provider: string;
   asr_model: string;
   instance_context: string;
+  triage_debounce_seconds: number;
   retention_days: number;
   images_enabled: boolean;
   voice_enabled: boolean;
@@ -56,12 +57,19 @@ interface InstanceSettingsShape {
 }
 
 const TOKEN_PRESETS = [2048, 4096, 8192] as const;
+const DEBOUNCE_PRESETS = [0, 10, 20, 30, 60] as const;
 const MIN_OUTPUT_TOKENS = 256;
 const MAX_OUTPUT_TOKENS = 65536;
+const MAX_DEBOUNCE_SECONDS = 300;
 
 function clampOutputTokens(value: number): number {
   if (!Number.isFinite(value)) return 2048;
   return Math.min(MAX_OUTPUT_TOKENS, Math.max(MIN_OUTPUT_TOKENS, Math.round(value)));
+}
+
+function clampDebounceSeconds(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(MAX_DEBOUNCE_SECONDS, Math.max(0, Math.round(value)));
 }
 
 interface SettingsResponse {
@@ -380,6 +388,7 @@ export default function SettingsPanel() {
           asr_provider: form.asr_provider,
           asr_model: form.asr_model,
           instance_context: form.instance_context,
+          triage_debounce_seconds: clampDebounceSeconds(form.triage_debounce_seconds ?? 0),
           retention_days: form.retention_days,
           images_enabled: form.images_enabled,
           voice_enabled: form.voice_enabled,
@@ -575,6 +584,59 @@ export default function SettingsPanel() {
             placeholder="Optional: describe your role, tone, or specific facts to extract (e.g. 'Car export desk — extract vehicle, offer amount, handover date; keep replies concise')."
             className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
           />
+        </section>
+
+        {/* BACKGROUND TRIAGE COOLDOWN (DEBOUNCE) */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="font-bold text-slate-900 mb-1">Background triage cooldown (per-chat debounce)</h2>
+              <p className="text-xs text-slate-500">
+                Waits this many seconds after the last incoming message in a chat before running Stage 1 + Stage 2,
+                batching rapid multi-message bursts into one AI call. Strictly per-chat — other conversations are unaffected.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 flex-shrink-0">
+              {DEBOUNCE_PRESETS.map((sec) => {
+                const active = (form.triage_debounce_seconds ?? 0) === sec;
+                return (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setForm({ ...form, triage_debounce_seconds: sec })}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold border transition ${
+                      active
+                        ? "bg-emerald-600 border-emerald-600 text-white shadow-sm"
+                        : "bg-white border-slate-300 text-slate-700 hover:border-emerald-400"
+                    }`}
+                  >
+                    {sec === 0 ? "0s (Instant)" : `${sec}s`}
+                  </button>
+                );
+              })}
+              <input
+                type="number"
+                min={0}
+                max={MAX_DEBOUNCE_SECONDS}
+                step={5}
+                aria-label="Background triage cooldown seconds"
+                value={form.triage_debounce_seconds ?? 0}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  if (Number.isInteger(parsed)) {
+                    setForm({ ...form, triage_debounce_seconds: parsed });
+                  }
+                }}
+                onBlur={() =>
+                  setForm({
+                    ...form,
+                    triage_debounce_seconds: clampDebounceSeconds(form.triage_debounce_seconds ?? 0),
+                  })
+                }
+                className="w-20 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              />
+            </div>
+          </div>
         </section>
 
         {/* ROLE MODELS */}

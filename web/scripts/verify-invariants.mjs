@@ -554,6 +554,49 @@ async function runPart2() {
     assert.equal(seenMaxOutputTokens["gemma-4-26b-a4b-it"], 4096, "Stage 1 forwards memory_max_tokens");
     assert.equal(seenMaxOutputTokens["gemma-4-31b-it"], 8192, "Stage 2 forwards draft_max_tokens");
     console.log("PASS [Part 2.8]: Configurable Stage 1/2 maxOutputTokens persisted & forwarded");
+
+    // 9. Per-chat triage debounce setting + POST /api/chats/send CSRF & reconcile
+    const debounceSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ triage_debounce_seconds: 15 }),
+    });
+    assert.equal(debounceSet.status, 200);
+    assert.equal(debounceSet.body.settings?.triage_debounce_seconds, 15);
+    const debounceReset = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ triage_debounce_seconds: 0 }),
+    });
+    assert.equal(debounceReset.status, 200);
+    assert.equal(debounceReset.body.settings?.triage_debounce_seconds, 0);
+
+    const sendCsrf = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ conversationId: chat1, text: "Blocked" }),
+    });
+    assert.equal(sendCsrf.status, 403, "POST /api/chats/send rejects cross-origin CSRF");
+
+    const directSend = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, text: "Quick follow-up from All Chats" }),
+    });
+    assert.equal(directSend.status, 200, "POST /api/chats/send succeeds");
+    assert.equal(directSend.body.ok, true);
+    assert.equal(directSend.body.message?.content, "Quick follow-up from All Chats");
+    const boardAfterSend = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.equal(boardAfterSend.status, 200);
+    assert.ok(
+      !boardAfterSend.body.actionNeeded.some((c) => c.conversationId === chat1),
+      "manual send supersedes pending triage card",
+    );
+    assert.ok(
+      boardAfterSend.body.waitingOnClient.some((c) => c.conversationId === chat1),
+      "manual send moves conversation to waiting_on_client",
+    );
+    console.log("PASS [Part 2.9]: triage_debounce_seconds + POST /api/chats/send CSRF & reconcile");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

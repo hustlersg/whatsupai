@@ -27,6 +27,7 @@ export interface InstanceSettings {
   asr_provider: string;
   asr_model: string;
   instance_context: string; // optional per-number instructions/context (blank = generic)
+  triage_debounce_seconds: number; // integer 0..300, default 0 (instant)
   retention_days: number; // integer >= 0, default 7 (0 = off/manual)
   images_enabled: boolean; // default true
   voice_enabled: boolean; // default true
@@ -36,6 +37,7 @@ export interface InstanceSettings {
 export const DEFAULT_OUTPUT_TOKENS = 2048;
 export const MIN_OUTPUT_TOKENS = 256;
 export const MAX_OUTPUT_TOKENS = 65536;
+export const MAX_DEBOUNCE_SECONDS = 300;
 
 export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   memory_provider: "",
@@ -47,6 +49,7 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   asr_provider: "",
   asr_model: "",
   instance_context: "",
+  triage_debounce_seconds: 0,
   retention_days: 7,
   images_enabled: true,
   voice_enabled: true,
@@ -63,6 +66,7 @@ const SETTINGS_KEYS = [
   "asr_provider",
   "asr_model",
   "instance_context",
+  "triage_debounce_seconds",
   "retention_days",
   "images_enabled",
   "voice_enabled",
@@ -122,6 +126,16 @@ function parseMaxTokens(value: string | undefined): number {
     : DEFAULT_OUTPUT_TOKENS;
 }
 
+function parseDebounceSeconds(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") {
+    return DEFAULT_INSTANCE_SETTINGS.triage_debounce_seconds;
+  }
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_DEBOUNCE_SECONDS
+    ? parsed
+    : DEFAULT_INSTANCE_SETTINGS.triage_debounce_seconds;
+}
+
 function coerceSettings(raw: Record<string, string>): InstanceSettings {
   return {
     memory_provider: raw.memory_provider ?? DEFAULT_INSTANCE_SETTINGS.memory_provider,
@@ -133,6 +147,7 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
     asr_provider: raw.asr_provider ?? DEFAULT_INSTANCE_SETTINGS.asr_provider,
     asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
     instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
+    triage_debounce_seconds: parseDebounceSeconds(raw.triage_debounce_seconds),
     retention_days: parseRetention(raw.retention_days),
     images_enabled: raw.images_enabled !== "false",
     voice_enabled: raw.voice_enabled !== "false",
@@ -152,6 +167,15 @@ export function readRoleMaxTokens(role: "memory" | "draft"): number {
     return role === "memory" ? settings.memory_max_tokens : settings.draft_max_tokens;
   } catch {
     return DEFAULT_OUTPUT_TOKENS;
+  }
+}
+
+/** Read the per-chat inbound triage debounce delay in seconds (0 = instant). */
+export function readTriageDebounceSeconds(): number {
+  try {
+    return readInstanceSettings().triage_debounce_seconds;
+  } catch {
+    return 0;
   }
 }
 

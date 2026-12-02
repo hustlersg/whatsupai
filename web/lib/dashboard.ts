@@ -130,6 +130,7 @@ export interface ThreadMessage {
   direction: string;
   content: string;
   created_at: string;
+  senderName?: string | null;
   media?: ThreadMedia | null;
 }
 

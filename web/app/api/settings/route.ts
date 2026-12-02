@@ -6,6 +6,7 @@ import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { DEFAULT_MODELS, isLlmProvider, isProviderConfigured, LLM_PROVIDERS } from "@/lib/llm";
 import { getCachedModelCatalog } from "@/lib/model-discovery";
 import {
+  MAX_DEBOUNCE_SECONDS,
   MAX_OUTPUT_TOKENS,
   MIN_OUTPUT_TOKENS,
   pruneDaemonRaw,
@@ -52,6 +53,7 @@ const settingsPatchSchema = z
     asr_provider: asrProviderOrAuto,
     asr_model: z.string().max(200),
     instance_context: z.string().max(4000),
+    triage_debounce_seconds: z.number().int().min(0).max(MAX_DEBOUNCE_SECONDS),
     retention_days: z.number().int().min(0).max(3650),
     images_enabled: z.boolean(),
     voice_enabled: z.boolean(),
