@@ -467,11 +467,43 @@ final class LauncherController {
 
     isRunning = true
 
+    let spawnWeb = { [weak self] in
+      guard let self = self else { return }
+      guard self.isRunning, self.config.mode == .local, self.activeInstance.slug == inst.slug else { return }
+      self.webStatusText = "Starting on :\(inst.webPort)…"
+      var webEnv = childEnv
+      webEnv["HOSTNAME"] = "127.0.0.1"
+      webEnv["PORT"] = String(inst.webPort)
+      if inst.mockMode {
+        webEnv["TRIAGE_MOCK"] = "true"
+        webEnv.removeValue(forKey: "WA_BACKEND_URL")
+      } else {
+        webEnv.removeValue(forKey: "TRIAGE_MOCK")
+        webEnv["WA_BACKEND_URL"] = "http://127.0.0.1:\(inst.waPort)"
+      }
+
+      let webLogURL = instDir.appendingPathComponent("logs/web.log")
+      self.webProcess = self.spawnNodeProcess(
+        nodePath: node.path,
+        script: "server.js",
+        cwd: webDir,
+        env: webEnv,
+        logURL: webLogURL,
+        tag: "web",
+        handleOut: &self.webLogHandle
+      )
+      self.log("Spawned Next.js standalone server (:\(inst.webPort))")
+      self.startStatusPolling()
+      self.notifyState()
+    }
+
     if inst.mockMode {
       daemonStatusText = "Mock Mode (daemon skipped)"
       log("Starting '\(inst.slug)' in Mock Mode (no daemon, no crm.db writes)...")
+      spawnWeb()
     } else {
       daemonStatusText = "Starting on :\(inst.waPort)…"
+      webStatusText = "Waiting for daemon…"
       var daemonEnv = childEnv
       daemonEnv["HOST"] = "127.0.0.1"
       daemonEnv["PORT"] = String(inst.waPort)
@@ -489,34 +521,23 @@ final class LauncherController {
         handleOut: &daemonLogHandle
       )
       log("Spawned WhatsApp daemon (:\(inst.waPort), DATA_DIR=\(instDir.path))")
+      notifyState()
+
+      // Wait briefly for the daemon HTTP/SSE port to bind before starting Next.js
+      // so the background triage worker connects cleanly on its first attempt.
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+          guard let self = self, self.isRunning, self.daemonProcess?.isRunning == true else { break }
+          let (code, _) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.waPort)/api/status", timeout: 0.3)
+          if code == 200 { break }
+          Thread.sleep(forTimeInterval: 0.05)
+        }
+        DispatchQueue.main.async {
+          spawnWeb()
+        }
+      }
     }
-
-    webStatusText = "Starting on :\(inst.webPort)…"
-    var webEnv = childEnv
-    webEnv["HOSTNAME"] = "127.0.0.1"
-    webEnv["PORT"] = String(inst.webPort)
-    if inst.mockMode {
-      webEnv["TRIAGE_MOCK"] = "true"
-      webEnv.removeValue(forKey: "WA_BACKEND_URL")
-    } else {
-      webEnv.removeValue(forKey: "TRIAGE_MOCK")
-      webEnv["WA_BACKEND_URL"] = "http://127.0.0.1:\(inst.waPort)"
-    }
-
-    let webLogURL = instDir.appendingPathComponent("logs/web.log")
-    webProcess = spawnNodeProcess(
-      nodePath: node.path,
-      script: "server.js",
-      cwd: webDir,
-      env: webEnv,
-      logURL: webLogURL,
-      tag: "web",
-      handleOut: &webLogHandle
-    )
-    log("Spawned Next.js standalone server (:\(inst.webPort))")
-
-    startStatusPolling()
-    notifyState()
   }
 
   func stopLocalPreview() {
@@ -739,17 +760,32 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
   private let testRemoteBtn = NSButton(title: "Test Connection", target: nil, action: nil)
 
   private let logTextView = NSTextView()
+  private let rootStack = NSStackView()
+  private let headerRow = NSStackView()
+  private let localStack = NSStackView()
+  private let remoteStack = NSStackView()
+  private let instRow = NSStackView()
+  private let statusRowsStack = NSStackView()
+  private let btnRow = NSStackView()
+  private let urlRow = NSStackView()
+  private let remoteBtnRow = NSStackView()
+  private let logHeader = NSStackView()
+  private let logScroll = NSScrollView()
+  private let titleLabel = NSTextField(labelWithString: "WhatsUpAI")
+  private let subtitleLabel = NSTextField(labelWithString: "Multi-Instance WhatsApp AI Triage & Reply Launcher")
+  private let logTitle = NSTextField(labelWithString: "Runtime Logs")
+  private let clearBtn = NSButton(title: "Clear", target: nil, action: nil)
 
   init(controller: LauncherController) {
     self.controller = controller
     let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
+      contentRect: NSRect(x: 0, y: 0, width: 780, height: 640),
       styleMask: [.titled, .closable, .miniaturizable, .resizable],
       backing: .buffered,
       defer: false
     )
     window.title = "WhatsUpAI Launcher"
-    window.minSize = NSSize(width: 640, height: 520)
+    window.minSize = NSSize(width: 740, height: 580)
     window.center()
     super.init(window: window)
     window.delegate = self
@@ -760,80 +796,148 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
+  private func makeSpacer() -> NSView {
+    let v = NSView()
+    v.translatesAutoresizingMaskIntoConstraints = false
+    v.setContentHuggingPriority(.init(1), for: .horizontal)
+    v.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return v
+  }
+
+  private func pinContainerVertical(_ view: NSView) {
+    // Containers must resist compression without forcing 1000 hugging over their children.
+    view.setContentHuggingPriority(.defaultHigh, for: .vertical)
+    view.setContentCompressionResistancePriority(.required, for: .vertical)
+  }
+
+  private func pinLeafVertical(_ view: NSView) {
+    view.setContentHuggingPriority(.required, for: .vertical)
+    view.setContentCompressionResistancePriority(.required, for: .vertical)
+  }
+
+  private func makeStatusRow(key: String, valueLabel: NSTextField) -> NSStackView {
+    let row = NSStackView()
+    row.orientation = .horizontal
+    row.alignment = .firstBaseline
+    row.spacing = 10
+    row.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(row)
+
+    let keyLabel = makeKeyLabel(key)
+    keyLabel.translatesAutoresizingMaskIntoConstraints = false
+    keyLabel.widthAnchor.constraint(equalToConstant: 130).isActive = true
+    pinLeafVertical(keyLabel)
+
+    valueLabel.translatesAutoresizingMaskIntoConstraints = false
+    pinLeafVertical(valueLabel)
+
+    row.addArrangedSubview(keyLabel)
+    row.addArrangedSubview(valueLabel)
+    return row
+  }
+
   private func buildUI() {
     guard let content = window?.contentView else { return }
 
-    let root = NSStackView()
-    root.orientation = .vertical
-    root.alignment = .leading
-    root.spacing = 12
-    root.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
-    root.translatesAutoresizingMaskIntoConstraints = false
-    content.addSubview(root)
+    rootStack.orientation = .vertical
+    rootStack.alignment = .leading
+    rootStack.spacing = 12
+    rootStack.detachesHiddenViews = true
+    rootStack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
+    rootStack.translatesAutoresizingMaskIntoConstraints = false
+    content.addSubview(rootStack)
     NSLayoutConstraint.activate([
-      root.topAnchor.constraint(equalTo: content.topAnchor),
-      root.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-      root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-      root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+      rootStack.topAnchor.constraint(equalTo: content.topAnchor),
+      rootStack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      rootStack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      rootStack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
     ])
 
     // Header row
-    let headerRow = NSStackView()
     headerRow.orientation = .horizontal
     headerRow.alignment = .centerY
     headerRow.distribution = .fill
+    headerRow.spacing = 12
     headerRow.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(headerRow)
 
     let titleStack = NSStackView()
     titleStack.orientation = .vertical
     titleStack.alignment = .leading
     titleStack.spacing = 2
-    let titleLabel = NSTextField(labelWithString: "WhatsUpAI")
+    titleStack.translatesAutoresizingMaskIntoConstraints = false
     titleLabel.font = NSFont.systemFont(ofSize: 20, weight: .bold)
-    let subtitleLabel = NSTextField(labelWithString: "Multi-Instance WhatsApp AI Triage & Reply Launcher")
+    titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    pinLeafVertical(titleLabel)
     subtitleLabel.font = NSFont.systemFont(ofSize: 12)
     subtitleLabel.textColor = .secondaryLabelColor
+    subtitleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    pinLeafVertical(subtitleLabel)
     titleStack.addArrangedSubview(titleLabel)
     titleStack.addArrangedSubview(subtitleLabel)
+    pinContainerVertical(titleStack)
 
     nodeBadge.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
     nodeBadge.textColor = .secondaryLabelColor
     nodeBadge.alignment = .right
+    nodeBadge.lineBreakMode = .byTruncatingMiddle
+    nodeBadge.maximumNumberOfLines = 1
+    nodeBadge.cell?.truncatesLastVisibleLine = true
+    nodeBadge.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    pinLeafVertical(nodeBadge)
 
     headerRow.addArrangedSubview(titleStack)
-    headerRow.addArrangedSubview(NSView())
+    headerRow.addArrangedSubview(makeSpacer())
     headerRow.addArrangedSubview(nodeBadge)
-    root.addArrangedSubview(headerRow)
-    headerRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
+    rootStack.addArrangedSubview(headerRow)
+    headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
 
     // Mode switcher
     modeControl.target = self
     modeControl.action = #selector(onModeChanged)
     modeControl.segmentStyle = .rounded
-    root.addArrangedSubview(modeControl)
-    modeControl.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
+    modeControl.translatesAutoresizingMaskIntoConstraints = false
+    pinLeafVertical(modeControl)
+    rootStack.addArrangedSubview(modeControl)
+    modeControl.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
 
-    // Stage 1 Local Preview Box
+    // Stage 1 Local Preview Box (keep default contentView and pin stack inside it)
     localBox.title = "Stage 1 — Local Preview (macOS)"
     localBox.boxType = .primary
-    let localStack = NSStackView()
+    localBox.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(localBox)
+
     localStack.orientation = .vertical
     localStack.alignment = .leading
     localStack.spacing = 10
-    localStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+    localStack.detachesHiddenViews = true
+    localStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 14, right: 14)
     localStack.translatesAutoresizingMaskIntoConstraints = false
-    localBox.contentView = localStack
+    if let boxContent = localBox.contentView {
+      boxContent.addSubview(localStack)
+      NSLayoutConstraint.activate([
+        localStack.topAnchor.constraint(equalTo: boxContent.topAnchor),
+        localStack.leadingAnchor.constraint(equalTo: boxContent.leadingAnchor),
+        localStack.trailingAnchor.constraint(equalTo: boxContent.trailingAnchor),
+        localStack.bottomAnchor.constraint(equalTo: boxContent.bottomAnchor),
+      ])
+    }
 
-    let instRow = NSStackView()
     instRow.orientation = .horizontal
+    instRow.alignment = .centerY
     instRow.spacing = 8
+    instRow.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(instRow)
     let instLabel = NSTextField(labelWithString: "Instance:")
     instLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    pinLeafVertical(instLabel)
     instancePopup.target = self
     instancePopup.action = #selector(onInstanceChanged)
+    pinLeafVertical(instancePopup)
     addInstanceBtn.target = self
     addInstanceBtn.action = #selector(onAddInstance)
     addInstanceBtn.bezelStyle = .rounded
+    pinLeafVertical(addInstanceBtn)
     instRow.addArrangedSubview(instLabel)
     instRow.addArrangedSubview(instancePopup)
     instRow.addArrangedSubview(addInstanceBtn)
@@ -841,30 +945,48 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
 
     mockCheckbox.target = self
     mockCheckbox.action = #selector(onMockToggled)
+    pinLeafVertical(mockCheckbox)
     localStack.addArrangedSubview(mockCheckbox)
 
-    let grid = NSGridView(views: [
-      [makeKeyLabel("WhatsApp Daemon:"), daemonStatusLabel],
-      [makeKeyLabel("Next.js Web:"), webStatusLabel],
-      [makeKeyLabel("Data Directory:"), dataDirLabel],
-    ])
-    grid.rowSpacing = 5
-    grid.columnSpacing = 10
     daemonStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+    daemonStatusLabel.maximumNumberOfLines = 1
     webStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+    webStatusLabel.maximumNumberOfLines = 1
     dataDirLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
     dataDirLabel.textColor = .secondaryLabelColor
     dataDirLabel.lineBreakMode = .byTruncatingMiddle
-    localStack.addArrangedSubview(grid)
+    dataDirLabel.maximumNumberOfLines = 1
+    dataDirLabel.cell?.truncatesLastVisibleLine = true
+    dataDirLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    statusRowsStack.orientation = .vertical
+    statusRowsStack.alignment = .leading
+    statusRowsStack.spacing = 6
+    statusRowsStack.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(statusRowsStack)
+    let r1 = makeStatusRow(key: "WhatsApp Daemon:", valueLabel: daemonStatusLabel)
+    let r2 = makeStatusRow(key: "Next.js Web:", valueLabel: webStatusLabel)
+    let r3 = makeStatusRow(key: "Data Directory:", valueLabel: dataDirLabel)
+    statusRowsStack.addArrangedSubview(r1)
+    statusRowsStack.addArrangedSubview(r2)
+    statusRowsStack.addArrangedSubview(r3)
+    localStack.addArrangedSubview(statusRowsStack)
+    statusRowsStack.widthAnchor.constraint(equalTo: localStack.widthAnchor, constant: -28).isActive = true
+    r1.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
+    r2.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
+    r3.widthAnchor.constraint(equalTo: statusRowsStack.widthAnchor).isActive = true
 
     errorLabel.textColor = .systemRed
     errorLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
     errorLabel.isHidden = true
+    pinLeafVertical(errorLabel)
     localStack.addArrangedSubview(errorLabel)
 
-    let btnRow = NSStackView()
     btnRow.orientation = .horizontal
-    btnRow.spacing = 8
+    btnRow.alignment = .centerY
+    btnRow.spacing = 10
+    btnRow.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(btnRow)
     startStopBtn.target = self
     startStopBtn.action = #selector(onStartStop)
     startStopBtn.bezelStyle = .rounded
@@ -886,84 +1008,209 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
     openDataBtn.action = #selector(onOpenDataFolder)
     openDataBtn.bezelStyle = .rounded
 
-    btnRow.addArrangedSubview(startStopBtn)
-    btnRow.addArrangedSubview(openDashboardBtn)
-    btnRow.addArrangedSubview(openQrBtn)
-    btnRow.addArrangedSubview(editEnvBtn)
-    btnRow.addArrangedSubview(openDataBtn)
+    for btn in [startStopBtn, openDashboardBtn, openQrBtn, editEnvBtn, openDataBtn] {
+      btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+      pinLeafVertical(btn)
+      btnRow.addArrangedSubview(btn)
+    }
     localStack.addArrangedSubview(btnRow)
 
-    root.addArrangedSubview(localBox)
-    localBox.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
+    rootStack.addArrangedSubview(localBox)
+    localBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
 
-    // Stage 2 Remote Thin Client Box
+    // Stage 2 Remote Thin Client Box (keep default contentView and pin stack inside it)
     remoteBox.title = "Stage 2 — Linux Thin Client"
     remoteBox.boxType = .primary
-    let remoteStack = NSStackView()
+    remoteBox.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(remoteBox)
+
     remoteStack.orientation = .vertical
     remoteStack.alignment = .leading
     remoteStack.spacing = 10
-    remoteStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
-    remoteBox.contentView = remoteStack
+    remoteStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 14, right: 14)
+    remoteStack.translatesAutoresizingMaskIntoConstraints = false
+    if let boxContent = remoteBox.contentView {
+      boxContent.addSubview(remoteStack)
+      NSLayoutConstraint.activate([
+        remoteStack.topAnchor.constraint(equalTo: boxContent.topAnchor),
+        remoteStack.leadingAnchor.constraint(equalTo: boxContent.leadingAnchor),
+        remoteStack.trailingAnchor.constraint(equalTo: boxContent.trailingAnchor),
+        remoteStack.bottomAnchor.constraint(equalTo: boxContent.bottomAnchor),
+      ])
+    }
 
-    let urlRow = NSStackView()
     urlRow.orientation = .horizontal
+    urlRow.alignment = .centerY
     urlRow.spacing = 8
+    urlRow.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(urlRow)
     let urlLabel = makeKeyLabel("Linux Portal URL:")
+    urlLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    pinLeafVertical(urlLabel)
     remoteUrlField.placeholderString = "https://whatsupai.tailnet.ts.net:8000"
     remoteUrlField.translatesAutoresizingMaskIntoConstraints = false
-    remoteUrlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 380).isActive = true
+    remoteUrlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 420).isActive = true
+    pinLeafVertical(remoteUrlField)
     urlRow.addArrangedSubview(urlLabel)
     urlRow.addArrangedSubview(remoteUrlField)
     remoteStack.addArrangedSubview(urlRow)
+    urlRow.widthAnchor.constraint(equalTo: remoteStack.widthAnchor, constant: -28).isActive = true
 
     remoteStatusLabel.font = NSFont.systemFont(ofSize: 11)
     remoteStatusLabel.textColor = .secondaryLabelColor
+    pinLeafVertical(remoteStatusLabel)
     remoteStack.addArrangedSubview(remoteStatusLabel)
 
-    let remoteBtnRow = NSStackView()
     remoteBtnRow.orientation = .horizontal
-    remoteBtnRow.spacing = 8
+    remoteBtnRow.alignment = .centerY
+    remoteBtnRow.spacing = 10
+    remoteBtnRow.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(remoteBtnRow)
     openRemoteBtn.target = self
     openRemoteBtn.action = #selector(onOpenRemotePortal)
     openRemoteBtn.bezelStyle = .rounded
+    pinLeafVertical(openRemoteBtn)
     testRemoteBtn.target = self
     testRemoteBtn.action = #selector(onTestRemote)
     testRemoteBtn.bezelStyle = .rounded
+    pinLeafVertical(testRemoteBtn)
     remoteBtnRow.addArrangedSubview(openRemoteBtn)
     remoteBtnRow.addArrangedSubview(testRemoteBtn)
     remoteStack.addArrangedSubview(remoteBtnRow)
 
-    root.addArrangedSubview(remoteBox)
-    remoteBox.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
+    rootStack.addArrangedSubview(remoteBox)
+    remoteBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
 
     // Logs section
-    let logHeader = NSStackView()
     logHeader.orientation = .horizontal
-    let logTitle = NSTextField(labelWithString: "Runtime Logs")
+    logHeader.alignment = .centerY
+    logHeader.translatesAutoresizingMaskIntoConstraints = false
+    pinContainerVertical(logHeader)
     logTitle.font = NSFont.systemFont(ofSize: 11, weight: .bold)
     logTitle.textColor = .secondaryLabelColor
-    let clearBtn = NSButton(title: "Clear", target: self, action: #selector(onClearLogs))
+    pinLeafVertical(logTitle)
+    clearBtn.target = self
+    clearBtn.action = #selector(onClearLogs)
     clearBtn.bezelStyle = .rounded
     clearBtn.controlSize = .small
+    pinLeafVertical(clearBtn)
     logHeader.addArrangedSubview(logTitle)
-    logHeader.addArrangedSubview(NSView())
+    logHeader.addArrangedSubview(makeSpacer())
     logHeader.addArrangedSubview(clearBtn)
-    root.addArrangedSubview(logHeader)
-    logHeader.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
+    rootStack.addArrangedSubview(logHeader)
+    logHeader.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
 
-    let scroll = NSScrollView()
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
-    scroll.translatesAutoresizingMaskIntoConstraints = false
+    logScroll.hasVerticalScroller = true
+    logScroll.borderType = .bezelBorder
+    logScroll.translatesAutoresizingMaskIntoConstraints = false
+    logScroll.setContentHuggingPriority(.init(100), for: .vertical)
+    logScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
     logTextView.isEditable = false
     logTextView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
     logTextView.backgroundColor = NSColor.textBackgroundColor
     logTextView.autoresizingMask = [.width]
-    scroll.documentView = logTextView
-    root.addArrangedSubview(scroll)
-    scroll.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -36).isActive = true
-    scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
+    logScroll.documentView = logTextView
+    rootStack.addArrangedSubview(logScroll)
+    logScroll.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -36).isActive = true
+    logScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+  }
+
+  func verifyLayoutGeometry() -> [String] {
+    guard let content = window?.contentView else { return ["missing contentView"] }
+    window?.layoutIfNeeded()
+    content.layoutSubtreeIfNeeded()
+    var errors: [String] = []
+    let bounds = content.bounds
+
+    func rectInContent(_ view: NSView) -> NSRect {
+      let raw = view.convert(view.bounds, to: content)
+      return view.alignmentRect(forFrame: raw)
+    }
+
+    func checkNonOverlapping(_ views: [(String, NSView)], axis: String) {
+      let visible = views.filter { !$0.1.isHidden }
+      for (name, v) in visible {
+        let r = rectInContent(v)
+        if r.width < 10 || r.height < 10 {
+          errors.append("\(name) collapsed to \(r)")
+        }
+        if !bounds.insetBy(dx: -2, dy: -2).contains(r) {
+          errors.append("\(name) frame \(r) escapes content bounds \(bounds)")
+        }
+      }
+      for i in 0..<visible.count {
+        for j in (i + 1)..<visible.count {
+          let r1 = rectInContent(visible[i].1)
+          let r2 = rectInContent(visible[j].1)
+          if r1.intersects(r2) {
+            errors.append("\(axis) overlap between \(visible[i].0) \(r1) and \(visible[j].0) \(r2)")
+          }
+        }
+      }
+    }
+
+    checkNonOverlapping([
+      ("headerRow", headerRow),
+      ("modeControl", modeControl),
+      ("localBox", localBox),
+      ("remoteBox", remoteBox),
+      ("logHeader", logHeader),
+      ("logScroll", logScroll),
+    ], axis: "root")
+
+    checkNonOverlapping([
+      ("titleLabel", titleLabel),
+      ("nodeBadge", nodeBadge),
+    ], axis: "header")
+
+    if !localBox.isHidden {
+      checkNonOverlapping([
+        ("instRow", instRow),
+        ("mockCheckbox", mockCheckbox),
+        ("statusRowsStack", statusRowsStack),
+        ("btnRow", btnRow),
+      ], axis: "localBox")
+      checkNonOverlapping([
+        ("daemonStatusLabel", daemonStatusLabel),
+        ("webStatusLabel", webStatusLabel),
+        ("dataDirLabel", dataDirLabel),
+      ], axis: "statusRows")
+      checkNonOverlapping([
+        ("startStopBtn", startStopBtn),
+        ("openDashboardBtn", openDashboardBtn),
+        ("openQrBtn", openQrBtn),
+        ("editEnvBtn", editEnvBtn),
+        ("openDataBtn", openDataBtn),
+      ], axis: "btnRow")
+    }
+
+    if !remoteBox.isHidden {
+      checkNonOverlapping([
+        ("urlRow", urlRow),
+        ("remoteStatusLabel", remoteStatusLabel),
+        ("remoteBtnRow", remoteBtnRow),
+      ], axis: "remoteBox")
+      checkNonOverlapping([
+        ("openRemoteBtn", openRemoteBtn),
+        ("testRemoteBtn", testRemoteBtn),
+      ], axis: "remoteBtnRow")
+    }
+
+    return errors
+  }
+
+  func renderSnapshot(to url: URL) -> Bool {
+    guard let content = window?.contentView else { return false }
+    content.layoutSubtreeIfNeeded()
+    guard let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return false }
+    content.cacheDisplay(in: content.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+    do {
+      try png.write(to: url)
+      return true
+    } catch {
+      return false
+    }
   }
 
   private func makeKeyLabel(_ text: String) -> NSTextField {
@@ -1030,6 +1277,7 @@ final class LauncherWindowController: NSWindowController, NSWindowDelegate {
     openDashboardBtn.isEnabled = controller.isRunning
     openQrBtn.isEnabled = controller.isRunning && !inst.mockMode
     remoteUrlField.stringValue = controller.config.remoteUrl
+    window?.contentView?.needsLayout = true
   }
 
   @objc private func onModeChanged() {
@@ -1197,6 +1445,30 @@ func runSmokeTest() -> Int32 {
     return 1
   }
 
+  // Verify native AppKit window layout geometry (zero overlapping or clipped controls)
+  // in both Stage 1 Local Preview and Stage 2 Linux Thin Client modes.
+  let smokeApp = NSApplication.shared
+  smokeApp.setActivationPolicy(.prohibited)
+  let wc = LauncherWindowController(controller: controller)
+  let uiLog = controller.onLog
+  controller.onLog = { line in
+    print(line)
+    uiLog?(line)
+  }
+  wc.refreshUI()
+  wc.window?.layoutIfNeeded()
+  var renderDir: URL? = nil
+  if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
+    renderDir = URL(fileURLWithPath: args[idx + 1], isDirectory: true)
+    try? fm.createDirectory(at: renderDir!, withIntermediateDirectories: true)
+    _ = wc.renderSnapshot(to: renderDir!.appendingPathComponent("stage1.png"))
+  }
+  let stage1Errors = wc.verifyLayoutGeometry()
+  guard stage1Errors.isEmpty else {
+    fputs("SMOKE FAIL: Stage 1 layout errors:\n\(stage1Errors.joined(separator: "\n"))\n", stderr)
+    return 1
+  }
+
   if useMock {
     controller.setMockMode(true)
   }
@@ -1230,11 +1502,24 @@ func runSmokeTest() -> Int32 {
       return 1
     }
   }
+  wc.refreshUI()
+  if let dir = renderDir {
+    _ = wc.renderSnapshot(to: dir.appendingPathComponent("stage1-running.png"))
+  }
   print("SMOKE: Stage 1 Local Preview verified (web :\(inst.webPort), mock=\(inst.mockMode))")
 
   // Switch to Stage 2 Remote Thin Client and verify local processes stop cleanly.
   controller.setRemoteUrl("https://whatsupai.example.ts.net:8000")
   controller.setMode(.remote)
+  wc.refreshUI()
+  let stage2Errors = wc.verifyLayoutGeometry()
+  guard stage2Errors.isEmpty else {
+    fputs("SMOKE FAIL: Stage 2 layout errors:\n\(stage2Errors.joined(separator: "\n"))\n", stderr)
+    return 1
+  }
+  if let dir = renderDir {
+    _ = wc.renderSnapshot(to: dir.appendingPathComponent("stage2.png"))
+  }
   let (afterCode, _) = httpGetJSON(urlString: "http://127.0.0.1:\(inst.webPort)/api/health", timeout: 1.0)
   guard afterCode == 0 else {
     fputs("SMOKE FAIL: web server still reachable after switching to remote mode\n", stderr)
