@@ -228,7 +228,7 @@ function RoleSection({
 
       <label className="block mt-3">
         <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
-          Manual model slug (always available — works without discovery)
+          Manual model slug (works without discovery)
         </span>
         <input
           type="text"
@@ -264,16 +264,15 @@ function RoleSection({
         ) : (
           <span className="text-[11px] text-slate-400 italic">
             {model
-              ? "Custom slug — capability flags unknown (adapter defaults apply)"
-              : "No model selected — provider default applies"}
+              ? "Custom slug — using default capabilities"
+              : "Using provider default model"}
           </span>
         )}
       </div>
       {/^gemma-/i.test(model.trim()) && (
         <p className="mt-1.5 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-          Note: Gemma models do not enforce strict JSON schemas, and{" "}
-          <code className="font-mono">gemma-4-31b-it</code> can be slow or rate-limited on
-          Google&apos;s free tier. For fastest, most reliable triage, use{" "}
+          Gemma models don&apos;t enforce strict JSON and can be slow or rate-limited on
+          Google&apos;s free tier. For fast, reliable triage, use{" "}
           <code className="font-mono">gemini-3.5-flash-lite</code> or{" "}
           <code className="font-mono">gemini-3.8-flash</code>.
         </p>
@@ -491,19 +490,17 @@ export default function SettingsPanel() {
         )}
         {data.mode.mock && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-            Mock Mode is active (<code className="font-mono">TRIAGE_MOCK=true</code>) — AI triage
-            and drafts are forced to <code className="font-mono">mock / mock</code> and settings
-            stay in memory only. Uncheck <strong>Mock Mode</strong> in the WhatsUpAI Launcher (or
-            unset <code className="font-mono">TRIAGE_MOCK</code>) and restart Preview to run real AI
-            models and persist settings.
+            Mock Mode is active (<code className="font-mono">TRIAGE_MOCK=true</code>) — AI uses{" "}
+            <code className="font-mono">mock / mock</code> and settings stay in memory only.
+            Uncheck <strong>Mock Mode</strong> in the Launcher and restart Preview to use real AI
+            models.
           </div>
         )}
         {!data.mode.mock && !anyRealKeyConfigured && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-            No LLM API keys are loaded yet — AI triage falls back to{" "}
-            <code className="font-mono">[MOCK]</code> heuristics. Add a key in{" "}
-            <code className="font-mono">shared.env</code> (via <strong>Edit shared.env</strong> in
-            the launcher) and click <strong>Refresh Models</strong>.
+            No API keys loaded — AI falls back to <code className="font-mono">[MOCK]</code>{" "}
+            replies. Add a key via <strong>Edit shared.env</strong> in the Launcher, then click{" "}
+            <strong>Refresh Models</strong>.
           </div>
         )}
 
@@ -513,7 +510,7 @@ export default function SettingsPanel() {
             <div>
               <h2 className="font-bold text-slate-900">Provider status &amp; model discovery</h2>
               <p className="text-xs text-slate-500">
-                Server-side queries only — API keys never reach the browser.
+                Checked on the server — API keys never leave your machine.
                 {catalog && ` Last refreshed: ${formatRefreshedAt(catalog.refreshedAt)}`}
               </p>
             </div>
@@ -558,13 +555,12 @@ export default function SettingsPanel() {
           </div>
           {catalogEntries.length === 0 ? (
             <p className="text-xs text-slate-500 italic mt-2.5">
-              Click <strong>Refresh Models</strong> to fetch live model lists and capability flags.
+              Click <strong>Refresh Models</strong> to load available models and capabilities.
             </p>
           ) : (
             <p className="text-[11px] text-slate-400 mt-2.5">
-              Lists chat/multimodal models exposed by each provider&apos;s catalog API (without
-              probing per-model free-tier quota). Specialized non-chat endpoints such as Gemini
-              Decisions API (<code className="font-mono">gemini-decision-1</code>) are excluded.
+              Shows chat and multimodal models from each provider&apos;s catalog (non-chat
+              endpoints like <code className="font-mono">gemini-decision-1</code> are excluded).
             </p>
           )}
         </section>
@@ -573,15 +569,15 @@ export default function SettingsPanel() {
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
           <h2 className="font-bold text-slate-900 mb-1">Instance context &amp; instructions</h2>
           <p className="text-xs text-slate-500 mb-3">
-            Optional instructions for this WhatsApp number (blank = completely generic, context-driven
-            replies). You can also edit this directly inside any chat&apos;s review drawer and click{" "}
-            <strong>Refresh AI</strong>.
+            Default instructions applied to all conversations on this WhatsApp number (leave blank
+            for generic replies). Editing this in any chat&apos;s Reply Overlay updates the same
+            shared default.
           </p>
           <textarea
             rows={3}
             value={form.instance_context}
             onChange={(e) => setForm({ ...form, instance_context: e.target.value })}
-            placeholder="Optional: describe your role, tone, or specific facts to extract (e.g. 'Car export desk — extract vehicle, offer amount, handover date; keep replies concise')."
+            placeholder="Optional: your role, reply tone, or key facts to extract across all chats (e.g. 'Sales desk — extract item, price, and timeline; keep replies concise')."
             className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
           />
         </section>
@@ -592,8 +588,8 @@ export default function SettingsPanel() {
             <div className="min-w-0 flex-1">
               <h2 className="font-bold text-slate-900 mb-1">Background triage cooldown (per-chat debounce)</h2>
               <p className="text-xs text-slate-500">
-                Waits this many seconds after the last incoming message in a chat before running Stage 1 + Stage 2,
-                batching rapid multi-message bursts into one AI call. Strictly per-chat — other conversations are unaffected.
+                Waits this long after a contact&apos;s last message before running AI, batching
+                rapid bursts into one call. Applies per chat only.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 flex-shrink-0">
@@ -643,11 +639,11 @@ export default function SettingsPanel() {
         <section className="space-y-3">
           <RoleSection
             title="Stage 1 — Memory model"
-            subtitle="Summarizes each chat into the rolling mini-memory (MEMORY_PROVIDER / MEMORY_MODEL)."
+            subtitle="Maintains each chat's rolling summary, key facts, and tone (MEMORY_PROVIDER / MEMORY_MODEL)."
             provider={form.memory_provider}
             model={form.memory_model}
             maxTokens={form.memory_max_tokens ?? 2048}
-            maxTokensHint="2048 is plenty for fast extraction; raise to 4096–8192 if using a thinking model."
+            maxTokensHint="2048 fits fast models; use 4096–8192 for thinking models."
             resolvedProvider={data.resolved.memory.provider === "mock" ? "mock" : data.resolved.memory.provider}
             resolved={data.resolved.memory}
             catalog={catalog}
@@ -657,11 +653,11 @@ export default function SettingsPanel() {
           />
           <RoleSection
             title="Stage 2 — Draft model"
-            subtitle="Produces the triage verdict and 2–3 reply options (DRAFT_PROVIDER / DRAFT_MODEL)."
+            subtitle="Scores urgency, picks the action, and writes 2–3 reply drafts (DRAFT_PROVIDER / DRAFT_MODEL)."
             provider={form.draft_provider}
             model={form.draft_model}
             maxTokens={form.draft_max_tokens ?? 2048}
-            maxTokensHint="Caps combined thinking + JSON output. Use 2048 for Flash-Lite/Gemma, or 4096–8192 for thinking models (e.g. gemini-3.8-flash)."
+            maxTokensHint="Caps thinking + JSON output. Use 2048 for Flash-Lite, or 4096–8192 for thinking models (e.g. gemini-3.8-flash)."
             resolvedProvider={data.resolved.draft.provider === "mock" ? "mock" : data.resolved.draft.provider}
             resolved={data.resolved.draft}
             catalog={catalog}
@@ -674,7 +670,7 @@ export default function SettingsPanel() {
               <div>
                 <h3 className="font-bold text-sm text-slate-900">Voice Note ASR</h3>
                 <p className="text-[11px] text-slate-500">
-                  Transcribes WhatsApp voice notes before Stage 1/2 (ASR_PROVIDER / ASR_MODEL).
+                  Transcribes voice notes into text before AI triage (ASR_PROVIDER / ASR_MODEL).
                 </p>
               </div>
               {data.resolved.asr && (
@@ -728,15 +724,14 @@ export default function SettingsPanel() {
         <section className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
           <h2 className="font-bold text-slate-900 mb-1">Storage &amp; media retention</h2>
           <p className="text-xs text-slate-500 mb-4">
-            Applies to the WhatsApp daemon&apos;s <code className="font-mono">message_raw</code> table and
-            downloaded media. Text history and per-chat memory are always kept.
+            Prunes old raw payloads and downloaded media. Chat text and AI memory are always kept.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="flex items-end gap-2">
               <label className="flex-1">
                 <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
-                  Raw retention (days) — 0 = manual/off
+                  Raw retention (days, 0 = manual)
                 </span>
                 <input
                   type="number"
@@ -767,7 +762,7 @@ export default function SettingsPanel() {
                   onChange={(e) => setForm({ ...form, images_enabled: e.target.checked })}
                   className="w-4 h-4 accent-emerald-600"
                 />
-                <span className="text-slate-700">Images enabled (vision-gated previews)</span>
+                <span className="text-slate-700">Images enabled (previews + vision AI)</span>
               </label>
               <label className="flex items-center gap-2">
                 <input
@@ -776,11 +771,11 @@ export default function SettingsPanel() {
                   onChange={(e) => setForm({ ...form, voice_enabled: e.target.checked })}
                   className="w-4 h-4 accent-emerald-600"
                 />
-                <span className="text-slate-700">Voice notes enabled (ASR transcription)</span>
+                <span className="text-slate-700">Voice notes enabled (auto-transcribe)</span>
               </label>
               <div className="flex items-center gap-2 text-slate-400" title="Video bytes are never downloaded">
                 <input type="checkbox" checked disabled readOnly className="w-4 h-4 accent-slate-300" />
-                <span>Video bytes skipped (captions/placeholders only)</span>
+                <span>Videos skipped (captions only, never downloaded)</span>
               </div>
             </div>
           </div>

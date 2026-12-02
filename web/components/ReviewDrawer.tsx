@@ -514,7 +514,7 @@ export default function ReviewDrawer({
                   value={ctxDraft}
                   onChange={(e) => setCtxDraft(e.target.value)}
                   style={bodyTextStyle}
-                  placeholder="Optional instructions for this WhatsApp number (e.g. tone, business context, or specific facts/dates/amounts to extract). Leave blank for generic context-driven replies."
+                  placeholder="Shared default instructions for all chats on this number (role, tone, facts to extract). Leave blank for generic replies."
                   className={`w-full bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
                     compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
                   }`}
@@ -694,10 +694,10 @@ export default function ReviewDrawer({
                         style={{ fontSize: metaSize }}
                         className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2.5 py-1.5"
                       >
-                        Generated with mock fallback — either Mock Mode is on, no API key is loaded,
-                        or the selected model returned an error/timeout (check Settings or{" "}
-                        <code className="font-mono">logs/web.log</code>, then click{" "}
-                        <strong>Refresh AI</strong> above).
+                        Generated with <code className="font-mono">[MOCK]</code> fallback — Mock
+                        Mode is on, no API key is loaded, or the model errored/timed out. Check
+                        Settings or <code className="font-mono">logs/web.log</code>, then click{" "}
+                        <strong>Refresh AI</strong> above.
                       </div>
                     )}
                     {(card.category || toneText) && (
