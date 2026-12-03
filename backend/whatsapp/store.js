@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { areJidsSameUser, getContentType, normalizeMessageContent, proto } from 'baileys'
 import Database from 'better-sqlite3'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -99,6 +100,104 @@ export function extractText(message) {
   )
 }
 
+const NON_QUOTABLE_TYPES = new Set([
+  'reactionMessage',
+  'encReactionMessage',
+  'pollUpdateMessage',
+  'protocolMessage',
+  'senderKeyDistributionMessage',
+  'keepInChatMessage',
+])
+
+function extractQuotedFallbackText(quotedMessage) {
+  const text = extractText(quotedMessage)
+  if (text) return text
+  const inner = normalizeMessageContent(quotedMessage)
+  const msgType = getContentType(inner)
+  if (!msgType || !inner?.[msgType]) return ''
+  if (msgType === 'stickerMessage') return '[sticker]'
+  if (msgType === 'documentMessage') {
+    const name = inner.documentMessage?.fileName?.trim()
+    return name ? `[document: ${name}]` : '[document]'
+  }
+  if (msgType === 'locationMessage') {
+    return inner.locationMessage?.name?.trim() || '[location]'
+  }
+  if (msgType === 'contactsArrayMessage') return '[contacts]'
+  if (
+    msgType === 'pollCreationMessage' ||
+    msgType === 'pollCreationMessageV2' ||
+    msgType === 'pollCreationMessageV3'
+  ) {
+    return inner[msgType]?.name?.trim() || '[poll]'
+  }
+  return '[message]'
+}
+
+/**
+ * Extract raw quote metadata carried on a WAMessageContent proto.
+ * Stores only facts present on the message itself (stanzaId, participant,
+ * remoteJid, quoted text); `fromMe` and sender display names are resolved on read.
+ */
+export function extractQuoted(message) {
+  if (!message || typeof message !== 'object') return null
+  const inner = normalizeMessageContent(message)
+  const msgType = getContentType(inner)
+  if (!msgType || !inner?.[msgType]) return null
+  const ctx = inner[msgType]?.contextInfo
+  if (!ctx || typeof ctx.stanzaId !== 'string' || !ctx.stanzaId.trim()) return null
+  const text = ctx.quotedMessage ? extractQuotedFallbackText(ctx.quotedMessage) : ''
+  return {
+    id: ctx.stanzaId.trim(),
+    participant: typeof ctx.participant === 'string' && ctx.participant ? ctx.participant : null,
+    remoteJid: typeof ctx.remoteJid === 'string' && ctx.remoteJid ? ctx.remoteJid : null,
+    text,
+  }
+}
+
+export function isQuotableMessage(message, rowText = null) {
+  if (message && typeof message === 'object') {
+    const inner = normalizeMessageContent(message)
+    const msgType = getContentType(inner)
+    if (msgType) {
+      return !NON_QUOTABLE_TYPES.has(msgType)
+    }
+  }
+  return Boolean(typeof rowText === 'string' && rowText.trim())
+}
+
+const EMOJI_REACTION_RE = new RegExp(
+  '^reacted (?:\\s*|(?:(?:\\p{Extended_Pictographic}|\\p{Regional_Indicator}|[0-9#*]\\uFE0F?\\u20E3)(?:\\uFE0F|\\uFE0E|\\p{Emoji_Modifier}|\\u200D(?:\\p{Extended_Pictographic}|[0-9#*]\\uFE0F?\\u20E3))*)+)$',
+  'u',
+)
+
+function isLikelyLegacyReactionText(text) {
+  if (typeof text !== 'string') return false
+  return EMOJI_REACTION_RE.test(text)
+}
+
+function safeParseJson(raw) {
+  if (!raw || typeof raw !== 'string') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function hasUsableProtoContent(message) {
+  if (!message || typeof message !== 'object') return false
+  const inner = normalizeMessageContent(message)
+  const msgType = getContentType(inner)
+  if (!msgType || !inner?.[msgType]) return false
+  if (msgType === 'conversation' && !String(inner.conversation ?? '').trim()) return false
+  if (msgType === 'extendedTextMessage' && !String(inner.extendedTextMessage?.text ?? '').trim()) {
+    return false
+  }
+  return true
+}
+
 // Resolve the raw-proto & media retention setting. Accepts an explicit override
 // (integer >= 0, or 'off') or falls back to the RAW_RETENTION_DAYS env var
 // (default 7). '0', 'off', 'manual', and values <= 0 disable auto-pruning.
@@ -158,6 +257,8 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       status INTEGER DEFAULT 0,
       timestamp INTEGER NOT NULL,
       raw TEXT,
+      quoted_json TEXT,
+      quotable INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (chat_jid, id, from_me)
     );
     CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_jid, timestamp);
@@ -189,6 +290,14 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     );
   `)
 
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name)
+  if (!msgCols.includes('quoted_json')) {
+    db.exec('ALTER TABLE messages ADD COLUMN quoted_json TEXT')
+  }
+  if (!msgCols.includes('quotable')) {
+    db.exec('ALTER TABLE messages ADD COLUMN quotable INTEGER NOT NULL DEFAULT 1')
+  }
+
   // One-time migration for legacy DBs: the protobuf JSON used to live inline
   // in messages.raw — copy it into the prunable message_raw side table.
   const legacyRawCount = db.prepare('SELECT COUNT(*) AS n FROM messages WHERE raw IS NOT NULL').get().n
@@ -203,8 +312,8 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
 
   const stmts = {
     insertMessage: db.prepare(`
-      INSERT OR REPLACE INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw)
-      VALUES (@chat_jid, @id, @from_me, @sender_jid, @push_name, @text, @status, @timestamp, @raw)
+      INSERT OR REPLACE INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw, quoted_json, quotable)
+      VALUES (@chat_jid, @id, @from_me, @sender_jid, @push_name, @text, @status, @timestamp, @raw, @quoted_json, @quotable)
     `),
     upsertRaw: db.prepare(`
       INSERT OR REPLACE INTO message_raw (chat_jid, id, from_me, raw, timestamp)
@@ -260,8 +369,102 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
       WHERE m.chat_jid = ? AND m.id = ? AND m.from_me = ?
     `),
+    findMessagesById: db.prepare(`
+      SELECT m.*, md.kind AS media_kind, md.mime AS media_mime, md.size_bytes AS media_size_bytes, md.rel_path AS media_rel_path
+      FROM messages m
+      LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
+      WHERE m.chat_jid = ? AND m.id = ?
+      ORDER BY m.timestamp DESC, m.rowid DESC
+    `),
     countMessages: db.prepare('SELECT COUNT(*) AS n FROM messages'),
     countRaw: db.prepare('SELECT COUNT(*) AS n FROM message_raw'),
+  }
+
+  // One-time backfill of quoted_json and quotable from retained message_raw rows.
+  if (!stmts.getMeta.get('quoted_backfilled_v1')) {
+    const updateQuotedStmt = db.prepare(
+      'UPDATE messages SET quoted_json = ? WHERE chat_jid = ? AND id = ? AND from_me = ?',
+    )
+    const updateQuotableStmt = db.prepare(
+      'UPDATE messages SET quotable = ? WHERE chat_jid = ? AND id = ? AND from_me = ?',
+    )
+    const quotedCandidates = db
+      .prepare("SELECT chat_jid, id, from_me, raw FROM message_raw WHERE raw LIKE '%stanzaId%'")
+      .all()
+    const nonQuotableCandidates = db
+      .prepare(
+        "SELECT chat_jid, id, from_me, raw FROM message_raw WHERE raw LIKE '%reactionMessage%' OR raw LIKE '%pollUpdateMessage%'",
+      )
+      .all()
+    const backfillTx = db.transaction(() => {
+      for (const row of quotedCandidates) {
+        const parsed = safeParseJson(row.raw)
+        const q = parsed ? extractQuoted(parsed) : null
+        if (q) {
+          updateQuotedStmt.run(JSON.stringify(q), row.chat_jid, row.id, row.from_me)
+        }
+      }
+      for (const row of nonQuotableCandidates) {
+        const parsed = safeParseJson(row.raw)
+        if (parsed && !isQuotableMessage(parsed, null)) {
+          updateQuotableStmt.run(0, row.chat_jid, row.id, row.from_me)
+        }
+      }
+      stmts.setMeta.run('quoted_backfilled_v1', '1')
+    })
+    backfillTx()
+  }
+
+  // One-time conservative cleanup for legacy reactions whose raw proto was pruned before upgrade.
+  if (!stmts.getMeta.get('legacy_reactions_v2')) {
+    const legacyCandidates = db
+      .prepare(
+        `SELECT m.chat_jid, m.id, m.from_me, m.text, m.quotable
+         FROM messages m
+         LEFT JOIN message_raw mr ON mr.chat_jid = m.chat_jid AND mr.id = m.id AND mr.from_me = m.from_me
+         WHERE mr.raw IS NULL AND m.text LIKE 'reacted %'`,
+      )
+      .all()
+    const setQuotable = db.prepare(
+      'UPDATE messages SET quotable = ? WHERE chat_jid = ? AND id = ? AND from_me = ?',
+    )
+    const legacyTx = db.transaction(() => {
+      for (const row of legacyCandidates) {
+        const expected = isLikelyLegacyReactionText(row.text) ? 0 : 1
+        if (row.quotable !== expected) {
+          setQuotable.run(expected, row.chat_jid, row.id, row.from_me)
+        }
+      }
+      stmts.setMeta.run('legacy_reactions_v2', '1')
+    })
+    legacyTx()
+  }
+
+  let ownJids = []
+  try {
+    const savedOwn = stmts.getMeta.get('own_jids')?.value
+    if (savedOwn) {
+      const parsed = JSON.parse(savedOwn)
+      if (Array.isArray(parsed)) {
+        ownJids = parsed.filter((v) => typeof v === 'string' && v.trim())
+      }
+    }
+  } catch {
+    ownJids = []
+  }
+
+  function isOwnParticipant(participant) {
+    if (!participant || typeof participant !== 'string' || ownJids.length === 0) return undefined
+    for (const own of ownJids) {
+      try {
+        if (areJidsSameUser(participant, own)) return true
+      } catch {
+        const pUser = participant.split(':', 1)[0].split('@', 1)[0]
+        const oUser = own.split(':', 1)[0].split('@', 1)[0]
+        if (pUser && oUser && pUser === oUser) return true
+      }
+    }
+    return false
   }
 
   function resolveMediaFilePath(relPath) {
@@ -271,14 +474,111 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     return resolved
   }
 
-  function formatMessageRow(row) {
+  function buildQuotedLookup(chatJid, rows) {
+    const ids = new Set()
+    for (const row of rows) {
+      const q = safeParseJson(row.quoted_json)
+      if (q?.id && (!q.remoteJid || q.remoteJid === chatJid)) {
+        ids.add(q.id)
+      }
+    }
+    const map = new Map()
+    if (ids.size === 0) return map
+    const idList = Array.from(ids)
+    const placeholders = idList.map(() => '?').join(',')
+    const targets = db
+      .prepare(
+        `SELECT id, from_me, push_name, text FROM messages WHERE chat_jid = ? AND id IN (${placeholders})`,
+      )
+      .all(chatJid, ...idList)
+    for (const t of targets) {
+      const list = map.get(t.id)
+      if (list) list.push(t)
+      else map.set(t.id, [t])
+    }
+    return map
+  }
+
+  function resolveQuotedForRow(row, targetLookup) {
+    const q = safeParseJson(row.quoted_json)
+    if (!q || typeof q.id !== 'string' || !q.id) return null
+    const isCrossChat = Boolean(q.remoteJid && q.remoteJid !== row.chat_jid)
+    if (isCrossChat) {
+      return {
+        id: q.id,
+        remoteJid: q.remoteJid,
+        text: q.text || '[message]',
+      }
+    }
+    const candidates = targetLookup
+      ? (targetLookup.get(q.id) ?? [])
+      : db
+          .prepare('SELECT id, from_me, push_name, text FROM messages WHERE chat_jid = ? AND id = ?')
+          .all(row.chat_jid, q.id)
+    let target = null
+    let ambiguous = false
+    if (candidates.length === 1) {
+      target = candidates[0]
+    } else if (candidates.length > 1) {
+      const ownGuess = q.participant ? isOwnParticipant(q.participant) : undefined
+      if (ownGuess !== undefined) {
+        const matched = candidates.filter((c) => Boolean(c.from_me) === ownGuess)
+        if (matched.length === 1) target = matched[0]
+        else ambiguous = true
+      } else {
+        ambiguous = true
+      }
+    }
+    if (target) {
+      const fromMe = Boolean(target.from_me)
+      const sender = fromMe ? 'You' : (target.push_name || null)
+      return {
+        id: q.id,
+        fromMe,
+        ...(sender ? { sender } : {}),
+        text: q.text || target.text || '[message]',
+      }
+    }
+    if (ambiguous) {
+      return {
+        id: q.id,
+        ambiguous: true,
+        text: q.text || '[message]',
+      }
+    }
+    const fromMe = q.participant ? isOwnParticipant(q.participant) : undefined
+    const sender = fromMe === true ? 'You' : null
+    return {
+      id: q.id,
+      ...(fromMe !== undefined ? { fromMe } : {}),
+      ...(sender ? { sender } : {}),
+      text: q.text || '[message]',
+    }
+  }
+
+  function formatMessageRow(row, targetLookup = null) {
     if (!row) return row
-    const { media_kind, media_mime, media_size_bytes, media_rel_path, ...rest } = row
-    if (!media_kind) return rest
+    const {
+      media_kind,
+      media_mime,
+      media_size_bytes,
+      media_rel_path,
+      quoted_json: _quotedJson,
+      quotable: rawQuotable,
+      ...rest
+    } = row
+    const quoted = resolveQuotedForRow(row, targetLookup)
+    const quotable = rawQuotable !== 0
+    const base = {
+      ...rest,
+      quotable,
+      ...(quoted ? { quoted } : {}),
+    }
+    if (!media_kind) return base
     const absPath = resolveMediaFilePath(media_rel_path)
     const available = Boolean(absPath && fs.existsSync(absPath))
     return {
-      ...rest,
+      ...base,
       media: {
         kind: media_kind,
         mime: media_mime ?? null,
@@ -304,11 +604,23 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     mediaDir,
     resolveMediaFilePath,
 
+    setOwnJids(jids) {
+      const cleaned = Array.from(
+        new Set((Array.isArray(jids) ? jids : []).filter((v) => typeof v === 'string' && v.trim())),
+      )
+      if (cleaned.length === 0) return
+      ownJids = cleaned
+      stmts.setMeta.run('own_jids', JSON.stringify(cleaned))
+    },
+
     // Store one WAMessage. Returns 'new' | 'replaced' | 'skipped'.
     saveMessage(m) {
       if (!m?.key?.remoteJid || !m?.message) return 'skipped'
       if (m.message.protocolMessage || m.message.senderKeyDistributionMessage) return 'skipped'
       const raw = JSON.stringify(m.message)
+      const text = extractText(m.message)
+      const quoted = extractQuoted(m.message)
+      const quotable = isQuotableMessage(m.message, text) ? 1 : 0
       // messages.raw stays null: the protobuf JSON lives in message_raw so it
       // can be pruned by retention without touching retained chat history.
       const rec = {
@@ -317,10 +629,12 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
         from_me: m.key.fromMe ? 1 : 0,
         sender_jid: m.key.participant || m.key.remoteJid,
         push_name: m.pushName || null,
-        text: extractText(m.message),
+        text,
         status: m.status ?? 0,
         timestamp: Number(m.messageTimestamp),
         raw: null,
+        quoted_json: quoted ? JSON.stringify(quoted) : null,
+        quotable,
       }
       const existed = !!stmts.getMessage.get(rec.chat_jid, rec.id, rec.from_me)
       stmts.insertMessage.run(rec)
@@ -337,7 +651,18 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     // Insert an already-built record (used for outgoing messages we send ourselves)
     saveMessageFromRecord(rec) {
       const raw = rec.raw ?? null
-      stmts.insertMessage.run({ ...rec, raw: null })
+      const parsedRaw = safeParseJson(raw)
+      const quoted = parsedRaw ? extractQuoted(parsedRaw) : null
+      const quoted_json = quoted ? JSON.stringify(quoted) : (rec.quoted_json ?? null)
+      const quotable = parsedRaw
+        ? (isQuotableMessage(parsedRaw, rec.text) ? 1 : 0)
+        : (rec.quotable ?? 1)
+      stmts.insertMessage.run({
+        ...rec,
+        raw: null,
+        quoted_json,
+        quotable,
+      })
       if (raw != null) {
         stmts.upsertRaw.run({
           chat_jid: rec.chat_jid,
@@ -442,11 +767,65 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     },
 
     getMessages(chatJid, { after, limit = 50 } = {}) {
-      if (after) {
-        return stmts.messagesAfter.all(chatJid, after).map(formatMessageRow)
+      const rows = after
+        ? stmts.messagesAfter.all(chatJid, after)
+        : stmts.latestMessages.all(chatJid, limit).reverse()
+      const lookup = buildQuotedLookup(chatJid, rows)
+      return rows.map((row) => formatMessageRow(row, lookup))
+    },
+
+    // Build a Baileys WAMessage suitable for `{ quoted }` in sock.sendMessage.
+    // Prefers retained message_raw (converted via proto.Message.fromObject) and
+    // falls back to `{ conversation: text }` when raw was pruned after retention.
+    getQuotedMessage(chatJid, id, fromMe) {
+      let row = null
+      if (typeof fromMe === 'boolean') {
+        row = stmts.getMessage.get(chatJid, id, fromMe ? 1 : 0)
+      } else {
+        const matches = stmts.findMessagesById.all(chatJid, id)
+        if (matches.length > 1) return { error: 'ambiguous' }
+        row = matches[0] ?? null
       }
-      const rows = stmts.latestMessages.all(chatJid, limit)
-      return rows.reverse().map(formatMessageRow)
+      if (!row) return { error: 'not_found' }
+      if (row.quotable === 0) return { error: 'not_quotable' }
+
+      const raw = stmts.getRaw.get(row.chat_jid, row.id, row.from_me)?.raw ?? row.raw ?? null
+      const parsed = safeParseJson(raw)
+      if (parsed && !isQuotableMessage(parsed, row.text)) {
+        return { error: 'not_quotable' }
+      }
+      if (!parsed && isLikelyLegacyReactionText(row.text)) {
+        return { error: 'not_quotable' }
+      }
+
+      let protoMessage = null
+      if (parsed && hasUsableProtoContent(parsed)) {
+        try {
+          protoMessage = proto.Message.fromObject(parsed)
+        } catch {
+          protoMessage = parsed
+        }
+      }
+      if (!protoMessage || !hasUsableProtoContent(protoMessage)) {
+        const fallbackText =
+          (typeof row.text === 'string' && row.text.trim()) ||
+          (row.media_kind ? `[${row.media_kind}]` : '[message]')
+        protoMessage = { conversation: fallbackText }
+      }
+
+      return {
+        waMessage: {
+          key: {
+            remoteJid: row.chat_jid,
+            fromMe: Boolean(row.from_me),
+            id: row.id,
+            ...(row.sender_jid && row.sender_jid !== row.chat_jid
+              ? { participant: row.sender_jid }
+              : {}),
+          },
+          message: protoMessage,
+        },
+      }
     },
 
     // For Baileys's getMessage retry hook: returns the stored proto content,

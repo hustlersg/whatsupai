@@ -29,6 +29,7 @@ export interface InstanceSettings {
   instance_context: string; // optional per-number instructions/context (blank = generic)
   triage_debounce_seconds: number; // integer 0..300, default 0 (instant)
   ai_history_limit: number; // integer 5..200, default 30 (messages read per AI run)
+  draft_emojis_enabled: boolean; // default true (ON for Warm draft option)
   retention_days: number; // integer >= 0, default 7 (0 = off/manual)
   images_enabled: boolean; // default true
   voice_enabled: boolean; // default true
@@ -55,6 +56,7 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   instance_context: "",
   triage_debounce_seconds: 0,
   ai_history_limit: DEFAULT_AI_HISTORY_LIMIT,
+  draft_emojis_enabled: true,
   retention_days: 7,
   images_enabled: true,
   voice_enabled: true,
@@ -73,6 +75,7 @@ const SETTINGS_KEYS = [
   "instance_context",
   "triage_debounce_seconds",
   "ai_history_limit",
+  "draft_emojis_enabled",
   "retention_days",
   "images_enabled",
   "voice_enabled",
@@ -165,6 +168,7 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
     instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
     triage_debounce_seconds: parseDebounceSeconds(raw.triage_debounce_seconds),
     ai_history_limit: parseAiHistoryLimit(raw.ai_history_limit),
+    draft_emojis_enabled: raw.draft_emojis_enabled !== "false",
     retention_days: parseRetention(raw.retention_days),
     images_enabled: raw.images_enabled !== "false",
     voice_enabled: raw.voice_enabled !== "false",
@@ -202,6 +206,15 @@ export function readAiHistoryLimit(): number {
     return readInstanceSettings().ai_history_limit;
   } catch {
     return DEFAULT_AI_HISTORY_LIMIT;
+  }
+}
+
+/** Read whether Stage 2 draft replies should include emojis (default true for Warm). */
+export function readDraftEmojisEnabled(): boolean {
+  try {
+    return readInstanceSettings().draft_emojis_enabled;
+  } catch {
+    return true;
   }
 }
 

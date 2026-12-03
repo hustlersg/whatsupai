@@ -24,8 +24,11 @@ const WEB_DIR = path.resolve(__dirname, "..");
 const ROOT_DIR = path.resolve(WEB_DIR, "..");
 const STANDALONE_SERVER = path.join(WEB_DIR, ".next/standalone/server.js");
 
-const { createStore, detectMediaInfo, extractText } = await import(
+const { createStore, detectMediaInfo, extractQuoted, extractText } = await import(
   path.join(ROOT_DIR, "backend/whatsapp/store.js")
+);
+const { generateWAMessage } = await import(
+  path.join(ROOT_DIR, "backend/whatsapp/node_modules/baileys/lib/index.js")
 );
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "whatsupai-invariants-"));
@@ -109,8 +112,179 @@ async function runPart1() {
   const backupPath = path.join(TMP, "backup.db");
   await store.backupTo(backupPath);
   assert.ok(fs.existsSync(backupPath));
+
+  // 1b. Quote-reply store invariants: pruned fallback, non-quotable reaction,
+  // emitOwnEvents double-write safety, group participant, cross-chat remoteJid,
+  // and real Baileys generateWAMessage round-trip.
+  store.setOwnJids(["6590000000:1@s.whatsapp.net", "123456789@lid"]);
+  const prunedLookup = store.getQuotedMessage(chat, "old-img", false);
+  assert.ok(prunedLookup.waMessage, "pruned raw message still builds fallback WAMessage");
+  assert.equal(prunedLookup.waMessage.message.conversation, "Keep caption");
+
+  store.saveMessage({
+    key: { remoteJid: chat, id: "react-1", fromMe: false },
+    pushName: "Tester",
+    messageTimestamp: now,
+    message: { reactionMessage: { key: { remoteJid: chat, id: "old-img", fromMe: false }, text: "👍" } },
+  });
+  assert.equal(store.getMessage(chat, "react-1", 0).quotable, false);
+  assert.equal(store.getQuotedMessage(chat, "react-1", false).error, "not_quotable");
+  assert.equal(store.getQuotedMessage(chat, "missing-id", false).error, "not_found");
+
+  const groupJid = "120363000000000000@g.us";
+  store.saveMessage({
+    key: { remoteJid: groupJid, id: "grp-1", fromMe: false, participant: "6598887777@s.whatsapp.net" },
+    pushName: "Group Member",
+    messageTimestamp: now,
+    message: { conversation: "Can we meet at 3pm?" },
+  });
+  const grpLookup = store.getQuotedMessage(groupJid, "grp-1", false);
+  assert.equal(grpLookup.waMessage.key.participant, "6598887777@s.whatsapp.net");
+  const generatedReply = await generateWAMessage(
+    groupJid,
+    { text: "Yes, 3pm works!" },
+    { userJid: "6590000000@s.whatsapp.net", quoted: grpLookup.waMessage, messageId: "grp-out-1" },
+  );
+  assert.equal(generatedReply.message.extendedTextMessage.contextInfo.stanzaId, "grp-1");
+  assert.equal(generatedReply.message.extendedTextMessage.contextInfo.participant, "6598887777@s.whatsapp.net");
+  assert.ok(extractQuoted(generatedReply.message), "extractQuoted parses generated Baileys contextInfo");
+
+  // Simulate sendText saveMessageFromRecord followed by Baileys emitOwnEvents saveMessage
+  store.saveMessageFromRecord({
+    chat_jid: groupJid,
+    id: "grp-out-1",
+    from_me: 1,
+    sender_jid: "6590000000@s.whatsapp.net",
+    push_name: null,
+    text: "Yes, 3pm works!",
+    status: 1,
+    timestamp: now + 1,
+    raw: JSON.stringify(generatedReply.message),
+  });
+  store.saveMessage({
+    key: { remoteJid: groupJid, id: "grp-out-1", fromMe: true },
+    messageTimestamp: now + 1,
+    message: generatedReply.message,
+  });
+  const grpMsgs = store.getMessages(groupJid, { limit: 10 });
+  const outMsg = grpMsgs.find((m) => m.id === "grp-out-1");
+  assert.equal(outMsg.quoted?.id, "grp-1");
+  assert.equal(outMsg.quoted?.fromMe, false);
+  assert.equal(outMsg.quoted?.sender, "Group Member");
+  assert.equal(outMsg.quoted?.text, "Can we meet at 3pm?");
+
+  // Cross-chat quote (e.g. status@broadcast) preserves remoteJid without guessing sender
+  store.saveMessage({
+    key: { remoteJid: chat, id: "status-reply-1", fromMe: false },
+    pushName: "Tester",
+    messageTimestamp: now + 2,
+    message: {
+      extendedTextMessage: {
+        text: "Nice photo!",
+        contextInfo: {
+          stanzaId: "status-1",
+          remoteJid: "status@broadcast",
+          participant: "6590001111@s.whatsapp.net",
+          quotedMessage: { conversation: "Weekend trip" },
+        },
+      },
+    },
+  });
+  const statusReply = store.getMessage(chat, "status-reply-1", 0);
+  assert.equal(statusReply.quoted?.remoteJid, "status@broadcast");
+  assert.equal(statusReply.quoted?.sender, undefined);
+
+  // Same-ID collision (from_me=0 vs from_me=1) disambiguates via participant and stays unresolved when ambiguous
+  store.saveMessage({
+    key: { remoteJid: chat, id: "dup-id", fromMe: false },
+    pushName: "Client Dup",
+    messageTimestamp: now + 3,
+    message: { conversation: "Client message with dup id" },
+  });
+  store.saveMessage({
+    key: { remoteJid: chat, id: "dup-id", fromMe: true },
+    messageTimestamp: now + 4,
+    message: { conversation: "My message with dup id" },
+  });
+  store.saveMessage({
+    key: { remoteJid: chat, id: "dup-reply-own", fromMe: false },
+    pushName: "Client Dup",
+    messageTimestamp: now + 5,
+    message: {
+      extendedTextMessage: {
+        text: "Quoting your dup-id",
+        contextInfo: {
+          stanzaId: "dup-id",
+          participant: "6590000000:1@s.whatsapp.net",
+          quotedMessage: { conversation: "My message with dup id" },
+        },
+      },
+    },
+  });
+  store.saveMessage({
+    key: { remoteJid: chat, id: "dup-reply-ambig", fromMe: false },
+    pushName: "Client Dup",
+    messageTimestamp: now + 6,
+    message: {
+      extendedTextMessage: {
+        text: "Quoting ambiguous dup-id",
+        contextInfo: {
+          stanzaId: "dup-id",
+          quotedMessage: { conversation: "Ambiguous dup id" },
+        },
+      },
+    },
+  });
+  const dupOwn = store.getMessage(chat, "dup-reply-own", 0);
+  assert.equal(dupOwn.quoted?.fromMe, true);
+  assert.equal(dupOwn.quoted?.sender, "You");
+  const dupAmbig = store.getMessage(chat, "dup-reply-ambig", 0);
+  assert.equal(dupAmbig.quoted?.fromMe, undefined);
+  assert.equal(dupAmbig.quoted?.ambiguous, true);
+  assert.equal(dupAmbig.quoted?.sender, undefined);
+  assert.equal(store.getQuotedMessage(chat, "dup-id").error, "ambiguous");
+
   store.db.close();
-  console.log("PASS [Part 1.1]: daemon store retention, video skip, traversal guard, backupTo");
+
+  // Legacy pruned reaction upgrade test: pre-upgrade DB without quotable/quoted_json columns
+  const legacyDbPath = path.join(TMP, "legacy-whatsapp.db");
+  const { default: BetterSqlite3 } = await import(
+    path.join(ROOT_DIR, "backend/whatsapp/node_modules/better-sqlite3/lib/index.js")
+  );
+  const legacyRawDb = new BetterSqlite3(legacyDbPath);
+  legacyRawDb.exec(`
+    CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_text TEXT, last_message_ts INTEGER, updated_at INTEGER);
+    CREATE TABLE messages (chat_jid TEXT NOT NULL, id TEXT NOT NULL, from_me INTEGER NOT NULL, sender_jid TEXT, push_name TEXT, text TEXT, status INTEGER DEFAULT 0, timestamp INTEGER NOT NULL, raw TEXT, PRIMARY KEY (chat_jid, id, from_me));
+    CREATE TABLE message_raw (chat_jid TEXT NOT NULL, id TEXT NOT NULL, from_me INTEGER NOT NULL, raw TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY (chat_jid, id, from_me));
+    CREATE TABLE media (chat_jid TEXT NOT NULL, message_id TEXT NOT NULL, from_me INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, mime TEXT, size_bytes INTEGER, sha256 TEXT, rel_path TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (chat_jid, message_id, from_me));
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  `);
+  legacyRawDb
+    .prepare("INSERT INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw) VALUES (?, ?, 0, ?, 'Tester', ?, 0, ?, NULL)")
+    .run(chat, "legacy-react", chat, "reacted 👍", oldTs);
+  legacyRawDb
+    .prepare("INSERT INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw) VALUES (?, ?, 0, ?, 'Tester', ?, 0, ?, NULL)")
+    .run(chat, "legacy-keycap", chat, "reacted 1️⃣", oldTs + 1);
+  legacyRawDb
+    .prepare("INSERT INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw) VALUES (?, ?, 0, ?, 'Tester', ?, 0, ?, NULL)")
+    .run(chat, "legacy-text", chat, "reacted well to the offer", oldTs + 2);
+  legacyRawDb
+    .prepare("INSERT INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw) VALUES (?, ?, 0, ?, 'Tester', ?, 0, ?, NULL)")
+    .run(chat, "legacy-cjk", chat, "reacted 好", oldTs + 3);
+  legacyRawDb.close();
+
+  const upgradedStore = createStore(legacyDbPath, { mediaDir: path.join(TMP, "legacy-media") });
+  assert.equal(upgradedStore.getMessage(chat, "legacy-react", 0).quotable, false);
+  assert.equal(upgradedStore.getQuotedMessage(chat, "legacy-react", false).error, "not_quotable");
+  assert.equal(upgradedStore.getMessage(chat, "legacy-keycap", 0).quotable, false);
+  assert.equal(upgradedStore.getQuotedMessage(chat, "legacy-keycap", false).error, "not_quotable");
+  assert.equal(upgradedStore.getMessage(chat, "legacy-text", 0).quotable, true);
+  assert.ok(upgradedStore.getQuotedMessage(chat, "legacy-text", false).waMessage);
+  assert.equal(upgradedStore.getMessage(chat, "legacy-cjk", 0).quotable, true);
+  assert.ok(upgradedStore.getQuotedMessage(chat, "legacy-cjk", false).waMessage);
+  upgradedStore.db.close();
+
+  console.log("PASS [Part 1.1]: daemon store retention, video skip, traversal guard, backupTo, quote-reply store invariants");
 
   // 2. Linux shared.env.example hygiene (S1.1 / S1.5)
   const sharedExample = fs.readFileSync(path.join(ROOT_DIR, "deploy/linux/shared.env.example"), "utf8");
@@ -277,9 +451,8 @@ async function runPart2() {
                 parts: [
                   {
                     text: JSON.stringify({
-                      summary: "Buyer One asked about viewing tomorrow.",
+                      summary: "Buyer One asked about viewing tomorrow. Next action: confirm viewing slot.",
                       facts: { name: "Buyer One", offer: "$20k" },
-                      open_commitments: ["confirm viewing"],
                       tone: "direct",
                     }),
                   },
@@ -337,13 +510,38 @@ async function runPart2() {
     const store = createStore(path.join(dataDir, "whatsapp.db"), { mediaDir: path.join(dataDir, "media") });
     const events = new EventEmitter();
     const sends = [];
+    let omitSavedMessage = false;
     const daemon = startServer({
       port: waPort,
       store,
       events,
-      sendText: async (jid, text) => {
-        sends.push({ jid, text });
-        return { key: { id: `out-${sends.length}` } };
+      sendText: async (jid, text, opts) => {
+        sends.push({ jid, text, opts });
+        const id = `out-${sends.length}`;
+        if (opts?.quoted && !omitSavedMessage) {
+          const fullMsg = await generateWAMessage(
+            jid,
+            { text },
+            {
+              userJid: "6590000000@s.whatsapp.net",
+              quoted: opts.quoted,
+              messageId: id,
+            },
+          );
+          store.saveMessageFromRecord({
+            chat_jid: jid,
+            id,
+            from_me: 1,
+            sender_jid: "6590000000@s.whatsapp.net",
+            push_name: null,
+            text,
+            status: 1,
+            timestamp: Math.floor(Date.now() / 1000),
+            raw: JSON.stringify(fullMsg.message),
+          });
+          return { key: { id }, savedMessage: store.getMessage(jid, id, 1) };
+        }
+        return { key: { id } };
       },
       getStatus: () => ({ status: "connected", user: "6590000000@s.whatsapp.net", ...store.stats() }),
     });
@@ -367,7 +565,17 @@ async function runPart2() {
       const r = await jsonFetch(`http://127.0.0.1:${webPort}/api/health`);
       return r.status === 200 && r.body.worker?.streamOpen === true;
     });
-    return { slug, dataDir, store, events, sends, daemon, web, getStderr: () => stderr };
+    return {
+      slug,
+      dataDir,
+      store,
+      events,
+      sends,
+      daemon,
+      web,
+      setOmitSavedMessage: (v) => { omitSavedMessage = v; },
+      getStderr: () => stderr,
+    };
   };
 
   const p1 = await startPair("line1", 4711, 4701);
@@ -649,8 +857,8 @@ async function runPart2() {
       "stage2Only preserves manual memory notes",
     );
     assert.ok(
-      seenPrompts["gemma-4-31b-it"]?.includes("Manual operator note — keep intact"),
-      "stage2Only feeds preserved memory notes into Stage 2 prompt",
+      seenPrompts["gemma-4-31b-it"]?.includes("Overall Summary / Open Actions: Manual operator note — keep intact"),
+      "stage2Only feeds consolidated Overall Summary / Open Actions into Stage 2 prompt",
     );
     console.log("PASS [Part 2.11]: Stage 2-only Refresh Drafts skips Stage 1 and preserves memory notes");
 
@@ -699,6 +907,95 @@ async function runPart2() {
     );
     console.log("PASS [Part 2.12]: ai_history_limit setting + Stage 1-only Refresh Context & Memory");
 
+    // 13. draft_emojis_enabled default ON for Warm + toggle + standalone PUT /api/memory customInstructions
+    const emojiDefaultSettings = await jsonFetch("http://127.0.0.1:4701/api/settings");
+    assert.equal(emojiDefaultSettings.status, 200);
+    assert.equal(
+      emojiDefaultSettings.body.settings?.draft_emojis_enabled,
+      true,
+      "draft_emojis_enabled defaults to true",
+    );
+    const threadEmojiDefault = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(threadEmojiDefault.status, 200);
+    assert.equal(threadEmojiDefault.body.draftEmojisEnabled, true);
+
+    const regenEmojiOn = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        mode: "stage2",
+      }),
+    });
+    assert.equal(regenEmojiOn.status, 200);
+    assert.equal(regenEmojiOn.body.draftEmojisEnabled, true);
+    assert.ok(
+      seenPrompts["gemma-4-31b-it"]?.includes('in the "Warm" draft option'),
+      "Stage 2 prompt instructs emojis for Warm option when draft_emojis_enabled=true",
+    );
+
+    const regenEmojiOff = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        mode: "stage2",
+        includeEmojis: false,
+      }),
+    });
+    assert.equal(regenEmojiOff.status, 200);
+    assert.equal(regenEmojiOff.body.draftEmojisEnabled, false);
+    assert.ok(
+      seenPrompts["gemma-4-31b-it"]?.includes("Do NOT include any emojis or emoticons"),
+      "Stage 2 prompt forbids emojis when includeEmojis=false",
+    );
+
+    const saveInstrOnly = await jsonFetch("http://127.0.0.1:4701/api/memory", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        customInstructions: "Politely check if the $20k quote is still valid",
+      }),
+    });
+    assert.equal(saveInstrOnly.status, 200);
+    assert.equal(
+      saveInstrOnly.body.memory?.customInstructions,
+      "Politely check if the $20k quote is still valid",
+    );
+    assert.equal(
+      saveInstrOnly.body.memory?.facts?.offer,
+      "$20k",
+      "saving customInstructions alone preserves existing Stage 1 facts",
+    );
+    const stage1PreservesInstr = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        triageId,
+        mode: "stage1",
+      }),
+    });
+    assert.equal(stage1PreservesInstr.status, 200);
+    assert.equal(
+      stage1PreservesInstr.body.memory?.customInstructions,
+      "Politely check if the $20k quote is still valid",
+      "Stage 1 refresh never overwrites customInstructions",
+    );
+    const emojiRestore = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ draft_emojis_enabled: true }),
+    });
+    assert.equal(emojiRestore.status, 200);
+    assert.equal(emojiRestore.body.settings?.draft_emojis_enabled, true);
+    console.log("PASS [Part 2.13]: draft_emojis_enabled (default ON for Warm) + standalone customInstructions persistence");
+
     // 9. Per-chat triage debounce setting + POST /api/chats/send CSRF & reconcile
     const debounceSet = await jsonFetch("http://127.0.0.1:4701/api/settings", {
       method: "PUT",
@@ -741,6 +1038,261 @@ async function runPart2() {
       "manual send moves conversation to waiting_on_client",
     );
     console.log("PASS [Part 2.9]: triage_debounce_seconds + POST /api/chats/send CSRF & reconcile");
+
+    // 14. End-to-end WhatsApp quote-reply across /api/chats/send, /api/triage-action, and /api/dashboard/thread
+    const threadBeforeQuote = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(threadBeforeQuote.status, 200);
+    const m1Thread = threadBeforeQuote.body.messages?.find((m) => m.id === "m1");
+    assert.ok(m1Thread, "thread exposes message id");
+    assert.equal(m1Thread.fromMe, false);
+    assert.equal(m1Thread.quotable, true);
+
+    const missingQuoteSend = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        text: "Should fail 404",
+        quoted: { id: "does-not-exist", fromMe: false },
+      }),
+    });
+    assert.equal(missingQuoteSend.status, 404, "missing quoted message returns 404");
+
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "m-react", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: ts + 5,
+      message: { reactionMessage: { key: { remoteJid: chat1, id: "m1", fromMe: false }, text: "👍" } },
+    });
+    const reactQuoteSend = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        text: "Should fail 400",
+        quoted: { id: "m-react", fromMe: false },
+      }),
+    });
+    assert.equal(reactQuoteSend.status, 400, "non-quotable reaction message returns 400");
+
+    const quotedFollowUp = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        text: "Yes, 2pm tomorrow works for Marina One!",
+        quoted: { id: "m1", fromMe: false },
+      }),
+    });
+    assert.equal(quotedFollowUp.status, 200, "quoted POST /api/chats/send succeeds");
+    assert.equal(quotedFollowUp.body.message?.quoted?.id, "m1");
+    assert.equal(quotedFollowUp.body.message?.quoted?.fromMe, false);
+    assert.equal(quotedFollowUp.body.message?.quoted?.text, "Can I view Marina One 2BR tomorrow?");
+    assert.equal(p1.sends[p1.sends.length - 1]?.opts?.quoted?.key?.id, "m1");
+
+    // Trigger a fresh inbound message on chat1 and approve with quoted reply
+    const tsQuote = Math.floor(Date.now() / 1000) + 10;
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "m-quote-target", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: tsQuote,
+      message: { conversation: "Also is parking included?" },
+    });
+    const recQuote = p1.store.getMessage(chat1, "m-quote-target", 0);
+    p1.store.saveChatFromMessage(recQuote);
+    p1.events.emit("broadcast", { type: "message.new", message: recQuote, source: "notify" });
+
+    const pendingQuoteCard = await waitFor("new pending card for quote approve", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find((c) => c.conversationId === chat1 && c.rawMessage === "Also is parking included?");
+    });
+
+    const badDismissQuote = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "dismiss",
+        triageId: pendingQuoteCard.triageId,
+        quoted: { id: "m-quote-target", fromMe: false },
+      }),
+    });
+    assert.equal(badDismissQuote.status, 400, "quoted on dismiss returns 400");
+
+    const approveQuoted = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "approve",
+        triageId: pendingQuoteCard.triageId,
+        draftText: "Yes, one covered lot is included.",
+        quoted: { id: "m-quote-target", fromMe: false },
+      }),
+    });
+    assert.equal(approveQuoted.status, 200, "quoted approve succeeds");
+    assert.equal(approveQuoted.body.sentMessage?.quoted?.id, "m-quote-target");
+    assert.equal(approveQuoted.body.sentMessage?.quoted?.text, "Also is parking included?");
+    assert.equal(p1.sends[p1.sends.length - 1]?.opts?.quoted?.key?.id, "m-quote-target");
+
+    const threadAfterQuote = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(threadAfterQuote.status, 200);
+    assert.ok(
+      threadAfterQuote.body.messages?.some(
+        (m) => m.content === "Yes, one covered lot is included." && m.quoted?.id === "m-quote-target",
+      ),
+      "thread persists quoted preview on approved outbound message",
+    );
+
+    const daemonStatus = await jsonFetch("http://127.0.0.1:4711/api/status");
+    assert.equal(daemonStatus.status, 200);
+    assert.equal(daemonStatus.body.capabilities?.quoteReply, true, "daemon advertises quoteReply capability");
+
+    const newsletterJid = "120363000000000001@newsletter";
+    p1.store.saveMessage({
+      key: { remoteJid: newsletterJid, id: "nl-1", fromMe: false },
+      pushName: "Channel",
+      messageTimestamp: tsQuote + 1,
+      message: { conversation: "Newsletter post" },
+    });
+    const newsletterQuote = await jsonFetch("http://127.0.0.1:4711/api/chats/" + encodeURIComponent(newsletterJid) + "/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "Reply", quoted: { id: "nl-1", fromMe: false } }),
+    });
+    assert.equal(newsletterQuote.status, 400, "daemon rejects quoted send to @newsletter");
+
+    const broadcastJid = "status@broadcast";
+    p1.store.saveMessage({
+      key: { remoteJid: broadcastJid, id: "bc-1", fromMe: false },
+      pushName: "Status",
+      messageTimestamp: tsQuote + 2,
+      message: { conversation: "Broadcast post" },
+    });
+    const broadcastQuote = await jsonFetch("http://127.0.0.1:4711/api/chats/" + encodeURIComponent(broadcastJid) + "/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "Reply", quoted: { id: "bc-1", fromMe: false } }),
+    });
+    assert.equal(broadcastQuote.status, 400, "daemon rejects quoted send to @broadcast");
+
+    // ID-only collision send rejects with 400 instead of guessing newest row
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "dup-http-id", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: tsQuote + 3,
+      message: { conversation: "Inbound dup" },
+    });
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "dup-http-id", fromMe: true },
+      messageTimestamp: tsQuote + 4,
+      message: { conversation: "Outbound dup" },
+    });
+    const ambigSend = await jsonFetch("http://127.0.0.1:4701/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        text: "Ambiguous quote",
+        quoted: { id: "dup-http-id" },
+      }),
+    });
+    assert.equal(ambigSend.status, 400, "ID-only quoted send on collision returns 400");
+
+    // Absent-message preview fallback: when daemon omits saved message, web never fabricates quoted preview
+    p2.store.saveMessage({
+      key: { remoteJid: chat1, id: "p2-m1", fromMe: false },
+      pushName: "Line2 Contact",
+      messageTimestamp: tsQuote + 5,
+      message: { conversation: "Line2 question" },
+    });
+    p2.setOmitSavedMessage(true);
+    const noSavedMsgSend = await jsonFetch("http://127.0.0.1:4702/api/chats/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        text: "Reply without savedMessage",
+        quoted: { id: "p2-m1", fromMe: false },
+      }),
+    });
+    assert.equal(noSavedMsgSend.status, 200);
+    assert.equal(noSavedMsgSend.body.message?.quoted, null, "web never fabricates quoted preview when daemon omits message");
+    p2.setOmitSavedMessage(false);
+
+    // Fail-closed capability check: older daemon without capabilities.quoteReply rejects quoted send before /send
+    let legacyDaemonSendCalls = 0;
+    const legacyDaemon = http.createServer((req, res) => {
+      if (req.url === "/api/status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "connected", user: "6590000000@s.whatsapp.net" }));
+        return;
+      }
+      if (req.url === "/api/chats") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("[]");
+        return;
+      }
+      if (req.url === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end();
+        return;
+      }
+      if (req.url?.endsWith("/send")) {
+        legacyDaemonSendCalls += 1;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, id: "legacy-out" }));
+    });
+    await new Promise((r) => legacyDaemon.listen(0, "127.0.0.1", r));
+    const legacyDaemonPort = legacyDaemon.address().port;
+    const legacyWebDir = path.join(TMP, "instances", "legacy-cap");
+    fs.mkdirSync(legacyWebDir, { recursive: true });
+    const legacyInstEnv = path.join(legacyWebDir, "instance.env");
+    fs.writeFileSync(
+      legacyInstEnv,
+      `INSTANCE_SLUG=legacy-cap\nDATA_DIR=${legacyWebDir}\nHOST=127.0.0.1\nWA_PORT=${legacyDaemonPort}\nWEB_PORT=4703\nWA_BACKEND_URL=http://127.0.0.1:${legacyDaemonPort}\n`,
+    );
+    const legacyWeb = spawn(process.execPath, [STANDALONE_SERVER], {
+      cwd: path.dirname(STANDALONE_SERVER),
+      env: {
+        PATH: process.env.PATH,
+        HOSTNAME: "127.0.0.1",
+        PORT: "4703",
+        DATA_DIR: legacyWebDir,
+        SHARED_ENV: sharedEnv,
+        INSTANCE_ENV: legacyInstEnv,
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await waitFor("legacy-cap ready", async () => {
+        const r = await jsonFetch("http://127.0.0.1:4703/api/health");
+        return r.status === 200;
+      });
+      const capFail = await jsonFetch("http://127.0.0.1:4703/api/chats/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          conversationId: chat1,
+          text: "Should fail closed",
+          quoted: { id: "m1", fromMe: false },
+        }),
+      });
+      assert.equal(capFail.status, 400, "quoted send fails closed when daemon lacks quoteReply capability");
+      assert.equal(legacyDaemonSendCalls, 0, "daemon /send must not be called when capability check fails");
+    } finally {
+      if (legacyWeb.exitCode === null) legacyWeb.kill("SIGTERM");
+      legacyDaemon.closeAllConnections?.();
+      await new Promise((r) => legacyDaemon.close(r));
+      await sleep(200);
+      if (legacyWeb.exitCode === null) legacyWeb.kill("SIGKILL");
+    }
+
+    console.log("PASS [Part 2.14]: end-to-end WhatsApp quote-reply across send, approve, validation, and thread");
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

@@ -21,6 +21,7 @@ import { formatMemoryForPrompt, updateChatMemoryStage1 } from "@/lib/memory";
 import { sanitizeError } from "@/lib/secrets";
 import {
   readAiHistoryLimit,
+  readDraftEmojisEnabled,
   readInstanceSettings,
   readTriageDebounceSeconds,
   writeInstanceSettings,
@@ -165,6 +166,14 @@ export function isTriageableInbound(message: WaMessage | undefined): boolean {
  * Mock mode and LLM failures fall back to deterministic heuristics so a card
  * always lands.
  */
+function formatMessageLineText(m: WaMessage): string {
+  const qText = m.quoted?.text?.trim();
+  const body = m.text ?? "";
+  if (!qText) return body;
+  const snippet = qText.length > 140 ? `${qText.slice(0, 140)}…` : qText;
+  return `[replying to: "${snippet}"] ${body}`;
+}
+
 async function classifyMessage(
   chatJid: string,
   history: WaMessage[],
@@ -173,16 +182,24 @@ async function classifyMessage(
   instanceContext?: string,
   onFallback?: (reason: string) => void,
   chatInstructions?: string,
+  includeEmojis?: boolean,
 ): Promise<TriageResult> {
-  if (isMockMode()) return mockTriageResult(targetMsg.text ?? "");
+  const effectiveIncludeEmojis =
+    includeEmojis !== undefined ? includeEmojis : readDraftEmojisEnabled();
+  const targetText = formatMessageLineText(targetMsg);
+  if (isMockMode()) {
+    return mockTriageResult(targetText, { includeEmojis: effectiveIncludeEmojis });
+  }
   const contextText = history
-    .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${m.text ?? ""}`)
+    .map((m) => `${m.from_me === 1 ? "outbound" : "inbound"}: ${formatMessageLineText(m)}`)
     .join("\n");
   let targetLabel = "draft";
   try {
     const target = resolveLlmTarget("draft");
     targetLabel = `${target.provider}/${target.model}`;
-    if (target.provider === "mock") return mockTriageResult(targetMsg.text ?? "");
+    if (target.provider === "mock") {
+      return mockTriageResult(targetText, { includeEmojis: effectiveIncludeEmojis });
+    }
     const images = await loadVisionAttachments(
       chatJid,
       history,
@@ -190,12 +207,13 @@ async function classifyMessage(
       target.provider,
       target.model,
     );
-    return await callTriageLLM(contextText, targetMsg.text ?? "", {
+    return await callTriageLLM(contextText, targetText, {
       provider: target.provider,
       model: target.model,
       memoryContext,
       instanceContext,
       chatInstructions,
+      includeEmojis: effectiveIncludeEmojis,
       images,
     });
   } catch (error) {
@@ -205,7 +223,7 @@ async function classifyMessage(
       reason,
     );
     onFallback?.(`Stage 2 (${targetLabel}): ${reason}`);
-    return mockTriageResult(targetMsg.text ?? "");
+    return mockTriageResult(targetText, { includeEmojis: effectiveIncludeEmojis });
   }
 }
 
@@ -862,6 +880,7 @@ export interface RegenerateTriageResult {
   memory: ChatMemoryRow | null;
   instanceContext: string;
   chatInstructions: string;
+  draftEmojisEnabled: boolean;
   warning?: string;
 }
 
@@ -876,6 +895,7 @@ export async function regenerateConversationTriage(
     triageId?: string;
     instanceContext?: string;
     chatInstructions?: string;
+    includeEmojis?: boolean;
     stage2Only?: boolean;
     mode?: RegenerateMode;
   },
@@ -884,13 +904,21 @@ export async function regenerateConversationTriage(
   if (opts?.instanceContext !== undefined) {
     writeInstanceSettings({ instance_context: opts.instanceContext });
   }
+  if (opts?.includeEmojis !== undefined) {
+    writeInstanceSettings({ draft_emojis_enabled: opts.includeEmojis });
+  }
   if (opts?.chatInstructions !== undefined) {
     updateChatMemoryNotes(chatJid, { custom_instructions: opts.chatInstructions });
   }
+  const currentSettings = readInstanceSettings();
   const effectiveContext =
     opts?.instanceContext !== undefined
       ? opts.instanceContext.trim()
-      : readInstanceSettings().instance_context.trim();
+      : currentSettings.instance_context.trim();
+  const effectiveIncludeEmojis =
+    opts?.includeEmojis !== undefined
+      ? opts.includeEmojis
+      : currentSettings.draft_emojis_enabled;
   const effectiveChatInstructions =
     opts?.chatInstructions !== undefined
       ? opts.chatInstructions.trim()
@@ -942,6 +970,7 @@ export async function regenerateConversationTriage(
         memory,
         instanceContext: effectiveContext,
         chatInstructions: effectiveChatInstructions,
+        draftEmojisEnabled: effectiveIncludeEmojis,
         ...(warnings.length > 0 ? { warning: warnings.join(" | ") } : {}),
       };
     }
@@ -958,6 +987,7 @@ export async function regenerateConversationTriage(
         warnings.push(reason);
       },
       effectiveChatInstructions,
+      effectiveIncludeEmojis,
     );
 
     const existingWasReal =
@@ -989,6 +1019,7 @@ export async function regenerateConversationTriage(
       memory,
       instanceContext: effectiveContext,
       chatInstructions: effectiveChatInstructions,
+      draftEmojisEnabled: effectiveIncludeEmojis,
       ...(warnings.length > 0 ? { warning: warnings.join(" | ") } : {}),
     };
   });

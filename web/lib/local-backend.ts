@@ -3,6 +3,7 @@ import {
   type DashboardContact,
   type DashboardPayload,
   type DraftOption,
+  type QuotedMessageRef,
   type ThreadMessage,
   type ChatMemorySummary,
 } from "@/lib/dashboard";
@@ -38,6 +39,7 @@ import {
 import {
   type WaChat,
   type WaMessage,
+  BackendSendError,
   chatSummary,
   fetchChats,
   fetchMessages,
@@ -237,6 +239,54 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
   };
 }
 
+function waMessageToThreadMessage(
+  chatJid: string,
+  m: WaMessage,
+  opts: {
+    imagesEnabled: boolean;
+    voiceEnabled: boolean;
+    transcriptsByKey?: Map<string, string>;
+  },
+): ThreadMessage {
+  const media = m.media
+    ? {
+        kind: m.media.kind,
+        mime: m.media.mime,
+        available: m.media.available,
+        previewUrl:
+          ((opts.imagesEnabled && m.media.kind === "image") ||
+            (opts.voiceEnabled && m.media.kind === "audio")) &&
+          m.media.available
+            ? `/api/media?chat_jid=${encodeURIComponent(chatJid)}&message_id=${encodeURIComponent(m.id)}&from_me=${m.from_me}`
+            : null,
+      }
+    : null;
+  const transcript = opts.transcriptsByKey?.get(`${m.id}|${m.from_me}`);
+  const content = transcript
+    ? `[voice note transcript]: ${transcript}`
+    : (m.text ?? "(media message — text not available)");
+  return {
+    id: m.id,
+    fromMe: m.from_me === 1,
+    quotable: m.quotable !== false,
+    direction: m.from_me === 1 ? "outbound" : "inbound",
+    content,
+    created_at: new Date(m.timestamp * 1000).toISOString(),
+    senderName: m.from_me === 0 ? (m.push_name ?? null) : null,
+    media,
+    quoted: m.quoted
+      ? {
+          id: m.quoted.id,
+          ...(m.quoted.fromMe !== undefined ? { fromMe: m.quoted.fromMe } : {}),
+          ...(m.quoted.ambiguous ? { ambiguous: true } : {}),
+          senderName: m.quoted.sender ?? null,
+          ...(m.quoted.remoteJid ? { remoteJid: m.quoted.remoteJid } : {}),
+          text: m.quoted.text,
+        }
+      : null,
+  };
+}
+
 export async function localThreadMessages(chatJid: string): Promise<ThreadMessage[] | null> {
   const chats = await fetchChats();
   if (!chats.some((c) => c.jid === chatJid)) return null;
@@ -259,32 +309,9 @@ export async function localThreadMessages(chatJid: string): Promise<ThreadMessag
   } catch {
     // Ignore if crm.db unavailable.
   }
-  return messages.map((m) => {
-    const media = m.media
-      ? {
-          kind: m.media.kind,
-          mime: m.media.mime,
-          available: m.media.available,
-          previewUrl:
-            ((imagesEnabled && m.media.kind === "image") ||
-              (voiceEnabled && m.media.kind === "audio")) &&
-            m.media.available
-              ? `/api/media?chat_jid=${encodeURIComponent(chatJid)}&message_id=${encodeURIComponent(m.id)}&from_me=${m.from_me}`
-              : null,
-        }
-      : null;
-    const transcript = transcriptsByKey.get(`${m.id}|${m.from_me}`);
-    const content = transcript
-      ? `[voice note transcript]: ${transcript}`
-      : (m.text ?? "(media message — text not available)");
-    return {
-      direction: m.from_me === 1 ? "outbound" : "inbound",
-      content,
-      created_at: new Date(m.timestamp * 1000).toISOString(),
-      senderName: m.from_me === 0 ? (m.push_name ?? null) : null,
-      media,
-    };
-  });
+  return messages.map((m) =>
+    waMessageToThreadMessage(chatJid, m, { imagesEnabled, voiceEnabled, transcriptsByKey }),
+  );
 }
 
 /** Stage 1 mini-memory for one conversation; null when the chat has none yet. */
@@ -321,6 +348,7 @@ export async function localRegenerateConversation(
     triageId?: string;
     instanceContext?: string;
     chatInstructions?: string;
+    includeEmojis?: boolean;
     stage2Only?: boolean;
     mode?: RegenerateMode;
   },
@@ -329,9 +357,10 @@ export async function localRegenerateConversation(
   memory: ChatMemorySummary | null;
   instanceContext: string;
   chatInstructions: string;
+  draftEmojisEnabled: boolean;
   warning?: string;
 }> {
-  const { row, memory, instanceContext, chatInstructions, warning } =
+  const { row, memory, instanceContext, chatInstructions, draftEmojisEnabled, warning } =
     await regenerateConversationTriage(conversationId, opts);
   const contact = getContact(conversationId) ?? undefined;
   const memorySummary = memory ? toChatMemorySummary(memory) : null;
@@ -341,6 +370,7 @@ export async function localRegenerateConversation(
     memory: memorySummary,
     instanceContext,
     chatInstructions,
+    draftEmojisEnabled,
     ...(warning ? { warning } : {}),
   };
 }
@@ -351,12 +381,14 @@ export interface LocalActionResult {
   message?: string;
   /** Machine-readable error kind (already_processed, send_failed, …). */
   code?: string;
+  sentMessage?: ThreadMessage;
 }
 
 export interface LocalActionInput {
   triageId?: string;
   conversationId?: string;
   draftText?: string;
+  quoted?: QuotedMessageRef;
 }
 
 /** Double-click guard: at most one in-flight approve per record per process. */
@@ -450,8 +482,13 @@ export async function localTriageAction(
       return { ok: false, status: 500, code: "db_error", message };
     }
 
+    let sendResult: { id?: string; message?: WaMessage | null };
     try {
-      await sendText(conversationId, text);
+      sendResult = await sendText(
+        conversationId,
+        text,
+        input.quoted ? { quoted: input.quoted } : undefined,
+      );
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Send via WhatsApp backend failed";
@@ -461,6 +498,14 @@ export async function localTriageAction(
         console.error("[local] failed to record outbox error:", dbError);
       }
       // triage_records.status stays pending_approval — retryable.
+      if (error instanceof BackendSendError && (error.status === 400 || error.status === 404)) {
+        return {
+          ok: false,
+          status: error.status,
+          code: error.status === 404 ? "quoted_not_found" : "bad_request",
+          message,
+        };
+      }
       return { ok: false, status: 503, code: "send_failed", message };
     }
 
@@ -476,7 +521,21 @@ export async function localTriageAction(
         message: "Triage record already processed",
       };
     }
-    return { ok: true, status: 200 };
+    const sentMessage: ThreadMessage = sendResult.message
+      ? waMessageToThreadMessage(conversationId, sendResult.message, {
+          imagesEnabled: false,
+          voiceEnabled: false,
+        })
+      : {
+          ...(sendResult.id ? { id: sendResult.id, fromMe: true, quotable: true } : {}),
+          direction: "outbound",
+          content: text,
+          created_at: new Date().toISOString(),
+          senderName: null,
+          media: null,
+          quoted: null,
+        };
+    return { ok: true, status: 200, sentMessage };
   } finally {
     inFlightApprovals.delete(triageId);
   }
@@ -498,6 +557,7 @@ export interface LocalSendChatResult {
 export async function localSendChatMessage(
   conversationId: string,
   text: string,
+  opts?: { quoted?: QuotedMessageRef },
 ): Promise<LocalSendChatResult> {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -516,13 +576,21 @@ export async function localSendChatMessage(
     return { ok: false, status: 500, error: msg };
   }
 
+  let sendResult: { id?: string; message?: WaMessage | null };
   try {
-    await sendText(conversationId, trimmed);
+    sendResult = await sendText(
+      conversationId,
+      trimmed,
+      opts?.quoted ? { quoted: opts.quoted } : undefined,
+    );
   } catch (error) {
     const msg = error instanceof Error ? error.message : "Send via WhatsApp backend failed";
     try {
       markOutboxFailed(outboxId, msg);
     } catch {}
+    if (error instanceof BackendSendError && (error.status === 400 || error.status === 404)) {
+      return { ok: false, status: error.status, error: msg };
+    }
     return { ok: false, status: 503, error: msg };
   }
 
@@ -545,15 +613,24 @@ export async function localSendChatMessage(
     at: Date.now(),
   });
 
+  const message: ThreadMessage = sendResult.message
+    ? waMessageToThreadMessage(conversationId, sendResult.message, {
+        imagesEnabled: false,
+        voiceEnabled: false,
+      })
+    : {
+        ...(sendResult.id ? { id: sendResult.id, fromMe: true, quotable: true } : {}),
+        direction: "outbound",
+        content: trimmed,
+        created_at: nowIso,
+        senderName: null,
+        media: null,
+        quoted: null,
+      };
+
   return {
     ok: true,
     status: 200,
-    message: {
-      direction: "outbound",
-      content: trimmed,
-      created_at: nowIso,
-      senderName: null,
-      media: null,
-    },
+    message,
   };
 }

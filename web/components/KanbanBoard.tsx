@@ -1,9 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { URGENCY_LABELS, type ChatMemorySummary, type DashboardCard, type ThreadMessage } from "@/lib/dashboard";
+import {
+  URGENCY_LABELS,
+  type ChatMemorySummary,
+  type DashboardCard,
+  type QuotedMessageRef,
+  type ThreadMessage,
+} from "@/lib/dashboard";
 import ReviewDrawer from "@/components/ReviewDrawer";
 import Card from "@/components/Card";
+import { mergeThreadMessage } from "@/components/QuotedMessageBlocks";
 
 interface Props {
   actionNeeded: DashboardCard[];
@@ -13,6 +20,7 @@ interface Props {
   onChanged: () => void;
   resetWidthsTick?: number;
   onCustomWidthsChange?: (hasCustom: boolean) => void;
+  fontSize?: number;
 }
 
 const ACTION_URGENCY_ORDER = (a: DashboardCard, b: DashboardCard) =>
@@ -54,6 +62,7 @@ interface ColumnProps {
   cards: DashboardCard[];
   tone: "normal" | "muted";
   width: number;
+  fontSize: number;
   busyCardId: string | null;
   onResizeWidth: (id: ColumnId, width: number, persist: boolean) => void;
   onOpen: (card: DashboardCard) => void;
@@ -73,6 +82,7 @@ function Column({
   cards,
   tone,
   width,
+  fontSize,
   busyCardId,
   onResizeWidth,
   onOpen,
@@ -128,9 +138,15 @@ function Column({
       <div className="flex items-center justify-between px-2 py-2 mb-2 gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${dotClass}`} />
-          <h2 className="font-bold text-sm text-slate-800 truncate">{title}</h2>
+          <h2
+            style={{ fontSize: `${fontSize + 1}px` }}
+            className="font-bold text-slate-800 truncate"
+          >
+            {title}
+          </h2>
           <span
-            className={`font-bold px-2 py-0.5 rounded-full text-xs flex-shrink-0 ${
+            style={{ fontSize: `${Math.max(10, fontSize - 1)}px` }}
+            className={`font-bold px-2 py-0.5 rounded-full flex-shrink-0 ${
               badge === "rose" ? "bg-rose-100 text-rose-700" : "bg-slate-200 text-slate-700"
             }`}
           >
@@ -139,14 +155,25 @@ function Column({
         </div>
         {(suffix || headerAction) && (
           <div className="flex items-center gap-1.5 flex-shrink-0">
-            {suffix && <span className="text-[11px] text-slate-500 font-medium">{suffix}</span>}
+            {suffix && (
+              <span
+                style={{ fontSize: `${Math.max(10, fontSize - 2)}px` }}
+                className="text-slate-500 font-medium"
+              >
+                {suffix}
+              </span>
+            )}
             {headerAction}
           </div>
         )}
       </div>
       <div className="flex-1 overflow-y-auto space-y-3 pr-1">
         {cards.length === 0 &&
-          (emptyState ?? <p className="text-xs text-slate-500 px-2 py-4 text-center">No cards</p>)}
+          (emptyState ?? (
+            <p style={{ fontSize: `${fontSize}px` }} className="text-slate-500 px-2 py-4 text-center">
+              No cards
+            </p>
+          ))}
         {cards.map((card) => {
           const cardKey = `${card.kind}-${card.triageId ?? card.conversationId}`;
           return (
@@ -154,6 +181,7 @@ function Column({
               key={cardKey}
               card={card}
               timeAgo={timeAgo}
+              fontSize={fontSize}
               busy={busyCardId === (card.triageId ?? card.conversationId)}
               onOpen={onOpen}
               onQuickApprove={onQuickApprove}
@@ -174,13 +202,16 @@ export default function KanbanBoard({
   onChanged,
   resetWidthsTick = 0,
   onCustomWidthsChange,
+  fontSize = 13,
 }: Props) {
   const [active, setActive] = useState<DashboardCard | null>(null);
   const activeConvRef = useRef<string | null>(null);
+  const drawerGenRef = useRef(0);
   const [thread, setThread] = useState<ThreadMessage[]>([]);
   const [threadLoading, setThreadLoading] = useState(false);
   const [memory, setMemory] = useState<ChatMemorySummary | null>(null);
   const [instanceContext, setInstanceContext] = useState("");
+  const [draftEmojisEnabled, setDraftEmojisEnabled] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [justSent, setJustSent] = useState(false);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
@@ -299,6 +330,8 @@ export default function KanbanBoard({
   }, [hasCustomWidths, onCustomWidthsChange]);
 
   const openDrawer = useCallback((card: DashboardCard) => {
+    drawerGenRef.current += 1;
+    const openGen = drawerGenRef.current;
     setActive(card);
     activeConvRef.current = card.conversationId;
     setActionError(null);
@@ -313,24 +346,37 @@ export default function KanbanBoard({
           messages: ThreadMessage[];
           memory?: ChatMemorySummary | null;
           instanceContext?: string;
+          draftEmojisEnabled?: boolean;
         };
         // Stale guard: a late response for card A must not overwrite card B.
-        if (activeConvRef.current === card.conversationId) {
+        if (activeConvRef.current === card.conversationId && drawerGenRef.current === openGen) {
           setThread(body.messages);
           setMemory(body.memory ?? card.memory ?? null);
           if (typeof body.instanceContext === "string") {
             setInstanceContext(body.instanceContext);
           }
+          if (typeof body.draftEmojisEnabled === "boolean") {
+            setDraftEmojisEnabled(body.draftEmojisEnabled);
+          }
         }
       })
-      .catch((e) => setActionError(e instanceof Error ? e.message : "Thread load failed"))
-      .finally(() => setThreadLoading(false));
+      .catch((e) => {
+        if (activeConvRef.current === card.conversationId && drawerGenRef.current === openGen) {
+          setActionError(e instanceof Error ? e.message : "Thread load failed");
+        }
+      })
+      .finally(() => {
+        if (activeConvRef.current === card.conversationId && drawerGenRef.current === openGen) {
+          setThreadLoading(false);
+        }
+      });
   }, []);
 
   // Esc closes the drawer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        drawerGenRef.current += 1;
         activeConvRef.current = null;
         setActive(null);
         setJustSent(false);
@@ -341,6 +387,7 @@ export default function KanbanBoard({
   }, []);
 
   const closeDrawer = () => {
+    drawerGenRef.current += 1;
     activeConvRef.current = null;
     setActive(null);
     setJustSent(false);
@@ -351,10 +398,13 @@ export default function KanbanBoard({
       card: DashboardCard,
       action: "approve" | "dismiss" | "handle",
       draftText?: string,
-      opts?: { keepOpen?: boolean },
-    ): Promise<void> => {
+      opts?: { keepOpen?: boolean; quoted?: QuotedMessageRef },
+    ): Promise<boolean> => {
       setActionError(null);
       const cardKey = card.triageId ?? card.conversationId;
+      const targetConvId = card.conversationId;
+      const targetGen = drawerGenRef.current;
+      const wasDrawerAction = Boolean(opts?.keepOpen);
       setBusyCardId(cardKey);
       try {
         const res = await fetch("/api/triage-action", {
@@ -363,40 +413,62 @@ export default function KanbanBoard({
           body: JSON.stringify(
             action === "handle"
               ? { action, conversationId: card.conversationId, triageId: card.triageId }
-              : { action, triageId: card.triageId, draftText },
+              : {
+                  action,
+                  triageId: card.triageId,
+                  draftText,
+                  ...(action === "approve" && opts?.quoted ? { quoted: opts.quoted } : {}),
+                },
           ),
         });
-        const body = (await res.json()) as { message?: string };
+        const body = (await res.json()) as { message?: string; sentMessage?: ThreadMessage };
         if (!res.ok) throw new Error(body.message ?? `Action failed (${res.status})`);
+        const sameDrawer =
+          activeConvRef.current === targetConvId && drawerGenRef.current === targetGen;
         if (action === "approve" && opts?.keepOpen) {
-          const sentText = (draftText ?? card.draftReply ?? "").trim();
-          if (sentText) {
-            setThread((prev) => [
-              ...prev,
-              {
-                direction: "outbound",
-                content: sentText,
-                created_at: new Date().toISOString(),
-                senderName: null,
-                media: null,
-              },
-            ]);
+          if (sameDrawer) {
+            const sentText = (draftText ?? card.draftReply ?? "").trim();
+            if (body.sentMessage) {
+              setThread((prev) => mergeThreadMessage(prev, body.sentMessage!));
+            } else if (sentText) {
+              setThread((prev) =>
+                mergeThreadMessage(prev, {
+                  fromMe: true,
+                  quotable: true,
+                  direction: "outbound",
+                  content: sentText,
+                  created_at: new Date().toISOString(),
+                  senderName: null,
+                  media: null,
+                  quoted: null,
+                }),
+              );
+            }
+            setActive((prev) =>
+              prev && prev.conversationId === targetConvId
+                ? { ...prev, kind: "conversation", status: "waiting_on_client" }
+                : prev,
+            );
+            setJustSent(true);
           }
-          setActive((prev) =>
-            prev && prev.conversationId === card.conversationId
-              ? { ...prev, kind: "conversation", status: "waiting_on_client" }
-              : prev,
-          );
-          setJustSent(true);
           onChanged();
-          return;
+          return true;
         }
-        activeConvRef.current = null;
-        setActive(null);
-        setJustSent(false);
+        if (sameDrawer) {
+          drawerGenRef.current += 1;
+          activeConvRef.current = null;
+          setActive(null);
+          setJustSent(false);
+        }
         onChanged();
+        return true;
       } catch (e) {
-        setActionError(e instanceof Error ? e.message : "Action failed");
+        const sameDrawer =
+          activeConvRef.current === targetConvId && drawerGenRef.current === targetGen;
+        if (!wasDrawerAction || sameDrawer) {
+          setActionError(e instanceof Error ? e.message : "Action failed");
+        }
+        return false;
       } finally {
         setBusyCardId(null);
       }
@@ -405,13 +477,14 @@ export default function KanbanBoard({
   );
 
   const sendFollowUp = useCallback(
-    async (conversationId: string, text: string): Promise<boolean> => {
+    async (conversationId: string, text: string, quoted?: QuotedMessageRef): Promise<boolean> => {
+      const targetGen = drawerGenRef.current;
       setActionError(null);
       try {
         const res = await fetch("/api/chats/send", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ conversationId, text }),
+          body: JSON.stringify({ conversationId, text, ...(quoted ? { quoted } : {}) }),
         });
         const body = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -422,21 +495,28 @@ export default function KanbanBoard({
             typeof body.message === "string" ? body.message : `Send failed (${res.status})`,
           );
         }
-        const appended: ThreadMessage =
-          body.message && typeof body.message === "object"
-            ? body.message
-            : {
-                direction: "outbound",
-                content: text,
-                created_at: new Date().toISOString(),
-                senderName: null,
-                media: null,
-              };
-        setThread((prev) => [...prev, appended]);
+        if (activeConvRef.current === conversationId && drawerGenRef.current === targetGen) {
+          const appended: ThreadMessage =
+            body.message && typeof body.message === "object"
+              ? body.message
+              : {
+                  fromMe: true,
+                  quotable: true,
+                  direction: "outbound",
+                  content: text,
+                  created_at: new Date().toISOString(),
+                  senderName: null,
+                  media: null,
+                  quoted: null,
+                };
+          setThread((prev) => mergeThreadMessage(prev, appended));
+        }
         onChanged();
         return true;
       } catch (e) {
-        setActionError(e instanceof Error ? e.message : "Follow-up send failed");
+        if (activeConvRef.current === conversationId && drawerGenRef.current === targetGen) {
+          setActionError(e instanceof Error ? e.message : "Follow-up send failed");
+        }
         return false;
       }
     },
@@ -661,6 +741,7 @@ export default function KanbanBoard({
         cards={filteredActionNeeded}
         tone="normal"
         width={colWidths.action}
+        fontSize={fontSize}
         busyCardId={busyCardId}
         onResizeWidth={handleResizeWidth}
         onOpen={openDrawer}
@@ -676,6 +757,7 @@ export default function KanbanBoard({
         cards={waitingOnClient}
         tone="normal"
         width={colWidths.pending}
+        fontSize={fontSize}
         busyCardId={busyCardId}
         onResizeWidth={handleResizeWidth}
         onOpen={openDrawer}
@@ -691,6 +773,7 @@ export default function KanbanBoard({
         cards={handled}
         tone="normal"
         width={colWidths.handled}
+        fontSize={fontSize}
         busyCardId={busyCardId}
         onResizeWidth={handleResizeWidth}
         onOpen={openDrawer}
@@ -705,6 +788,7 @@ export default function KanbanBoard({
         cards={dismissed}
         tone="muted"
         width={colWidths.dismissed}
+        fontSize={fontSize}
         busyCardId={busyCardId}
         onResizeWidth={handleResizeWidth}
         onOpen={openDrawer}
@@ -720,21 +804,31 @@ export default function KanbanBoard({
           threadLoading={threadLoading}
           memory={memory}
           instanceContext={instanceContext}
+          draftEmojisEnabled={draftEmojisEnabled}
+          onDraftEmojisChanged={setDraftEmojisEnabled}
           onMemorySaved={(updated) => {
             setMemory(updated);
             onChanged();
           }}
-          onRegenerated={(updatedCard, updatedMemory, updatedContext) => {
-            if (updatedCard) setActive(updatedCard);
+          onRegenerated={(updatedCard, updatedMemory, updatedContext, updatedEmojis) => {
+            if (updatedCard) {
+              setActive(updatedCard);
+              setJustSent(false);
+            }
             setMemory(updatedMemory);
             setInstanceContext(updatedContext);
+            if (typeof updatedEmojis === "boolean") {
+              setDraftEmojisEnabled(updatedEmojis);
+            }
             onChanged();
           }}
           error={actionError}
           justSent={justSent}
           onClose={closeDrawer}
-          onApprove={(draftText) => doAction(active, "approve", draftText, { keepOpen: true })}
-          onSendFollowUp={(text) => sendFollowUp(active.conversationId, text)}
+          onApprove={(draftText, quoted) =>
+            doAction(active, "approve", draftText, { keepOpen: true, quoted })
+          }
+          onSendFollowUp={(text, quoted) => sendFollowUp(active.conversationId, text, quoted)}
           onDismiss={() => doAction(active, "dismiss")}
           onHandle={() => doAction(active, "handle")}
         />

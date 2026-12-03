@@ -7,7 +7,7 @@ import {
   type LlmProvider,
 } from "@/lib/llm";
 import { getModelCapabilities } from "@/lib/model-discovery";
-import { readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
+import { readDraftEmojisEnabled, readInstanceSettings, readRoleMaxTokens } from "@/lib/settings";
 
 /**
  * Domain-agnostic Stage 2 triage structured-output schema.
@@ -96,12 +96,26 @@ export function detailsToRecord(
   return out;
 }
 
+function readDraftEmojisEnabledSafe(): boolean {
+  try {
+    return readDraftEmojisEnabled();
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Domain-agnostic deterministic keyword heuristics over the six universal
  * categories, producing 2–3 labeled reply options (Direct / Warm / Defer;
  * Polite Decline + No Reply for spam). Flagged via `extracted_entities.mock: true`.
  */
-export function mockTriageResult(messageText: string): TriageResult {
+export function mockTriageResult(
+  messageText: string,
+  opts?: { includeEmojis?: boolean },
+): TriageResult {
+  const includeEmojis =
+    opts?.includeEmojis !== undefined ? opts.includeEmojis : readDraftEmojisEnabledSafe();
+  const warmEmoji = includeEmojis ? " 😊" : "";
   const text = messageText.toLowerCase();
   let category: TriageCategory = "question_inquiry";
   let urgency = 3;
@@ -121,7 +135,7 @@ export function mockTriageResult(messageText: string): TriageResult {
       ),
       labeledOption(
         "Warm",
-        "Hi! Great to hear from you — happy to coordinate the timing. Share a couple of slots that suit you and we'll lock it in!",
+        `Hi! Great to hear from you — happy to coordinate the timing. Share a couple of slots that suit you and we'll lock it in!${warmEmoji}`,
       ),
       labeledOption(
         "Defer",
@@ -140,7 +154,7 @@ export function mockTriageResult(messageText: string): TriageResult {
       ),
       labeledOption(
         "Warm",
-        "Hi! Appreciate you sharing those details — let me check what we can do on the pricing and follow up with you soon.",
+        `Hi! Appreciate you sharing those details — let me check what we can do on the pricing and follow up with you soon.${warmEmoji}`,
       ),
       labeledOption(
         "Defer",
@@ -159,7 +173,7 @@ export function mockTriageResult(messageText: string): TriageResult {
       ),
       labeledOption(
         "Warm",
-        "Hi! Of course — I'm pulling that together for you now and will send it over as soon as it's ready.",
+        `Hi! Of course — I'm pulling that together for you now and will send it over as soon as it's ready.${warmEmoji}`,
       ),
       labeledOption(
         "Defer",
@@ -193,7 +207,7 @@ export function mockTriageResult(messageText: string): TriageResult {
       ),
       labeledOption(
         "Warm",
-        "Hi! Apologies for the wait — thanks for following up. Let me check on the latest status and get right back to you!",
+        `Hi! Apologies for the wait — thanks for following up. Let me check on the latest status and get right back to you!${warmEmoji}`,
       ),
       labeledOption(
         "Defer",
@@ -212,7 +226,7 @@ export function mockTriageResult(messageText: string): TriageResult {
       ),
       labeledOption(
         "Warm",
-        "Hi! Great to hear from you — let me know how I can help and I'll get right on it!",
+        `Hi! Great to hear from you — let me know how I can help and I'll get right on it!${warmEmoji}`,
       ),
       labeledOption(
         "Defer",
@@ -248,6 +262,7 @@ const TRIAGE_SYSTEM_PROMPT =
   `the labels "Direct" (concise, answers directly), "Warm" (friendly, builds rapport), ` +
   `and "Defer" (buys time, promises a follow-up) where appropriate. For spam or noise ` +
   `use "Polite Decline" plus "No Reply (Dismiss)" with an empty text instead.\n` +
+  `- Follow any Draft emoji rule in the prompt strictly.\n` +
   `- Set draft_reply to the text of the primary recommended option. Keep drafts ` +
   `natural, helpful, and non-binding unless the operator instructions state otherwise.`;
 
@@ -262,6 +277,8 @@ export interface CallTriageOptions {
   instanceContext?: string;
   /** Optional per-chat custom instructions layered on top of instanceContext. */
   chatInstructions?: string;
+  /** Whether Stage 2 drafts should include emojis (default true for Warm). */
+  includeEmojis?: boolean;
   /** Optional Base64 image attachments (caller gates on model vision support). */
   images?: ImageAttachment[];
 }
@@ -285,6 +302,8 @@ export async function callTriageLLM(
   latestContent: string,
   opts?: CallTriageOptions,
 ): Promise<TriageResult> {
+  const includeEmojis =
+    opts?.includeEmojis !== undefined ? opts.includeEmojis : readDraftEmojisEnabledSafe();
   let target: { provider: LlmProvider; model: string };
   if (opts?.provider) {
     const explicitModel =
@@ -295,7 +314,7 @@ export async function callTriageLLM(
   } else {
     target = resolveLlmTarget("draft");
   }
-  if (target.provider === "mock") return mockTriageResult(latestContent);
+  if (target.provider === "mock") return mockTriageResult(latestContent, { includeEmojis });
 
   let supportsStructuredOutputs: boolean | undefined;
   try {
@@ -316,6 +335,11 @@ export async function callTriageLLM(
       `Custom instructions for THIS specific chat (override defaults if they conflict):\n${chatInstructions}`,
     );
   }
+  operatorParts.push(
+    includeEmojis
+      ? `Draft emoji rule: Include 1–2 natural, friendly WhatsApp emojis/emoticons in the "Warm" draft option (keep "Direct", "Defer", and "Polite Decline" clean without emojis unless custom instructions explicitly ask for them).`
+      : `Draft emoji rule: Do NOT include any emojis or emoticons in ANY draft reply option (plain text only).`,
+  );
   const operatorSection = operatorParts.length > 0 ? `${operatorParts.join("\n\n")}\n\n` : "";
   const memorySection = opts?.memoryContext?.trim()
     ? `\n\nPer-chat memory notes (Stage 1):\n${opts.memoryContext.trim()}\n`

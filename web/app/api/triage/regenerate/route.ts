@@ -13,6 +13,7 @@ const regenerateSchema = z.object({
   triageId: z.string().min(1).max(200).optional(),
   instanceContext: z.string().max(4000).optional(),
   chatInstructions: z.string().max(4000).optional(),
+  includeEmojis: z.boolean().optional(),
   stage2Only: z.boolean().optional(),
   mode: z.enum(["both", "stage1", "stage2"]).optional(),
 });
@@ -39,8 +40,15 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  const { conversationId, triageId, instanceContext, chatInstructions, stage2Only, mode } =
-    parsed.data;
+  const {
+    conversationId,
+    triageId,
+    instanceContext,
+    chatInstructions,
+    includeEmojis,
+    stage2Only,
+    mode,
+  } = parsed.data;
 
   if (process.env.TRIAGE_MOCK === "true") {
     const result = mockRegenerateConversation(
@@ -49,6 +57,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       chatInstructions,
       stage2Only,
       mode,
+      includeEmojis,
     );
     if (!result) {
       return NextResponse.json(
@@ -71,6 +80,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       triageId,
       instanceContext,
       chatInstructions,
+      includeEmojis,
       stage2Only,
       mode,
     });

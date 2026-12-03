@@ -51,6 +51,7 @@ interface InstanceSettingsShape {
   instance_context: string;
   triage_debounce_seconds: number;
   ai_history_limit: number;
+  draft_emojis_enabled: boolean;
   retention_days: number;
   images_enabled: boolean;
   voice_enabled: boolean;
@@ -329,7 +330,7 @@ function RoleSection({
   );
 }
 
-export default function SettingsPanel() {
+export default function SettingsPanel({ fontSize = 13 }: { fontSize?: number }) {
   const [data, setData] = useState<SettingsResponse | null>(null);
   const [form, setForm] = useState<InstanceSettingsShape | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -486,7 +487,10 @@ export default function SettingsPanel() {
 
   return (
     <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-      <div className="max-w-4xl mx-auto space-y-4">
+      <div
+        className="max-w-4xl mx-auto space-y-4"
+        style={fontSize !== 13 ? { zoom: fontSize / 13 } : undefined}
+      >
         {banner && (
           <div
             className={`rounded-xl border px-4 py-3 text-sm ${
@@ -800,6 +804,29 @@ export default function SettingsPanel() {
                 className="w-20 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
               />
             </div>
+          </div>
+
+          {/* Draft reply emojis / emoticons */}
+          <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h3 className="font-bold text-sm text-slate-900 mb-1">
+                Draft reply emojis / emoticons
+              </h3>
+              <p className="text-xs text-slate-500">
+                When enabled (default), Stage 2 includes 1–2 natural WhatsApp emojis in the{" "}
+                <strong>Warm</strong> draft option while keeping <strong>Direct</strong> and{" "}
+                <strong>Defer</strong> clean. Uncheck for plain text across all drafts.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none flex-shrink-0">
+              <input
+                type="checkbox"
+                checked={form.draft_emojis_enabled ?? true}
+                onChange={(e) => setForm({ ...form, draft_emojis_enabled: e.target.checked })}
+                className="w-4 h-4 accent-emerald-600 rounded"
+              />
+              <span>Include emojis (Warm)</span>
+            </label>
           </div>
         </section>
 

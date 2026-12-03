@@ -14,6 +14,11 @@ import SettingsPanel from "@/components/SettingsPanel";
 
 type Tab = "kanban" | "chats" | "contacts" | "settings";
 
+const DASHBOARD_FONT_SIZE_KEY = "whatsupai.dashboard.fontSize";
+const MIN_FONT_SIZE = 11;
+const MAX_FONT_SIZE = 20;
+const DEFAULT_FONT_SIZE = 13;
+
 export default function DashboardPage() {
   const [payload, setPayload] = useState<DashboardPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,6 +29,7 @@ export default function DashboardPage() {
   const [realtimeTick, setRealtimeTick] = useState(0);
   const [hasCustomColWidths, setHasCustomColWidths] = useState(false);
   const [resetColWidthsTick, setResetColWidthsTick] = useState(0);
+  const [fontSize, setFontSize] = useState<number>(DEFAULT_FONT_SIZE);
   const [instanceLabel, setInstanceLabel] = useState<string | null>(null);
   const [workerHealth, setWorkerHealth] = useState<{
     mock: boolean;
@@ -54,6 +60,30 @@ export default function DashboardPage() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    try {
+      const savedSize = Number.parseInt(
+        window.localStorage.getItem(DASHBOARD_FONT_SIZE_KEY) ?? "",
+        10,
+      );
+      if (Number.isInteger(savedSize) && savedSize >= MIN_FONT_SIZE && savedSize <= MAX_FONT_SIZE) {
+        setFontSize(savedSize);
+      }
+    } catch {
+      // Ignore storage errors in restricted contexts.
+    }
+  }, []);
+
+  const updateFontSize = useCallback((delta: number) => {
+    setFontSize((prev) => {
+      const next = Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, prev + delta));
+      try {
+        window.localStorage.setItem(DASHBOARD_FONT_SIZE_KEY, String(next));
+      } catch {}
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -249,17 +279,43 @@ export default function DashboardPage() {
             Settings
           </button>
         </div>
-        <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2">
+        <div className="hidden sm:flex items-center space-x-2 text-slate-500 py-2 flex-shrink-0">
           {tab === "kanban" && hasCustomColWidths && (
             <button
               type="button"
               onClick={() => setResetColWidthsTick((n) => n + 1)}
-              className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg px-2.5 py-1 transition"
+              className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg px-2.5 py-1 transition whitespace-nowrap flex-shrink-0"
             >
               Reset column widths
             </button>
           )}
-          <span>
+          <div
+            className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden text-xs flex-shrink-0"
+            title="Adjust dashboard text size"
+          >
+            <button
+              type="button"
+              onClick={() => updateFontSize(-1)}
+              disabled={fontSize <= MIN_FONT_SIZE}
+              aria-label="Decrease dashboard font size"
+              className="px-2 py-1 font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 transition"
+            >
+              −
+            </button>
+            <span className="px-2 py-1 font-mono text-[11px] text-slate-700 border-x border-slate-200 min-w-[42px] text-center">
+              {fontSize}px
+            </span>
+            <button
+              type="button"
+              onClick={() => updateFontSize(1)}
+              disabled={fontSize >= MAX_FONT_SIZE}
+              aria-label="Increase dashboard font size"
+              className="px-2 py-1 font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-40 transition"
+            >
+              +
+            </button>
+          </div>
+          <span className="whitespace-nowrap">
             Auto-refresh: <strong className="text-emerald-600">Active</strong>
             {lastUpdatedAt && (
               <span className="text-slate-400 ml-1.5">
@@ -300,7 +356,7 @@ export default function DashboardPage() {
       {/* CONTENT — Settings renders even when the board itself is unconfigured:
           it is where operators fix provider/model/retention configuration. */}
       {tab === "settings" ? (
-        <SettingsPanel />
+        <SettingsPanel fontSize={fontSize} />
       ) : error ? (
         <main className="flex-1 overflow-y-auto p-6">
           <div className="max-w-2xl mx-auto bg-white border border-amber-200 rounded-2xl p-6 shadow-sm">
@@ -324,15 +380,17 @@ export default function DashboardPage() {
           onChanged={refresh}
           resetWidthsTick={resetColWidthsTick}
           onCustomWidthsChange={setHasCustomColWidths}
+          fontSize={fontSize}
         />
       ) : tab === "chats" ? (
         <AllChats
           chats={payload.chats ?? []}
           realtimeTick={realtimeTick}
           onSent={refresh}
+          fontSize={fontSize}
         />
       ) : (
-        <ContactDirectory contacts={payload.contacts} />
+        <ContactDirectory contacts={payload.contacts} fontSize={fontSize} />
       )}
     </div>
   );

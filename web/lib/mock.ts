@@ -1,4 +1,14 @@
-import type { ChatMemorySummary, ChatSummary, DashboardCard, DashboardContact, DashboardPayload, DraftOption, ThreadMessage } from "@/lib/dashboard";
+import type {
+  ChatMemorySummary,
+  ChatSummary,
+  DashboardCard,
+  DashboardContact,
+  DashboardPayload,
+  DraftOption,
+  QuotedMessagePreview,
+  QuotedMessageRef,
+  ThreadMessage,
+} from "@/lib/dashboard";
 import { mockTriageResult, type TriageResult } from "@/lib/triage";
 import { mockMemoryUpdate } from "@/lib/memory";
 import { readInstanceSettings, writeInstanceSettings } from "@/lib/settings";
@@ -146,7 +156,7 @@ function makeTriage(): MockTriageRecord[] {
       "Hi, still waiting ur update ya",
       opts(
         ["Direct", "Hi Candy, thanks for checking in! Since handover is closer to Dec 14, let's re-confirm the final export quote nearer to the date — I'll keep you posted."],
-        ["Warm", "Hi Candy! Thanks for following up — I'm still planning for a Dec 14 handover, so let's touch base closer to then for the updated quote. Appreciate your patience!"],
+        ["Warm", "Hi Candy! Thanks for following up — I'm still planning for a Dec 14 handover, so let's touch base closer to then for the updated quote. Appreciate your patience! 😊"],
         ["Defer", "Hi Candy, thanks for the reminder! Let me check my schedule for the Dec 14 handover and get back to you with an update later today."],
       ),
       { offer: "$20k", handover_date: "14 Dec 2026", purpose: "export" },
@@ -165,7 +175,7 @@ function makeTriage(): MockTriageRecord[] {
       "Hello, is the batch still available? What's the unit pricing like for 50 units?",
       opts(
         ["Direct", "Hi Marcus, thanks for reaching out! Yes, stock is available — I'll send over the updated pricing breakdown shortly."],
-        ["Warm", "Hi Marcus! Great to hear from you — yes, we have stock ready for 50 units. Let me send over the pricing sheet and delivery lead time."],
+        ["Warm", "Hi Marcus! Great to hear from you — yes, we have stock ready for 50 units. Let me send over the pricing sheet and delivery lead time. 😊"],
         ["Defer", "Hi Marcus, thanks for checking! Our team is finalizing this week's pricing sheet — I'll send the updated quote by end of day."],
       ),
       { quantity: "50 units" },
@@ -201,7 +211,7 @@ function makeTriage(): MockTriageRecord[] {
       "Could you send me the signed agreement PDF? Also when is delivery scheduled?",
       opts(
         ["Direct", "Hi Raymond, I'll send the signed PDF over shortly — delivery is scheduled for end of next week."],
-        ["Warm", "Hi Raymond! Of course — sending the signed agreement PDF now. Delivery is lined up for end of next week, let me know if you need anything else!"],
+        ["Warm", "Hi Raymond! Of course — sending the signed agreement PDF now. Delivery is lined up for end of next week, let me know if you need anything else! 😊"],
         ["Defer", "Hi Raymond, sure thing — I'm double-checking the final countersigned copy with our team and will send it over today."],
       ),
     ),
@@ -240,16 +250,84 @@ function makeConversations(): MockConversation[] {
 function makeThreads(): Record<string, ThreadMessage[]> {
   return {
     "conv-candy": [
-      { direction: "inbound", content: "Hi, just checked — we'd like to offer around $20k for export, valid for one week.", created_at: iso(120) },
-      { direction: "outbound", content: "Thanks for the update. My handover date will only be closer to Dec 14, so we'll quote again nearer to date?", created_at: iso(90) },
-      { direction: "inbound", content: "yes", created_at: iso(85) },
-      { direction: "inbound", content: "Hello, are u still need quote regarding ur car?", created_at: iso(30) },
-      { direction: "inbound", content: "Hi, still waiting ur update ya", created_at: iso(8) },
+      {
+        id: "mock-candy-1",
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content: "Hi, just checked — we'd like to offer around $20k for export, valid for one week.",
+        created_at: iso(120),
+      },
+      {
+        id: "mock-candy-2",
+        fromMe: true,
+        quotable: true,
+        direction: "outbound",
+        content: "Thanks for the update. My handover date will only be closer to Dec 14, so we'll quote again nearer to date?",
+        created_at: iso(90),
+      },
+      {
+        id: "mock-candy-3",
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content: "yes",
+        created_at: iso(85),
+        quoted: {
+          id: "mock-candy-2",
+          fromMe: true,
+          senderName: "You",
+          text: "Thanks for the update. My handover date will only be closer to Dec 14, so we'll quote again nearer to date?",
+        },
+      },
+      {
+        id: "mock-candy-4",
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content: "Hello, are u still need quote regarding ur car?",
+        created_at: iso(30),
+      },
+      {
+        id: "mock-candy-5",
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content: "Hi, still waiting ur update ya",
+        created_at: iso(8),
+      },
     ],
     "conv-raymond": [
-      { direction: "inbound", content: "Could you send me the signed agreement PDF?", created_at: iso(60) },
-      { direction: "outbound", content: "Hi Raymond, sending the PDF over now — one moment please.", created_at: iso(55) },
-      { direction: "outbound", content: "Apologies for the delay — I'll confirm the delivery date with logistics and revert today.", created_at: iso(50) },
+      {
+        id: "mock-raymond-1",
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content: "Could you send me the signed agreement PDF?",
+        created_at: iso(60),
+      },
+      {
+        id: "mock-raymond-2",
+        fromMe: true,
+        quotable: true,
+        direction: "outbound",
+        content: "Hi Raymond, sending the PDF over now — one moment please.",
+        created_at: iso(55),
+        quoted: {
+          id: "mock-raymond-1",
+          fromMe: false,
+          senderName: "Raymond Tan",
+          text: "Could you send me the signed agreement PDF?",
+        },
+      },
+      {
+        id: "mock-raymond-3",
+        fromMe: true,
+        quotable: true,
+        direction: "outbound",
+        content: "Apologies for the delay — I'll confirm the delivery date with logistics and revert today.",
+        created_at: iso(50),
+      },
     ],
   };
 }
@@ -274,33 +352,33 @@ function makeMemories(): Record<string, ChatMemorySummary> {
   return {
     "conv-candy": memory(
       "conv-candy",
-      "First Motoring - Candy: offered ~$20k for car export; handover planned around 14 Dec 2026; following up for an update.",
+      "First Motoring - Candy offered ~$20k for car export with handover planned around 14 Dec 2026 and is following up for an update. Next action: confirm whether the $20k quote still holds or re-quote closer to Dec 14.",
       { name: "First Motoring - Candy", offer: "$20k", purpose: "export", handover_date: "14 Dec 2026" },
-      "confirm whether to re-quote closer to Dec 14",
+      "",
       "direct",
       8,
     ),
     "conv-marcus": memory(
       "conv-marcus",
-      "Marcus Chen: asking stock availability and pricing for 50 units (ORD-0812).",
+      "Marcus Chen is asking about stock availability and unit pricing for 50 units (ORD-0812). Next action: share current availability and unit pricing breakdown.",
       { name: "Marcus Chen", reference: "ORD-0812", quantity: "50 units" },
-      "-",
+      "",
       "curious",
       25,
     ),
     "conv-raymond": memory(
       "conv-raymond",
-      "Raymond Tan: waiting on signed agreement PDF and delivery date confirmation.",
+      "Raymond Tan is waiting on the signed agreement PDF and delivery date confirmation (DOC-1102). Next action: send the signed PDF and confirm the delivery date.",
       { name: "Raymond Tan", reference: "DOC-1102" },
-      "send signed PDF; confirm delivery date",
+      "",
       "practical",
       50,
     ),
     "conv-spam": memory(
       "conv-spam",
-      "Promo Blaster: unsolicited loan-promotion broadcast.",
+      "Promo Blaster sent an unsolicited loan-promotion broadcast. Next action: dismiss — no response needed.",
       { name: "Promo Blaster" },
-      "-",
+      "",
       "spammy",
       40,
     ),
@@ -427,7 +505,18 @@ export function mockThreadMessages(conversationId: string): ThreadMessage[] | nu
   if (!conv) return null;
   const triage = s.triage.find((r) => r.conversation_id === conversationId);
   if (!triage) return null;
-  return [{ direction: "inbound", content: triage.message, created_at: triage.created_at }];
+  const seeded: ThreadMessage[] = [
+    {
+      id: `mock-${conversationId}-1`,
+      fromMe: false,
+      quotable: true,
+      direction: "inbound",
+      content: triage.message,
+      created_at: triage.created_at,
+    },
+  ];
+  s.threads[conversationId] = seeded;
+  return seeded;
 }
 
 // ---- Per-chat mini-memory (RAM-only — mock mode never touches crm.db) ----
@@ -471,11 +560,13 @@ export function mockRegenerateConversation(
   chatInstructions?: string,
   stage2Only?: boolean,
   mode?: "both" | "stage1" | "stage2",
+  includeEmojis?: boolean,
 ): {
   card: DashboardCard | null;
   memory: ChatMemorySummary | null;
   instanceContext: string;
   chatInstructions: string;
+  draftEmojisEnabled: boolean;
 } | null {
   const s = mockState();
   const conv = s.conversations.find((c) => c.id === conversationId);
@@ -486,15 +577,21 @@ export function mockRegenerateConversation(
   if (instanceContext !== undefined) {
     writeInstanceSettings({ instance_context: instanceContext });
   }
+  if (includeEmojis !== undefined) {
+    writeInstanceSettings({ draft_emojis_enabled: includeEmojis });
+  }
+  const currentSettings = readInstanceSettings();
   const effectiveContext =
     instanceContext !== undefined
       ? instanceContext.trim()
-      : readInstanceSettings().instance_context.trim();
+      : currentSettings.instance_context.trim();
+  const effectiveIncludeEmojis =
+    includeEmojis !== undefined ? includeEmojis : currentSettings.draft_emojis_enabled;
 
   const thread = mockThreadMessages(conversationId) ?? [];
   const waMessages: WaMessage[] = thread.map((m, idx) => ({
     chat_jid: conversationId,
-    id: `mock-msg-${idx}`,
+    id: m.id ?? `mock-msg-${idx}`,
     from_me: m.direction === "outbound" ? 1 : 0,
     sender_jid: null,
     push_name: m.direction === "inbound" ? conv.contact.display_name : null,
@@ -502,6 +599,14 @@ export function mockRegenerateConversation(
     status: 0,
     timestamp: Math.floor(new Date(m.created_at).getTime() / 1000),
     raw: null,
+    quoted: m.quoted
+      ? {
+          id: m.quoted.id,
+          fromMe: m.quoted.fromMe,
+          sender: m.quoted.senderName ?? null,
+          text: m.quoted.text,
+        }
+      : null,
   }));
 
   const existingMem = s.memories[conversationId] ?? null;
@@ -574,12 +679,13 @@ export function mockRegenerateConversation(
       memory: updatedMem,
       instanceContext: effectiveContext,
       chatInstructions: effectiveChatInstructions,
+      draftEmojisEnabled: effectiveIncludeEmojis,
     };
   }
 
   const latestInbound = [...thread].reverse().find((m) => m.direction === "inbound");
   const latestText = latestInbound?.content ?? thread[thread.length - 1]?.content ?? "";
-  const triage = mockTriageResult(latestText);
+  const triage = mockTriageResult(latestText, { includeEmojis: effectiveIncludeEmojis });
 
   if (!record) {
     s.seq += 1;
@@ -621,6 +727,36 @@ export function mockRegenerateConversation(
     memory: updatedMem,
     instanceContext: effectiveContext,
     chatInstructions: effectiveChatInstructions,
+    draftEmojisEnabled: effectiveIncludeEmojis,
+  };
+}
+
+function resolveMockQuoted(
+  thread: ThreadMessage[],
+  contactName: string | null,
+  quoted?: QuotedMessageRef,
+): { ok: true; preview: QuotedMessagePreview | null } | { ok: false; status: 400 | 404; message: string } {
+  if (!quoted) return { ok: true, preview: null };
+  const target = thread.find(
+    (m) =>
+      m.id === quoted.id &&
+      (quoted.fromMe === undefined || Boolean(m.fromMe ?? m.direction === "outbound") === quoted.fromMe),
+  );
+  if (!target) {
+    return { ok: false, status: 404, message: "quoted message not found" };
+  }
+  if (target.quotable === false) {
+    return { ok: false, status: 400, message: "message type cannot be quoted" };
+  }
+  const fromMe = Boolean(target.fromMe ?? target.direction === "outbound");
+  return {
+    ok: true,
+    preview: {
+      id: target.id ?? quoted.id,
+      fromMe,
+      senderName: fromMe ? "You" : (target.senderName ?? contactName ?? null),
+      text: target.content,
+    },
   };
 }
 
@@ -628,7 +764,8 @@ export function mockTriageAction(
   action: "approve" | "dismiss",
   triageId: string,
   draftText?: string,
-): { ok: true } | { ok: false; status: 404 | 400 | 500; message: string } {
+  quoted?: QuotedMessageRef,
+): { ok: true; sentMessage?: ThreadMessage } | { ok: false; status: 404 | 400 | 500; message: string } {
   const s = mockState();
   const record = s.triage.find((r) => r.id === triageId);
   if (!record) return { ok: false, status: 404, message: "Triage record not found" };
@@ -641,25 +778,39 @@ export function mockTriageAction(
     notifyListeners();
     return { ok: true };
   }
+  const existingThread = s.threads[record.conversation_id] ?? mockThreadMessages(record.conversation_id) ?? [];
+  const quotedRes = resolveMockQuoted(existingThread, conversation.contact.display_name, quoted);
+  if (!quotedRes.ok) return quotedRes;
+
   const nowIso = new Date().toISOString();
   const sentText = (draftText ?? record.draft_reply ?? "").trim();
+  let sentMessage: ThreadMessage | undefined;
   if (sentText) {
-    const existingThread = s.threads[record.conversation_id] ?? mockThreadMessages(record.conversation_id) ?? [];
-    s.threads[record.conversation_id] = [
-      ...existingThread,
-      { direction: "outbound", content: sentText, created_at: nowIso },
-    ];
+    s.seq += 1;
+    sentMessage = {
+      id: `mock-out-${s.seq}`,
+      fromMe: true,
+      quotable: true,
+      direction: "outbound",
+      content: sentText,
+      created_at: nowIso,
+      senderName: null,
+      media: null,
+      quoted: quotedRes.preview,
+    };
+    s.threads[record.conversation_id] = [...existingThread, sentMessage];
   }
   record.status = "approved";
   conversation.status = "waiting_on_client";
   conversation.last_message_at = nowIso;
   notifyListeners();
-  return { ok: true };
+  return { ok: true, ...(sentMessage ? { sentMessage } : {}) };
 }
 
 export function mockSendChatMessage(
   conversationId: string,
   text: string,
+  quoted?: QuotedMessageRef,
 ): { ok: true; message: ThreadMessage } | { ok: false; status: 400 | 404; message: string } {
   const trimmed = text.trim();
   if (!trimmed) return { ok: false, status: 400, message: "Message text is required" };
@@ -667,14 +818,22 @@ export function mockSendChatMessage(
   const conv = s.conversations.find((c) => c.id === conversationId);
   if (!conv) return { ok: false, status: 404, message: "Conversation not found" };
 
-  const nowIso = new Date().toISOString();
   const existingThread = s.threads[conversationId] ?? mockThreadMessages(conversationId) ?? [];
+  const quotedRes = resolveMockQuoted(existingThread, conv.contact.display_name, quoted);
+  if (!quotedRes.ok) return quotedRes;
+
+  const nowIso = new Date().toISOString();
+  s.seq += 1;
   const msg: ThreadMessage = {
+    id: `mock-out-${s.seq}`,
+    fromMe: true,
+    quotable: true,
     direction: "outbound",
     content: trimmed,
     created_at: nowIso,
     senderName: null,
     media: null,
+    quoted: quotedRes.preview,
   };
   s.threads[conversationId] = [...existingThread, msg];
   conv.last_message_at = nowIso;
@@ -737,13 +896,29 @@ export function addMockTriagedMessage(
       },
     };
     s.conversations.push(conversation);
-    s.threads[conversationId] = [{ direction: "inbound", content, created_at: nowIso }];
+    s.threads[conversationId] = [
+      {
+        id: messageId,
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content,
+        created_at: nowIso,
+      },
+    ];
   } else {
     conversation.status = "action_needed";
     conversation.last_message_at = nowIso;
     s.threads[conversationId] = [
       ...(s.threads[conversationId] ?? []),
-      { direction: "inbound", content, created_at: nowIso },
+      {
+        id: messageId,
+        fromMe: false,
+        quotable: true,
+        direction: "inbound",
+        content,
+        created_at: nowIso,
+      },
     ];
   }
 

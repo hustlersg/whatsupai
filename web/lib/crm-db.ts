@@ -812,12 +812,31 @@ export interface InsertOutboxInput {
 /** Queue the reply BEFORE sending (outbox-first rule). Returns the row id. */
 export function insertOutbox(input: InsertOutboxInput): string {
   const id = randomUUID();
-  crmDb()
-    .prepare(
-      `insert into outbox (id, conversation_id, to_phone, message_text, status, created_at)
-       values (?, ?, ?, ?, 'pending', ?)`,
-    )
-    .run(id, input.conversation_id, input.to_phone, input.message_text, new Date().toISOString());
+  const now = new Date().toISOString();
+  const database = crmDb();
+  const tx = database.transaction(() => {
+    // Ensure FK parent rows exist for group/broadcast/unswept All Chats sends
+    // without clobbering existing contact names or conversation statuses.
+    database
+      .prepare(
+        `insert or ignore into contacts (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+         values (?, null, ?, 'unknown', null, '{}', ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now);
+    database
+      .prepare(
+        `insert or ignore into conversations (id, contact_id, status, last_message_at, created_at)
+         values (?, ?, 'unprocessed', ?, ?)`,
+      )
+      .run(input.conversation_id, input.conversation_id, now, now);
+    database
+      .prepare(
+        `insert into outbox (id, conversation_id, to_phone, message_text, status, created_at)
+         values (?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, input.conversation_id, input.to_phone, input.message_text, now);
+  });
+  tx();
   return id;
 }
 

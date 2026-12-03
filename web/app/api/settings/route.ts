@@ -57,6 +57,7 @@ const settingsPatchSchema = z
     instance_context: z.string().max(4000),
     triage_debounce_seconds: z.number().int().min(0).max(MAX_DEBOUNCE_SECONDS),
     ai_history_limit: z.number().int().min(MIN_AI_HISTORY_LIMIT).max(MAX_AI_HISTORY_LIMIT),
+    draft_emojis_enabled: z.boolean(),
     retention_days: z.number().int().min(0).max(3650),
     images_enabled: z.boolean(),
     voice_enabled: z.boolean(),

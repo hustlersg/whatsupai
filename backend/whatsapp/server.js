@@ -47,7 +47,13 @@ export function startServer({ port, store, events, sendText, getStatus }) {
     }
 
     try {
-      if (pathname === '/api/status') return json(res, 200, getStatus())
+      if (pathname === '/api/status') {
+        const status = getStatus()
+        return json(res, 200, {
+          ...status,
+          capabilities: { ...(status?.capabilities || {}), quoteReply: true },
+        })
+      }
       if (pathname === '/api/chats') return json(res, 200, store.listChats())
 
       if (pathname === '/api/maintenance/prune') {
@@ -111,11 +117,50 @@ export function startServer({ port, store, events, sendText, getStatus }) {
         if (req.method === 'POST') {
           let body = ''
           for await (const chunk of req) body += chunk
-          const { text } = JSON.parse(body || '{}')
-          if (!text) return json(res, 400, { error: 'text required' })
+          let parsed
           try {
-            const result = await sendText(jid, text)
-            return json(res, 200, { ok: true, id: result?.key?.id })
+            parsed = JSON.parse(body || '{}')
+          } catch {
+            return json(res, 400, { error: 'invalid JSON body' })
+          }
+          const { text, quoted } = parsed ?? {}
+          if (typeof text !== 'string' || !text.trim()) {
+            return json(res, 400, { error: 'text required' })
+          }
+          let sendOpts
+          if (quoted !== undefined && quoted !== null) {
+            if (jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) {
+              return json(res, 400, { error: 'quote-reply is not supported for newsletters or broadcasts' })
+            }
+            if (
+              typeof quoted !== 'object' ||
+              Array.isArray(quoted) ||
+              typeof quoted.id !== 'string' ||
+              !quoted.id.trim() ||
+              quoted.id.trim().length > 200 ||
+              (quoted.fromMe !== undefined && typeof quoted.fromMe !== 'boolean')
+            ) {
+              return json(res, 400, { error: 'invalid quoted reference' })
+            }
+            const lookup = store.getQuotedMessage(jid, quoted.id.trim(), quoted.fromMe)
+            if (lookup.error === 'not_found') {
+              return json(res, 404, { error: 'quoted message not found' })
+            }
+            if (lookup.error === 'ambiguous') {
+              return json(res, 400, { error: 'ambiguous quoted message id — specify fromMe' })
+            }
+            if (lookup.error === 'not_quotable') {
+              return json(res, 400, { error: 'message type cannot be quoted' })
+            }
+            sendOpts = { quoted: lookup.waMessage }
+          }
+          try {
+            const result = sendOpts ? await sendText(jid, text, sendOpts) : await sendText(jid, text)
+            const saved =
+              result?.savedMessage ??
+              (result?.key?.id ? store.getMessage(jid, result.key.id, 1) : null) ??
+              null
+            return json(res, 200, { ok: true, id: result?.key?.id, message: saved })
           } catch (err) {
             return json(res, 503, { error: `send failed (device not linked?): ${err.message}` })
           }

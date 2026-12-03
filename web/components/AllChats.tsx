@@ -2,6 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatSummary, ThreadMessage } from "@/lib/dashboard";
+import {
+  canJumpToQuotedInThread,
+  mergeThreadMessage,
+  msgDomKey,
+  QuotedPreviewBubble,
+  QuotingBanner,
+  scrollToQuotedMessage,
+  type QuotedTarget,
+} from "@/components/QuotedMessageBlocks";
 
 /**
  * Live two-pane WhatsApp Web-style chat viewer & manual composer for every
@@ -14,6 +23,7 @@ interface Props {
   chats: ChatSummary[];
   realtimeTick?: number;
   onSent?: () => void;
+  fontSize?: number;
 }
 
 function timeAgo(iso: string | null): string {
@@ -32,14 +42,24 @@ const KIND_LABELS: Record<ChatSummary["kind"], string | null> = {
   other: "Other",
 };
 
-export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
+export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 13 }: Props) {
+  const subSize = Math.max(10, fontSize - 1);
+  const metaSize = Math.max(10, fontSize - 2);
   const [query, setQuery] = useState("");
   const [selectedJid, setSelectedJid] = useState<string | null>(null);
   const selectedJidRef = useRef<string | null>(null);
+  const chatGenRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const draftsByJidRef = useRef<Record<string, string>>({});
+  const quotesByJidRef = useRef<Record<string, QuotedTarget | null>>({});
+  const sendingByJidRef = useRef<Record<string, boolean>>({});
+  const confirmedSentByJidRef = useRef<Record<string, ThreadMessage[]>>({});
   const [thread, setThread] = useState<ThreadMessage[]>([]);
   const [threadLoading, setThreadLoading] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
   const [composerText, setComposerText] = useState("");
+  const [quotedTarget, setQuotedTarget] = useState<QuotedTarget | null>(null);
+  const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -56,45 +76,123 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
 
   const selectedChat = chats.find((c) => c.jid === selectedJid) ?? null;
 
-  const loadThread = useCallback(async (jid: string, silent: boolean) => {
-    if (!silent) {
-      setThreadLoading(true);
-      setThreadError(null);
-    }
-    try {
-      const res = await fetch(`/api/dashboard/thread?conversation_id=${encodeURIComponent(jid)}`, {
-        cache: "no-store",
-      });
-      if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
-      const body = (await res.json()) as { messages: ThreadMessage[] };
-      if (selectedJidRef.current !== jid) return;
-      const box = scrollRef.current;
-      const nearBottom =
-        !box || box.scrollHeight - box.scrollTop - box.clientHeight < 120;
-      if (!silent || nearBottom) {
-        shouldScrollBottomRef.current = true;
-      }
-      setThread(body.messages);
-      setThreadError(null);
-    } catch (e) {
-      if (!silent && selectedJidRef.current === jid) {
-        setThreadError(e instanceof Error ? e.message : "Thread load failed");
-      }
-    } finally {
-      if (!silent && selectedJidRef.current === jid) {
-        setThreadLoading(false);
+  const mergeConfirmedSent = useCallback((jid: string, serverMessages: ThreadMessage[]) => {
+    const confirmed = confirmedSentByJidRef.current[jid];
+    if (!confirmed || confirmed.length === 0) return serverMessages;
+    let merged = serverMessages;
+    const remaining: ThreadMessage[] = [];
+    for (const sent of confirmed) {
+      const alreadyInServer = sent.id
+        ? serverMessages.some(
+            (m) =>
+              m.id === sent.id &&
+              Boolean(m.fromMe ?? m.direction === "outbound") ===
+                Boolean(sent.fromMe ?? sent.direction === "outbound"),
+          )
+        : serverMessages.some(
+            (m) =>
+              m.direction === "outbound" &&
+              m.content === sent.content &&
+              Math.abs(Date.parse(m.created_at) - Date.parse(sent.created_at)) < 15_000,
+          );
+      if (!alreadyInServer) {
+        merged = mergeThreadMessage(merged, sent);
+        remaining.push(sent);
       }
     }
+    if (remaining.length === 0) {
+      delete confirmedSentByJidRef.current[jid];
+    } else {
+      confirmedSentByJidRef.current[jid] = remaining;
+    }
+    return merged;
   }, []);
 
+  const loadThread = useCallback(
+    async (jid: string, silent: boolean) => {
+      const loadGen = chatGenRef.current;
+      const mySeq = ++loadSeqRef.current;
+      if (!silent) {
+        setThreadLoading(true);
+        setThreadError(null);
+      }
+      try {
+        const res = await fetch(`/api/dashboard/thread?conversation_id=${encodeURIComponent(jid)}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
+        const body = (await res.json()) as { messages: ThreadMessage[] };
+        if (
+          selectedJidRef.current !== jid ||
+          chatGenRef.current !== loadGen ||
+          loadSeqRef.current !== mySeq
+        ) {
+          return;
+        }
+        const box = scrollRef.current;
+        const nearBottom =
+          !box || box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+        if (!silent || nearBottom) {
+          shouldScrollBottomRef.current = true;
+        }
+        setThread(mergeConfirmedSent(jid, body.messages));
+        setThreadError(null);
+      } catch (e) {
+        if (
+          !silent &&
+          selectedJidRef.current === jid &&
+          chatGenRef.current === loadGen &&
+          loadSeqRef.current === mySeq
+        ) {
+          setThreadError(e instanceof Error ? e.message : "Thread load failed");
+        }
+      } finally {
+        if (!silent && selectedJidRef.current === jid && chatGenRef.current === loadGen) {
+          setThreadLoading(false);
+        }
+      }
+    },
+    [mergeConfirmedSent],
+  );
+
   const selectChat = (jid: string) => {
+    chatGenRef.current += 1;
+    loadSeqRef.current += 1;
     selectedJidRef.current = jid;
     setSelectedJid(jid);
     setThread([]);
     setThreadError(null);
     setSendError(null);
+    setSending(Boolean(sendingByJidRef.current[jid]));
+    setComposerText(draftsByJidRef.current[jid] ?? "");
+    setQuotedTarget(quotesByJidRef.current[jid] ?? null);
+    setHighlightedMsgKey(null);
     shouldScrollBottomRef.current = true;
     void loadThread(jid, false);
+  };
+
+  const contactLabel = selectedChat?.name ?? selectedChat?.phone ?? selectedJid ?? "Contact";
+
+  const updateQuotedTarget = (next: QuotedTarget | null) => {
+    setQuotedTarget(next);
+    if (selectedJidRef.current) {
+      quotesByJidRef.current[selectedJidRef.current] = next;
+    }
+  };
+
+  const toggleQuoteTarget = (m: ThreadMessage) => {
+    if (!m.id || m.quotable === false) return;
+    const fromMe = Boolean(m.fromMe ?? m.direction === "outbound");
+    const next =
+      quotedTarget && quotedTarget.id === m.id && quotedTarget.fromMe === fromMe
+        ? null
+        : {
+            id: m.id,
+            fromMe,
+            senderName: fromMe ? "You" : (m.senderName || contactLabel),
+            text: m.content,
+          };
+    updateQuotedTarget(next);
   };
 
   useEffect(() => {
@@ -120,15 +218,24 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
 
   const sendMessage = async () => {
     const jid = selectedJidRef.current;
+    const sendGen = chatGenRef.current;
     const trimmed = composerText.trim();
-    if (!jid || !trimmed || sending) return;
+    if (!jid || !trimmed || sendingByJidRef.current[jid]) return;
+    sendingByJidRef.current[jid] = true;
     setSending(true);
     setSendError(null);
+    const quotedRef = quotedTarget
+      ? { id: quotedTarget.id, fromMe: quotedTarget.fromMe }
+      : undefined;
     try {
       const res = await fetch("/api/chats/send", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId: jid, text: trimmed }),
+        body: JSON.stringify({
+          conversationId: jid,
+          text: trimmed,
+          ...(quotedRef ? { quoted: quotedRef } : {}),
+        }),
       });
       const body = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -143,20 +250,38 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
         body.message && typeof body.message === "object"
           ? body.message
           : {
+              fromMe: true,
+              quotable: true,
               direction: "outbound",
               content: trimmed,
               created_at: new Date().toISOString(),
               senderName: null,
               media: null,
+              quoted: null,
             };
-      shouldScrollBottomRef.current = true;
-      setThread((prev) => [...prev, appended]);
-      setComposerText("");
+      loadSeqRef.current += 1;
+      confirmedSentByJidRef.current[jid] = mergeThreadMessage(
+        confirmedSentByJidRef.current[jid] ?? [],
+        appended,
+      );
+      draftsByJidRef.current[jid] = "";
+      quotesByJidRef.current[jid] = null;
+      if (selectedJidRef.current === jid && chatGenRef.current === sendGen) {
+        shouldScrollBottomRef.current = true;
+        setThread((prev) => mergeThreadMessage(prev, appended));
+        setComposerText("");
+        setQuotedTarget(null);
+      }
       onSent?.();
     } catch (e) {
-      setSendError(e instanceof Error ? e.message : "Send failed");
+      if (selectedJidRef.current === jid && chatGenRef.current === sendGen) {
+        setSendError(e instanceof Error ? e.message : "Send failed");
+      }
     } finally {
-      setSending(false);
+      delete sendingByJidRef.current[jid];
+      if (selectedJidRef.current === jid) {
+        setSending(false);
+      }
     }
   };
 
@@ -204,23 +329,40 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-semibold text-xs text-slate-900 truncate">
+                          <span
+                            style={{ fontSize: `${fontSize}px` }}
+                            className="font-semibold text-slate-900 truncate"
+                          >
                             {chat.name ?? chat.jid}
                           </span>
                           {kindLabel && (
-                            <span className="text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full flex-shrink-0">
+                            <span
+                              style={{ fontSize: `${metaSize}px` }}
+                              className="font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full flex-shrink-0"
+                            >
                               {kindLabel}
                             </span>
                           )}
                         </div>
-                        <span className="text-[10px] text-slate-400 flex-shrink-0">
+                        <span
+                          style={{ fontSize: `${metaSize}px` }}
+                          className="text-slate-400 flex-shrink-0"
+                        >
                           {timeAgo(chat.lastMessageAt)}
                         </span>
                       </div>
                       {chat.phone && (
-                        <p className="text-[10px] text-slate-400 font-mono truncate">{chat.phone}</p>
+                        <p
+                          style={{ fontSize: `${metaSize}px` }}
+                          className="text-slate-400 font-mono truncate"
+                        >
+                          {chat.phone}
+                        </p>
                       )}
-                      <p className="text-xs text-slate-500 truncate mt-0.5">
+                      <p
+                        style={{ fontSize: `${subSize}px` }}
+                        className="text-slate-500 truncate mt-0.5"
+                      >
                         {chat.lastMessageText ?? (
                           <span className="italic text-slate-400">no messages recorded</span>
                         )}
@@ -257,8 +399,11 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
                   <button
                     type="button"
                     onClick={() => {
+                      chatGenRef.current += 1;
                       selectedJidRef.current = null;
                       setSelectedJid(null);
+                      setSending(false);
+                      setQuotedTarget(null);
                     }}
                     className="md:hidden px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700"
                   >
@@ -312,73 +457,149 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
                 {!threadLoading && !threadError && thread.length === 0 && (
                   <p className="text-xs text-slate-500 italic">No messages recorded.</p>
                 )}
-                {thread.map((m, i) => (
-                  <div
-                    key={i}
-                    className={`max-w-[80%] p-2.5 rounded-xl text-xs leading-relaxed border shadow-xs ${
-                      m.direction === "inbound"
-                        ? "bg-white border-emerald-100 text-slate-800"
-                        : "bg-emerald-600 border-emerald-600 text-white ml-auto"
-                    }`}
-                  >
-                    {m.direction === "inbound" &&
-                      selectedChat?.kind === "group" &&
-                      m.senderName && (
-                        <p className="text-[10px] font-bold text-emerald-700 mb-0.5">
-                          {m.senderName}
-                        </p>
-                      )}
-                    {m.media?.kind === "image" && m.media.previewUrl && (
-                      <a
-                        href={m.media.previewUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="block mb-1.5"
-                      >
-                        <img
-                          src={m.media.previewUrl}
-                          alt="WhatsApp image attachment"
-                          className="max-h-56 w-auto rounded-md border border-slate-200/70 object-contain bg-slate-50"
-                        />
-                      </a>
-                    )}
-                    {m.media?.kind === "image" && !m.media.previewUrl && (
-                      <p
-                        className={`text-[10px] italic mb-1 ${
-                          m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
-                        }`}
-                      >
-                        {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
-                      </p>
-                    )}
-                    {m.media?.kind === "audio" && m.media.previewUrl && (
-                      <audio
-                        controls
-                        preload="none"
-                        src={m.media.previewUrl}
-                        className="w-full max-w-[260px] mb-1.5"
-                      />
-                    )}
-                    {m.media?.kind === "audio" && !m.media.previewUrl && (
-                      <p
-                        className={`text-[10px] italic mb-1 ${
-                          m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
-                        }`}
-                      >
-                        {m.media.available ? "[voice preview disabled]" : "[voice note expired by retention]"}
-                      </p>
-                    )}
-                    <p className="whitespace-pre-wrap">{m.content}</p>
-                    <p
-                      className={`text-[10px] mt-1 ${
-                        m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
+                {thread.map((m, i) => {
+                  const isOutbound = m.direction === "outbound";
+                  const msgFromMe = Boolean(m.fromMe ?? isOutbound);
+                  const chatSupportsQuote = Boolean(
+                    selectedChat
+                      ? selectedChat.kind !== "broadcast"
+                      : selectedJid &&
+                          !selectedJid.endsWith("@newsletter") &&
+                          !selectedJid.endsWith("@broadcast"),
+                  );
+                  const canQuote = chatSupportsQuote && Boolean(m.id && m.quotable !== false);
+                  const isSelectedQuote = Boolean(
+                    quotedTarget && m.id && quotedTarget.id === m.id && quotedTarget.fromMe === msgFromMe,
+                  );
+                  const isHighlighted = Boolean(
+                    highlightedMsgKey && m.id && highlightedMsgKey === msgDomKey(m.id, msgFromMe),
+                  );
+                  const canJumpToQuoted = canJumpToQuotedInThread(thread, m.quoted);
+                  return (
+                    <div
+                      key={m.id ? `${m.id}-${msgFromMe ? "1" : "0"}` : i}
+                      data-msg-id={m.id ?? undefined}
+                      data-msg-from-me={msgFromMe ? "1" : "0"}
+                      style={{ fontSize: `${fontSize}px` }}
+                      className={`max-w-[80%] p-2.5 rounded-xl leading-relaxed border shadow-xs transition ${
+                        !isOutbound
+                          ? "bg-white border-emerald-100 text-slate-800"
+                          : "bg-emerald-600 border-emerald-600 text-white ml-auto"
+                      } ${
+                        isSelectedQuote
+                          ? "ring-2 ring-emerald-500 ring-offset-1"
+                          : isHighlighted
+                            ? "ring-2 ring-amber-400 ring-offset-1"
+                            : ""
                       }`}
                     >
-                      {m.direction === "inbound" ? "In" : "Out"} •{" "}
-                      {new Date(m.created_at).toLocaleString()}
-                    </p>
-                  </div>
-                ))}
+                      {m.quoted && (
+                        <QuotedPreviewBubble
+                          quoted={m.quoted}
+                          isOutboundBubble={isOutbound}
+                          contactName={contactLabel}
+                          metaSize={metaSize}
+                          subSize={subSize}
+                          canJump={canJumpToQuoted}
+                          onJump={() =>
+                            scrollToQuotedMessage(
+                              scrollRef.current,
+                              m.quoted!.id,
+                              m.quoted!.fromMe,
+                              setHighlightedMsgKey,
+                            )
+                          }
+                        />
+                      )}
+                      {!isOutbound &&
+                        selectedChat?.kind === "group" &&
+                        m.senderName && (
+                          <p
+                            style={{ fontSize: `${metaSize}px` }}
+                            className="font-bold text-emerald-700 mb-0.5"
+                          >
+                            {m.senderName}
+                          </p>
+                        )}
+                      {m.media?.kind === "image" && m.media.previewUrl && (
+                        <a
+                          href={m.media.previewUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="block mb-1.5"
+                        >
+                          <img
+                            src={m.media.previewUrl}
+                            alt="WhatsApp image attachment"
+                            className="max-h-56 w-auto rounded-md border border-slate-200/70 object-contain bg-slate-50"
+                          />
+                        </a>
+                      )}
+                      {m.media?.kind === "image" && !m.media.previewUrl && (
+                        <p
+                          style={{ fontSize: `${metaSize}px` }}
+                          className={`italic mb-1 ${
+                            !isOutbound ? "text-slate-400" : "text-emerald-100"
+                          }`}
+                        >
+                          {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
+                        </p>
+                      )}
+                      {m.media?.kind === "audio" && m.media.previewUrl && (
+                        <audio
+                          controls
+                          preload="none"
+                          src={m.media.previewUrl}
+                          className="w-full max-w-[260px] mb-1.5"
+                        />
+                      )}
+                      {m.media?.kind === "audio" && !m.media.previewUrl && (
+                        <p
+                          style={{ fontSize: `${metaSize}px` }}
+                          className={`italic mb-1 ${
+                            !isOutbound ? "text-slate-400" : "text-emerald-100"
+                          }`}
+                        >
+                          {m.media.available ? "[voice preview disabled]" : "[voice note expired by retention]"}
+                        </p>
+                      )}
+                      <p className="whitespace-pre-wrap">{m.content}</p>
+                      <div className="mt-1 flex items-center justify-between gap-3">
+                        <p
+                          style={{ fontSize: `${metaSize}px` }}
+                          className={!isOutbound ? "text-slate-400" : "text-emerald-100"}
+                        >
+                          {!isOutbound ? "In" : "Out"} •{" "}
+                          {new Date(m.created_at).toLocaleString()}
+                        </p>
+                        {canQuote && (
+                          <button
+                            type="button"
+                            onClick={() => toggleQuoteTarget(m)}
+                            aria-pressed={isSelectedQuote}
+                            title={
+                              isSelectedQuote
+                                ? "Cancel quoting this message"
+                                : "Quote this message in your WhatsApp reply"
+                            }
+                            style={{ fontSize: `${metaSize}px` }}
+                            className={`px-1.5 py-0.5 rounded font-semibold transition flex-shrink-0 ${
+                              isSelectedQuote
+                                ? isOutbound
+                                  ? "bg-white text-emerald-700"
+                                  : "bg-emerald-600 text-white"
+                                : isOutbound
+                                  ? "text-emerald-100 hover:bg-emerald-700/70 hover:text-white"
+                                  : "text-slate-400 hover:bg-emerald-50 hover:text-emerald-700"
+                            }`}
+                          >
+                            {isSelectedQuote ? "✓ Quoting" : "↩ Quote"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               {/* Manual Composer */}
@@ -388,19 +609,32 @@ export default function AllChats({ chats, realtimeTick = 0, onSent }: Props) {
                     {sendError}
                   </div>
                 )}
+                <QuotingBanner
+                  target={quotedTarget}
+                  onClear={() => updateQuotedTarget(null)}
+                  metaSize={metaSize}
+                  subSize={subSize}
+                />
                 <div className="flex items-end gap-2">
                   <textarea
                     rows={2}
                     value={composerText}
-                    onChange={(e) => setComposerText(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setComposerText(val);
+                      if (selectedJidRef.current) {
+                        draftsByJidRef.current[selectedJidRef.current] = val;
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
                         void sendMessage();
                       }
                     }}
+                    style={{ fontSize: `${fontSize}px` }}
                     placeholder="Type a WhatsApp message… (Enter to send, Shift+Enter for newline)"
-                    className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 resize-none"
+                    className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 resize-none"
                   />
                   <button
                     type="button"

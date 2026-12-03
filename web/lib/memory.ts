@@ -30,7 +30,6 @@ export const MemoryFactSchema = z.object({
 export const ChatMemoryUpdateSchema = z.object({
   summary: z.string(),
   facts: z.array(MemoryFactSchema),
-  open_commitments: z.string(),
   tone: z.string(),
 });
 
@@ -41,16 +40,16 @@ const MEMORY_SYSTEM_PROMPT =
   `You are given the chat's CURRENT memory (if any), optional operator ` +
   `instructions/context for this WhatsApp number, and the conversation messages.\n\n` +
   `Return ONE JSON object with:\n` +
-  `- summary: 1-2 concise sentences describing who this contact is, what the ` +
-  `conversation is about, and where things currently stand (merge prior context ` +
-  `with the new messages).\n` +
+  `- summary: 2-3 concise sentences forming an "Overall Summary / Open Actions" ` +
+  `brief covering: (1) who this contact is and what the conversation is about, ` +
+  `(2) where things currently stand including any open commitments or items either ` +
+  `side still owes or promised, and (3) the recommended next action (merge prior ` +
+  `context with the new messages).\n` +
   `- facts: an array of {key, value} pairs — concrete specifics mentioned in the ` +
   `chat (names, dates, deadlines, amounts/prices, items/topics, reference numbers, ` +
   `locations, preferences, or anything requested in the operator instructions). ` +
   `Keep at most 10 pairs; reuse existing keys when a value changes. Omit empty or ` +
   `irrelevant facts.\n` +
-  `- open_commitments: short free-text list of things either side still owes or ` +
-  `promised (e.g. "send updated quote by Friday", "confirm handover date"). "-" when none.\n` +
   `- tone: one short label for the contact's tone (direct/warm/formal/casual/` +
   `urgent/spammy). "-" when unclear.\n\n` +
   `Never invent facts that are not supported by the messages.`;
@@ -65,7 +64,7 @@ export function formatMemoryForPrompt(memory: ChatMemoryRow | null): string {
   if (!memory) return "";
   const lines: string[] = [];
   const summary = memory.summary.trim();
-  if (summary) lines.push(`Summary: ${summary}`);
+  if (summary) lines.push(`Overall Summary / Open Actions: ${summary}`);
   const factEntries = Object.entries(memory.facts ?? {}).filter(
     ([key, value]) => key.trim() && String(value).trim(),
   );
@@ -73,7 +72,7 @@ export function formatMemoryForPrompt(memory: ChatMemoryRow | null): string {
     lines.push(`Facts: ${factEntries.map(([key, value]) => `${key}: ${String(value).trim()}`).join("; ")}`);
   }
   const commitments = memory.open_commitments.trim();
-  if (commitments) lines.push(`Open commitments: ${commitments}`);
+  if (commitments && commitments !== "-") lines.push(`Open commitments: ${commitments}`);
   const tone = memory.tone.trim();
   if (tone) lines.push(`Tone: ${tone}`);
   return lines.join("\n");
@@ -163,13 +162,10 @@ export function mockMemoryUpdate(
   else if (texts.some((text) => URGENT_RE.test(text))) tone = "urgent";
   else tone = existing?.tone?.trim() || "neutral";
 
-  const commitments = existing?.open_commitments?.trim() ?? "";
-  const openCommitments = commitments && commitments !== "-" ? commitments : "-";
-
   return {
     summary: summary.trim(),
     facts,
-    open_commitments: openCommitments,
+    open_commitments: "",
     tone,
   };
 }
@@ -199,6 +195,13 @@ function serializeExistingMemory(existing: ChatMemoryRow | null): string {
   return block || "(empty — memory row exists but has no notes yet)";
 }
 
+function formatQuotedPrefix(m: WaMessage): string {
+  const qText = m.quoted?.text?.trim();
+  if (!qText) return "";
+  const snippet = qText.length > 140 ? `${qText.slice(0, 140)}…` : qText;
+  return `[replying to: "${snippet}"] `;
+}
+
 function serializeMessages(messages: WaMessage[]): string {
   return messages
     .slice()
@@ -206,7 +209,7 @@ function serializeMessages(messages: WaMessage[]): string {
     .map(
       (m) =>
         `[${new Date(m.timestamp * 1000).toISOString()}] ` +
-        `${m.from_me === 1 ? "outbound (me)" : "inbound"}: ${m.text ?? ""}`,
+        `${m.from_me === 1 ? "outbound (me)" : "inbound"}: ${formatQuotedPrefix(m)}${m.text ?? ""}`,
     )
     .join("\n");
 }
@@ -331,7 +334,7 @@ export async function updateChatMemoryStage1(
       update = {
         summary: parsed.summary.trim(),
         facts: factsRecord(parsed.facts),
-        open_commitments: parsed.open_commitments.trim(),
+        open_commitments: "",
         tone: parsed.tone.trim(),
       };
     } catch (error) {

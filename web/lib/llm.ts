@@ -408,11 +408,6 @@ export function normalizeLooseStructuredOutput(value: unknown, schemaName: strin
   if (schemaName === "chat_memory_update") {
     if ("facts" in obj) obj.facts = toKeyValueArray(obj.facts);
     else obj.facts = [];
-    if (Array.isArray(obj.open_commitments)) {
-      obj.open_commitments = obj.open_commitments.map((v) => String(v).trim()).filter(Boolean).join("; ") || "-";
-    } else if (obj.open_commitments === undefined || obj.open_commitments === null || String(obj.open_commitments).trim() === "") {
-      obj.open_commitments = "-";
-    }
     if (obj.tone === undefined || obj.tone === null || String(obj.tone).trim() === "") {
       obj.tone = "-";
     }

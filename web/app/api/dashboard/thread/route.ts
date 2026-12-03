@@ -24,10 +24,14 @@ export async function GET(request: Request): Promise<NextResponse> {
   }
 
   let instanceContext = "";
+  let draftEmojisEnabled = true;
   try {
-    instanceContext = readInstanceSettings().instance_context;
+    const settings = readInstanceSettings();
+    instanceContext = settings.instance_context;
+    draftEmojisEnabled = settings.draft_emojis_enabled;
   } catch {
     instanceContext = "";
+    draftEmojisEnabled = true;
   }
 
   if (process.env.TRIAGE_MOCK === "true") {
@@ -42,6 +46,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       messages,
       memory: mockChatMemory(conversationId),
       instanceContext,
+      draftEmojisEnabled,
     });
   }
   if (isBackendConfigured()) {
@@ -54,7 +59,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         );
       }
       const memory = localChatMemory(conversationId);
-      return NextResponse.json({ messages, memory, instanceContext });
+      return NextResponse.json({ messages, memory, instanceContext, draftEmojisEnabled });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown backend error";
       console.error("[thread] WhatsApp backend fetch failed:", message);

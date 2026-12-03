@@ -12,8 +12,16 @@ function personaSummary(persona: Record<string, unknown> | null): string | null 
 }
 
 /** Read-only contact directory tab (no broadcast — out of MVP scope). */
-export default function ContactDirectory({ contacts }: { contacts: DashboardContact[] }) {
+export default function ContactDirectory({
+  contacts,
+  fontSize = 13,
+}: {
+  contacts: DashboardContact[];
+  fontSize?: number;
+}) {
   const [query, setQuery] = useState("");
+  const subSize = Math.max(10, fontSize - 1);
+  const metaSize = Math.max(10, fontSize - 2);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -45,8 +53,11 @@ export default function ContactDirectory({ contacts }: { contacts: DashboardCont
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase text-[10px] tracking-wider">
+          <table className="w-full text-left" style={{ fontSize: `${fontSize}px` }}>
+            <thead
+              style={{ fontSize: `${metaSize}px` }}
+              className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold uppercase tracking-wider"
+            >
               <tr>
                 <th className="p-3.5">Contact</th>
                 <th className="p-3.5">Role</th>
@@ -69,11 +80,16 @@ export default function ContactDirectory({ contacts }: { contacts: DashboardCont
                     <span className="font-bold text-slate-900 block">
                       {c.display_name ?? "Unknown"}
                     </span>
-                    <span className="text-slate-500 font-mono text-[11px]">{c.phone}</span>
+                    <span style={{ fontSize: `${subSize}px` }} className="text-slate-500 font-mono">
+                      {c.phone}
+                    </span>
                   </td>
                   <td className="p-3.5">
                     {c.sender_role && (
-                      <span className="bg-blue-50 text-blue-700 font-semibold px-2 py-0.5 rounded-full border border-blue-200">
+                      <span
+                        style={{ fontSize: `${subSize}px` }}
+                        className="bg-blue-50 text-blue-700 font-semibold px-2 py-0.5 rounded-full border border-blue-200"
+                      >
                         {ROLE_LABELS[c.sender_role] ?? c.sender_role}
                       </span>
                     )}

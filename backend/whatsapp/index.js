@@ -64,8 +64,9 @@ function getStatus() {
   }
 }
 
-async function sendText(jid, text) {
-  const result = await sock.sendMessage(jid, { text })
+async function sendText(jid, text, opts = {}) {
+  const sendOpts = opts?.quoted ? { quoted: opts.quoted } : undefined
+  const result = await sock.sendMessage(jid, { text }, sendOpts)
   const rec = {
     chat_jid: jid,
     id: result.key.id,
@@ -78,9 +79,10 @@ async function sendText(jid, text) {
     raw: JSON.stringify(result.message),
   }
   store.saveMessageFromRecord(rec)
-  broadcast({ type: 'message.new', message: rec })
+  const saved = store.getMessage(jid, rec.id, 1) ?? rec
+  broadcast({ type: 'message.new', message: saved })
   broadcast({ type: 'chat.updated', chats: store.listChats() })
-  return result
+  return { ...result, savedMessage: saved }
 }
 
 async function start() {
@@ -132,6 +134,7 @@ async function start() {
 
     if (connection === 'open') {
       connectionState = 'connected'
+      store.setOwnJids([sock.user?.id, sock.user?.lid])
       console.log(`Connected as linked device: ${sock.user?.id}`)
       broadcast({ type: 'connection', status: connectionState, user: sock.user?.id })
     }

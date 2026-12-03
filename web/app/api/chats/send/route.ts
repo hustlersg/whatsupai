@@ -10,6 +10,12 @@ export const dynamic = "force-dynamic";
 const sendSchema = z.object({
   conversationId: z.string().trim().min(1).max(200),
   text: z.string().trim().min(1).max(4000),
+  quoted: z
+    .object({
+      id: z.string().trim().min(1).max(200),
+      fromMe: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 /**
@@ -36,10 +42,10 @@ export async function POST(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "bad_request", message }, { status: 400 });
   }
 
-  const { conversationId, text } = parsed.data;
+  const { conversationId, text, quoted } = parsed.data;
 
   if (process.env.TRIAGE_MOCK === "true") {
-    const res = mockSendChatMessage(conversationId, text);
+    const res = mockSendChatMessage(conversationId, text, quoted);
     if (!res.ok) {
       return NextResponse.json({ error: "send_failed", message: res.message }, { status: res.status });
     }
@@ -47,7 +53,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   if (isBackendConfigured()) {
-    const res = await localSendChatMessage(conversationId, text);
+    const res = await localSendChatMessage(conversationId, text, quoted ? { quoted } : undefined);
     if (!res.ok) {
       return NextResponse.json(
         { error: "send_failed", message: res.error ?? "Send failed" },

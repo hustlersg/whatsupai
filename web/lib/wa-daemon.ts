@@ -1,4 +1,4 @@
-import type { ChatSummary } from "@/lib/dashboard";
+import type { ChatSummary, QuotedMessageRef } from "@/lib/dashboard";
 
 /**
  * HTTP client for the WhatsApp daemon (backend/whatsapp) — a pure leaf module:
@@ -22,6 +22,15 @@ export interface WaMediaInfo {
   available: boolean;
 }
 
+export interface WaQuotedInfo {
+  id: string;
+  fromMe?: boolean;
+  ambiguous?: boolean;
+  sender?: string | null;
+  remoteJid?: string | null;
+  text: string;
+}
+
 export interface WaMessage {
   chat_jid: string;
   id: string;
@@ -32,6 +41,8 @@ export interface WaMessage {
   status: number;
   timestamp: number;
   raw: string | null;
+  quotable?: boolean;
+  quoted?: WaQuotedInfo | null;
   media?: WaMediaInfo | null;
 }
 
@@ -95,23 +106,68 @@ export async function fetchMediaBytes(
   }
 }
 
-export class BackendSendError extends Error {}
+export class BackendSendError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function assertQuoteReplySupported(): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${backendBaseUrl()}/api/status`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "WhatsApp daemon unreachable";
+    throw new BackendSendError(`Cannot verify daemon quote-reply capability: ${msg}`, 503);
+  }
+  if (!res.ok) {
+    throw new BackendSendError(`WhatsApp daemon status check failed (${res.status})`, 503);
+  }
+  const status = (await res.json().catch(() => ({}))) as {
+    capabilities?: { quoteReply?: boolean };
+  };
+  if (status?.capabilities?.quoteReply !== true) {
+    throw new BackendSendError(
+      "WhatsApp daemon does not support quote-reply yet — restart or upgrade the daemon",
+      400,
+    );
+  }
+}
 
 /** Send through the daemon; throws BackendSendError with the daemon's message on failure. */
-export async function sendText(chatJid: string, text: string): Promise<void> {
+export async function sendText(
+  chatJid: string,
+  text: string,
+  opts?: { quoted?: QuotedMessageRef },
+): Promise<{ id?: string; message?: WaMessage | null }> {
+  const payload: { text: string; quoted?: QuotedMessageRef } = { text };
+  if (opts?.quoted) {
+    await assertQuoteReplySupported();
+    payload.quoted = opts.quoted;
+  }
   const res = await fetch(
     `${backendBaseUrl()}/api/chats/${encodeURIComponent(chatJid)}/send`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(payload),
       cache: "no-store",
     },
   );
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new BackendSendError(body.error ?? `send failed (${res.status})`);
+    throw new BackendSendError(body.error ?? `send failed (${res.status})`, res.status);
   }
+  const body = (await res.json().catch(() => ({}))) as {
+    id?: string;
+    message?: WaMessage | null;
+  };
+  return { id: body.id, message: body.message ?? null };
 }
 
 // JIDs that are not 1:1 human chats never appear on the board — the CRM

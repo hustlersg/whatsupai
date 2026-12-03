@@ -127,12 +127,30 @@ export interface ThreadMedia {
   previewUrl: string | null;
 }
 
+export interface QuotedMessagePreview {
+  id: string;
+  fromMe?: boolean;
+  ambiguous?: boolean;
+  senderName?: string | null;
+  remoteJid?: string | null;
+  text: string;
+}
+
+export interface QuotedMessageRef {
+  id: string;
+  fromMe?: boolean;
+}
+
 export interface ThreadMessage {
+  id?: string;
+  fromMe?: boolean;
+  quotable?: boolean;
   direction: string;
   content: string;
   created_at: string;
   senderName?: string | null;
   media?: ThreadMedia | null;
+  quoted?: QuotedMessagePreview | null;
 }
 
 export const URGENCY_LABELS: Record<number, string> = {

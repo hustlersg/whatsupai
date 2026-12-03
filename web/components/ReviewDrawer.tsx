@@ -1,7 +1,20 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { ChatMemorySummary, DashboardCard, ThreadMessage } from "@/lib/dashboard";
+import type {
+  ChatMemorySummary,
+  DashboardCard,
+  QuotedMessageRef,
+  ThreadMessage,
+} from "@/lib/dashboard";
+import {
+  canJumpToQuotedInThread,
+  msgDomKey,
+  QuotedPreviewBubble,
+  QuotingBanner,
+  scrollToQuotedMessage,
+  type QuotedTarget,
+} from "@/components/QuotedMessageBlocks";
 
 interface Props {
   card: DashboardCard;
@@ -9,6 +22,8 @@ interface Props {
   threadLoading: boolean;
   memory: ChatMemorySummary | null;
   instanceContext: string;
+  draftEmojisEnabled: boolean;
+  onDraftEmojisChanged: (enabled: boolean) => void;
   /** Called after a successful PUT /api/memory with the persisted memory. */
   onMemorySaved: (memory: ChatMemorySummary) => void | Promise<void>;
   /** Called after POST /api/triage/regenerate updates memory, card, and context. */
@@ -16,14 +31,15 @@ interface Props {
     card: DashboardCard | null,
     memory: ChatMemorySummary | null,
     instanceContext: string,
+    draftEmojisEnabled?: boolean,
   ) => void | Promise<void>;
   error: string | null;
   justSent?: boolean;
   onClose: () => void;
-  onApprove: (draftText: string) => void | Promise<void>;
-  onSendFollowUp: (text: string) => Promise<boolean>;
-  onDismiss: () => void | Promise<void>;
-  onHandle: () => void | Promise<void>;
+  onApprove: (draftText: string, quoted?: QuotedMessageRef) => Promise<boolean | void> | void;
+  onSendFollowUp: (text: string, quoted?: QuotedMessageRef) => Promise<boolean>;
+  onDismiss: () => void | Promise<boolean | void>;
+  onHandle: () => void | Promise<boolean | void>;
 }
 
 type DrawerDensity = "comfortable" | "compact";
@@ -72,6 +88,8 @@ export default function ReviewDrawer({
   threadLoading,
   memory,
   instanceContext,
+  draftEmojisEnabled,
+  onDraftEmojisChanged,
   onMemorySaved,
   onRegenerated,
   error,
@@ -85,6 +103,8 @@ export default function ReviewDrawer({
   const [draft, setDraft] = useState(card.draftReply ?? card.draftOptions?.[0]?.text ?? "");
   const [followUp, setFollowUp] = useState("");
   const [followUpFlash, setFollowUpFlash] = useState(false);
+  const [quotedTarget, setQuotedTarget] = useState<QuotedTarget | null>(null);
+  const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // ---- Overlay typography & density ----
@@ -144,28 +164,75 @@ export default function ReviewDrawer({
     setBusy(false);
   }, [card]);
 
+  const convIdRef = useRef(card.conversationId);
+
   useEffect(() => {
+    convIdRef.current = card.conversationId;
     setFollowUp("");
     setFollowUpFlash(false);
+    setQuotedTarget(null);
+    setHighlightedMsgKey(null);
   }, [card.conversationId]);
+
+  const contactLabel = card.displayName ?? card.phone ?? "Contact";
+
+  const toggleQuoteTarget = (m: ThreadMessage) => {
+    if (!m.id || m.quotable === false) return;
+    const fromMe = Boolean(m.fromMe ?? m.direction === "outbound");
+    setQuotedTarget((prev) => {
+      if (prev && prev.id === m.id && prev.fromMe === fromMe) return null;
+      return {
+        id: m.id!,
+        fromMe,
+        senderName: fromMe ? "You" : (m.senderName || contactLabel),
+        text: m.content,
+      };
+    });
+  };
 
   const sendFollowUpNow = async () => {
     const trimmed = followUp.trim();
     if (!trimmed || busy) return;
+    const targetConvId = card.conversationId;
     setBusy(true);
     try {
-      const ok = await onSendFollowUp(trimmed);
-      if (ok) {
+      const quotedRef = quotedTarget
+        ? { id: quotedTarget.id, fromMe: quotedTarget.fromMe }
+        : undefined;
+      const ok = await onSendFollowUp(trimmed, quotedRef);
+      if (ok && convIdRef.current === targetConvId) {
         setFollowUp("");
+        setQuotedTarget(null);
         setFollowUpFlash(true);
         window.setTimeout(() => setFollowUpFlash(false), 2500);
       }
     } finally {
-      setBusy(false);
+      if (convIdRef.current === targetConvId) {
+        setBusy(false);
+      }
     }
   };
 
-  const run = async (fn: () => void | Promise<void>) => {
+  const approveNow = async () => {
+    if (busy) return;
+    const targetConvId = card.conversationId;
+    setBusy(true);
+    try {
+      const quotedRef = quotedTarget
+        ? { id: quotedTarget.id, fromMe: quotedTarget.fromMe }
+        : undefined;
+      const ok = await onApprove(draft, quotedRef);
+      if (ok !== false && convIdRef.current === targetConvId) {
+        setQuotedTarget(null);
+      }
+    } finally {
+      if (convIdRef.current === targetConvId) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const run = async (fn: () => void | Promise<unknown>) => {
     if (busy) return;
     setBusy(true);
     try {
@@ -183,10 +250,17 @@ export default function ReviewDrawer({
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
   );
 
-  // ---- Per-chat custom instructions + Refresh All AI / Refresh Drafts ----
+  // ---- Per-chat custom instructions + Refresh Context & Memory / Refresh Drafts ----
   const [chatInstructionsDraft, setChatInstructionsDraft] = useState(
     memory?.customInstructions ?? "",
   );
+  const prevConvIdRef = useRef(card.conversationId);
+  const lastSyncedInstructionsRef = useRef(memory?.customInstructions ?? "");
+  const [instructionsSaving, setInstructionsSaving] = useState(false);
+  const [instructionsError, setInstructionsError] = useState<string | null>(null);
+  const [instructionsSavedFlash, setInstructionsSavedFlash] = useState(false);
+  const [includeEmojis, setIncludeEmojis] = useState(draftEmojisEnabled);
+  const [emojiSaving, setEmojiSaving] = useState(false);
   const [regenBusy, setRegenBusy] = useState(false);
   const [draftsBusy, setDraftsBusy] = useState(false);
   const [regenError, setRegenError] = useState<string | null>(null);
@@ -195,7 +269,21 @@ export default function ReviewDrawer({
   const [draftsFlash, setDraftsFlash] = useState(false);
 
   useEffect(() => {
-    setChatInstructionsDraft(memory?.customInstructions ?? "");
+    setIncludeEmojis(draftEmojisEnabled);
+  }, [draftEmojisEnabled]);
+
+  useEffect(() => {
+    const serverInstructions = memory?.customInstructions ?? "";
+    const prevSynced = lastSyncedInstructionsRef.current;
+    lastSyncedInstructionsRef.current = serverInstructions;
+    if (prevConvIdRef.current !== card.conversationId) {
+      prevConvIdRef.current = card.conversationId;
+      setChatInstructionsDraft(serverInstructions);
+      setInstructionsError(null);
+      setInstructionsSavedFlash(false);
+      return;
+    }
+    setChatInstructionsDraft((prev) => (prev === prevSynced ? serverInstructions : prev));
   }, [card.conversationId, memory?.customInstructions]);
 
   useEffect(() => {
@@ -205,14 +293,82 @@ export default function ReviewDrawer({
     setDraftsFlash(false);
   }, [card.conversationId]);
 
+  const instructionsDirty = chatInstructionsDraft !== (memory?.customInstructions ?? "");
+
+  const saveChatInstructions = async (): Promise<void> => {
+    if (instructionsSaving || regenBusy || draftsBusy) return;
+    setInstructionsSaving(true);
+    setInstructionsError(null);
+    setInstructionsSavedFlash(false);
+    try {
+      const res = await fetch("/api/memory", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          conversationId: card.conversationId,
+          customInstructions: chatInstructionsDraft,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        memory?: ChatMemorySummary;
+        message?: string;
+      };
+      if (!res.ok || !body.memory) {
+        throw new Error(body.message ?? `Save instructions failed (${res.status})`);
+      }
+      lastSyncedInstructionsRef.current = body.memory.customInstructions ?? chatInstructionsDraft;
+      setInstructionsSavedFlash(true);
+      window.setTimeout(() => setInstructionsSavedFlash(false), 2500);
+      await onMemorySaved(body.memory);
+    } catch (e) {
+      setInstructionsError(e instanceof Error ? e.message : "Save instructions failed");
+    } finally {
+      setInstructionsSaving(false);
+    }
+  };
+
+  const toggleIncludeEmojis = async (next: boolean): Promise<void> => {
+    if (emojiSaving) return;
+    const prev = includeEmojis;
+    setIncludeEmojis(next);
+    onDraftEmojisChanged(next);
+    setEmojiSaving(true);
+    setDraftsError(null);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ draft_emojis_enabled: next }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        settings?: { draft_emojis_enabled?: boolean };
+        message?: string;
+      };
+      if (!res.ok || !body.ok) {
+        throw new Error(body.message ?? `Emoji setting save failed (${res.status})`);
+      }
+      const persisted =
+        typeof body.settings?.draft_emojis_enabled === "boolean"
+          ? body.settings.draft_emojis_enabled
+          : next;
+      setIncludeEmojis(persisted);
+      onDraftEmojisChanged(persisted);
+    } catch (e) {
+      setIncludeEmojis(prev);
+      onDraftEmojisChanged(prev);
+      setDraftsError(e instanceof Error ? e.message : "Emoji setting save failed");
+    } finally {
+      setEmojiSaving(false);
+    }
+  };
+
   // ---- Per-chat mini-memory (Stage 1) view + edit ----
   const [memoryEditing, setMemoryEditing] = useState(false);
   const [memoryBusy, setMemoryBusy] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [memorySavedFlash, setMemorySavedFlash] = useState(false);
   const [memSummary, setMemSummary] = useState("");
-  const [memCommitments, setMemCommitments] = useState("");
-  const [memTone, setMemTone] = useState("");
   const [memFacts, setMemFacts] = useState<{ key: string; value: string }[]>([]);
 
   const dash = (value: string | undefined): string =>
@@ -220,8 +376,6 @@ export default function ReviewDrawer({
 
   useEffect(() => {
     setMemSummary(memory?.summary ?? "");
-    setMemCommitments(dash(memory?.open_commitments));
-    setMemTone(dash(memory?.tone));
     setMemFacts(
       Object.entries(memory?.facts ?? {}).map(([key, value]) => ({ key, value: String(value) })),
     );
@@ -237,16 +391,26 @@ export default function ReviewDrawer({
   const mergedFacts = mergeContextFacts(memory?.facts, card.entities);
   const memorySummaryText = memory?.summary?.trim() ?? "";
   const triageSummaryText = card.summary?.trim() ?? "";
-  const primarySummary = memorySummaryText || triageSummaryText;
-  const showLatestSummary =
-    Boolean(memorySummaryText && triageSummaryText) &&
-    memorySummaryText.toLowerCase() !== triageSummaryText.toLowerCase();
   const openCommitmentsText = dash(memory?.open_commitments);
+  const recommendedActionText = card.recommendedAction?.trim() ?? "";
+  const overallSummaryText = (() => {
+    if (memorySummaryText) {
+      if (
+        openCommitmentsText &&
+        !memorySummaryText.toLowerCase().includes(openCommitmentsText.toLowerCase())
+      ) {
+        return `${memorySummaryText} Open commitments: ${openCommitmentsText}.`;
+      }
+      return memorySummaryText;
+    }
+    if (triageSummaryText && recommendedActionText) {
+      return `${triageSummaryText} Next action: ${recommendedActionText}`;
+    }
+    return triageSummaryText || recommendedActionText || openCommitmentsText;
+  })();
   const toneText = dash(memory?.tone);
   const contextEmpty =
-    !primarySummary &&
-    !card.recommendedAction?.trim() &&
-    !openCommitmentsText &&
+    !overallSummaryText &&
     !toneText &&
     !card.category &&
     mergedFacts.length === 0;
@@ -255,8 +419,6 @@ export default function ReviewDrawer({
     setMemoryEditing(false);
     setMemoryError(null);
     setMemSummary(memory?.summary ?? "");
-    setMemCommitments(dash(memory?.open_commitments));
-    setMemTone(dash(memory?.tone));
     setMemFacts(
       Object.entries(memory?.facts ?? {}).map(([key, value]) => ({ key, value: String(value) })),
     );
@@ -276,8 +438,7 @@ export default function ReviewDrawer({
         conversationId: card.conversationId,
         summary: memSummary,
         facts,
-        open_commitments: memCommitments,
-        tone: memTone,
+        open_commitments: "",
       }),
     });
     const body = (await res.json().catch(() => ({}))) as {
@@ -335,6 +496,7 @@ export default function ReviewDrawer({
           conversationId: card.conversationId,
           triageId: card.triageId,
           chatInstructions: chatInstructionsDraft,
+          includeEmojis,
           mode,
         }),
       });
@@ -344,6 +506,7 @@ export default function ReviewDrawer({
         memory?: ChatMemorySummary | null;
         instanceContext?: string;
         chatInstructions?: string;
+        draftEmojisEnabled?: boolean;
         warning?: string;
         message?: string;
       };
@@ -353,6 +516,8 @@ export default function ReviewDrawer({
             `${isStage2 ? "Refresh Drafts" : "Refresh Context & Memory"} failed (${res.status})`,
         );
       }
+      lastSyncedInstructionsRef.current =
+        typeof body.chatInstructions === "string" ? body.chatInstructions : chatInstructionsDraft;
       if (body.warning) {
         const msg = `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`;
         if (isStage2) setDraftsError(msg);
@@ -368,6 +533,7 @@ export default function ReviewDrawer({
         body.card ?? null,
         body.memory ?? null,
         typeof body.instanceContext === "string" ? body.instanceContext : instanceContext,
+        typeof body.draftEmojisEnabled === "boolean" ? body.draftEmojisEnabled : includeEmojis,
       );
     } catch (e) {
       const msg =
@@ -506,70 +672,14 @@ export default function ReviewDrawer({
           className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[2fr_3fr] overflow-y-auto md:overflow-hidden"
           style={bodyTextStyle}
         >
-          {/* LEFT PANE (~40%): Instance Context & Instructions + AI Context & Memory */}
+          {/* LEFT PANE (~40%): AI Context & Memory (top) + Custom Instructions (bottom) */}
           <div
             className={`min-h-0 md:overflow-y-auto border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/50 ${paneSpacing}`}
           >
-            {/* Per-Chat Custom Instructions + Refresh AI */}
+            {/* LEFT TOP: Unified AI Context & Memory (Stage 1 memory + Stage 2 triage) */}
             <section>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="drawer-chat-instructions"
-                    style={{ fontSize: labelSize }}
-                    className="font-bold uppercase tracking-wider text-slate-500"
-                  >
-                    Custom Instructions (This Chat)
-                  </label>
-                  {regenFlash && (
-                    <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
-                      Memory refreshed.
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={regenBusy || draftsBusy}
-                  onClick={() => void refreshAi("stage1")}
-                  title="Re-run Stage 1 only to refresh AI Context & Memory using the latest messages and instructions"
-                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap flex-shrink-0"
-                  style={{ fontSize: labelSize }}
-                >
-                  {regenBusy ? "Refreshing…" : "Refresh Context & Memory"}
-                </button>
-              </div>
-              <div className={`bg-white border border-slate-200 rounded-xl ${cardPad}`}>
-                <p style={{ fontSize: metaSize }} className="text-slate-500 leading-snug">
-                  <strong className="text-slate-600">Global default (Settings):</strong>{" "}
-                  {instanceContext.trim() ? (
-                    <span className="text-slate-700">{instanceContext.trim()}</span>
-                  ) : (
-                    <span className="italic text-slate-400">None (generic replies)</span>
-                  )}
-                </p>
-                <textarea
-                  id="drawer-chat-instructions"
-                  rows={compact ? 2 : 3}
-                  value={chatInstructionsDraft}
-                  onChange={(e) => setChatInstructionsDraft(e.target.value)}
-                  style={bodyTextStyle}
-                  placeholder="Optional instructions for this chat only (layered on top of Settings default). Leave blank to use only the global default."
-                  className={`w-full bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
-                    compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
-                  }`}
-                />
-                {regenError && (
-                  <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2">
-                    {regenError}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* Unified AI Context & Memory (Stage 1 memory + Stage 2 triage) */}
-            <section>
-              <div className="flex items-center justify-between mb-1.5">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
                   <span
                     style={{ fontSize: labelSize }}
                     className="font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5"
@@ -581,30 +691,58 @@ export default function ReviewDrawer({
                       Saved.
                     </span>
                   )}
+                  {regenFlash && (
+                    <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                      Memory refreshed.
+                    </span>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => (memoryEditing ? cancelMemoryEdit() : setMemoryEditing(true))}
-                  style={{ fontSize: metaSize }}
-                  className="font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition whitespace-nowrap flex-shrink-0"
-                >
-                  {memoryEditing ? "Cancel Edit" : "Edit Notes"}
-                </button>
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  <button
+                    type="button"
+                    disabled={regenBusy || draftsBusy}
+                    onClick={() => void refreshAi("stage1")}
+                    title="Re-run Stage 1 only to re-extract Overall Summary / Open Actions, Tone, and Key Facts from the chat (overwrites manual edits). Save Memory keeps your manual fixes."
+                    className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 hover:border-indigo-500 disabled:opacity-50 text-indigo-700 font-bold transition whitespace-nowrap"
+                    style={{ fontSize: metaSize }}
+                  >
+                    {regenBusy ? "Refreshing…" : "Refresh Context & Memory"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => (memoryEditing ? cancelMemoryEdit() : setMemoryEditing(true))}
+                    style={{ fontSize: metaSize }}
+                    className="font-semibold px-2 py-1 rounded-lg border border-slate-300 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-700 transition whitespace-nowrap"
+                  >
+                    {memoryEditing ? "Cancel Edit" : "Edit Notes"}
+                  </button>
+                </div>
               </div>
               <div className={`bg-indigo-50/50 border border-indigo-200 rounded-xl ${cardPad}`}>
+                <p style={{ fontSize: metaSize }} className="text-slate-500 leading-snug">
+                  Auto-updated on new inbound messages.{" "}
+                  <strong className="text-slate-600">Save Memory</strong> keeps your manual fixes;{" "}
+                  <strong className="text-slate-600">Refresh Context &amp; Memory</strong>{" "}
+                  re-extracts from chat and overwrites them.
+                </p>
+                {regenError && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2">
+                    {regenError}
+                  </div>
+                )}
                 {memoryEditing ? (
                   <div className={compact ? "space-y-2" : "space-y-3"}>
                     <div>
                       <label
                         htmlFor="memory-summary"
                         style={{ fontSize: metaSize }}
-                        className="text-slate-400 block font-semibold"
+                        className="text-slate-500 block font-semibold"
                       >
-                        Summary
+                        Overall Summary / Open Actions
                       </label>
                       <textarea
                         id="memory-summary"
-                        rows={2}
+                        rows={3}
                         value={memSummary}
                         onChange={(e) => setMemSummary(e.target.value)}
                         style={bodyTextStyle}
@@ -612,46 +750,11 @@ export default function ReviewDrawer({
                       />
                     </div>
                     <div>
-                      <label
-                        htmlFor="memory-tone"
-                        style={{ fontSize: metaSize }}
-                        className="text-slate-400 block font-semibold"
-                      >
-                        Tone
-                      </label>
-                      <input
-                        id="memory-tone"
-                        value={memTone}
-                        onChange={(e) => setMemTone(e.target.value)}
-                        style={bodyTextStyle}
-                        placeholder="direct / warm / urgent…"
-                        className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="memory-commitments"
-                        style={{ fontSize: metaSize }}
-                        className="text-slate-400 block font-semibold"
-                      >
-                        Open Commitments
-                      </label>
-                      <textarea
-                        id="memory-commitments"
-                        rows={2}
-                        value={memCommitments}
-                        onChange={(e) => setMemCommitments(e.target.value)}
-                        style={bodyTextStyle}
-                        placeholder="e.g. send updated quote by Friday; confirm handover date"
-                        className="mt-1 w-full bg-white border border-slate-300 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                      />
-                    </div>
-                    <div>
                       <span
                         style={{ fontSize: metaSize }}
-                        className="text-slate-400 block font-semibold"
+                        className="text-slate-500 block font-semibold"
                       >
-                        Facts (key: value)
+                        Key Facts (key: value)
                       </span>
                       <div className="mt-1 space-y-1.5">
                         {memFacts.map((row, i) => (
@@ -760,18 +863,12 @@ export default function ReviewDrawer({
                         )}
                       </div>
                     )}
-                    {primarySummary && (
+                    {overallSummaryText && (
                       <div>
                         <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                          Summary:
+                          Overall Summary / Open Actions:
                         </span>
-                        <p className="font-medium text-slate-800 mt-0.5">{primarySummary}</p>
-                        {showLatestSummary && (
-                          <p style={{ fontSize: metaSize }} className="text-slate-600 mt-1">
-                            <strong className="text-slate-500">Latest message:</strong>{" "}
-                            {triageSummaryText}
-                          </p>
-                        )}
+                        <p className="font-medium text-slate-800 mt-0.5">{overallSummaryText}</p>
                       </div>
                     )}
                     {mergedFacts.length > 0 && (
@@ -792,30 +889,108 @@ export default function ReviewDrawer({
                         </div>
                       </div>
                     )}
-                    {(card.recommendedAction?.trim() || openCommitmentsText) && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-indigo-200/60">
-                        {card.recommendedAction?.trim() && (
-                          <div>
-                            <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                              Recommended Action:
-                            </span>
-                            <p className="font-semibold text-slate-800 mt-0.5">
-                              {card.recommendedAction}
-                            </p>
-                          </div>
-                        )}
-                        {openCommitmentsText && (
-                          <div>
-                            <span style={{ fontSize: metaSize }} className="text-slate-400 block">
-                              Open Commitments:
-                            </span>
-                            <p className="font-medium text-slate-800 mt-0.5">
-                              {openCommitmentsText}
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* LEFT BOTTOM: Per-Chat Custom Instructions (Reply Steering) */}
+            <section>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <label
+                    htmlFor="drawer-chat-instructions"
+                    style={{ fontSize: labelSize }}
+                    className="font-bold uppercase tracking-wider text-slate-500"
+                  >
+                    Custom Instructions (This Chat)
+                  </label>
+                  {instructionsSavedFlash && (
+                    <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                      Saved.
+                    </span>
+                  )}
+                  {!instructionsSavedFlash && instructionsDirty && (
+                    <span
+                      style={{ fontSize: metaSize }}
+                      className="font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded"
+                    >
+                      Unsaved
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={!instructionsDirty || instructionsSaving || regenBusy || draftsBusy}
+                  onClick={() => void saveChatInstructions()}
+                  title="Save custom instructions for this chat without running AI"
+                  style={{ fontSize: metaSize }}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:border-emerald-400 hover:text-emerald-700 disabled:opacity-40 text-slate-700 font-semibold transition whitespace-nowrap flex-shrink-0"
+                >
+                  {instructionsSaving ? "Saving…" : "Save"}
+                </button>
+              </div>
+              <div className={`bg-white border border-slate-200 rounded-xl ${cardPad}`}>
+                <p style={{ fontSize: metaSize }} className="text-slate-500 leading-snug">
+                  <strong className="text-slate-600">Global default (Settings):</strong>{" "}
+                  {instanceContext.trim() ? (
+                    <span className="text-slate-700">{instanceContext.trim()}</span>
+                  ) : (
+                    <span className="italic text-slate-400">None (generic replies)</span>
+                  )}
+                </p>
+                <textarea
+                  id="drawer-chat-instructions"
+                  rows={compact ? 2 : 3}
+                  value={chatInstructionsDraft}
+                  onChange={(e) => setChatInstructionsDraft(e.target.value)}
+                  style={bodyTextStyle}
+                  placeholder="Optional reply intent or rules for this chat only (e.g. 'Politely check if the $20k quote is still valid')."
+                  className={`w-full bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                    compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
+                  }`}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p style={{ fontSize: metaSize }} className="text-slate-400 leading-snug">
+                    Steers how <strong>Refresh Drafts</strong> writes your 3 reply options. Never
+                    overwritten by Stage 1.
+                  </p>
+                  {!canApproveOrDismiss && (
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                      <label
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 hover:border-emerald-300 cursor-pointer select-none"
+                        title="Default ON for the Warm draft option; uncheck to leave emojis/emoticons out of all drafts"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeEmojis}
+                          disabled={emojiSaving || regenBusy || draftsBusy}
+                          onChange={(e) => void toggleIncludeEmojis(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-emerald-600 rounded"
+                        />
+                        <span
+                          style={{ fontSize: metaSize }}
+                          className="font-semibold text-slate-700 whitespace-nowrap"
+                        >
+                          Include emojis
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={regenBusy || draftsBusy || instructionsSaving}
+                        onClick={() => void refreshAi("stage2")}
+                        title="Re-run Stage 2 only using AI Context & Memory + Custom Instructions to regenerate the 3 draft options (does not overwrite AI Context & Memory)"
+                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap"
+                        style={{ fontSize: labelSize }}
+                      >
+                        {draftsBusy ? "Refreshing…" : "Refresh Drafts"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {(instructionsError || draftsError) && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-2">
+                    {instructionsError ?? draftsError}
                   </div>
                 )}
               </div>
@@ -826,7 +1001,7 @@ export default function ReviewDrawer({
           <div className="min-h-0 flex flex-col md:overflow-hidden bg-white">
             {/* Top: Independent Scrollable WhatsApp Message History */}
             <section
-              className={`flex-1 min-h-[220px] flex flex-col md:overflow-hidden ${
+              className={`flex-1 min-h-[120px] md:min-h-[48px] flex flex-col md:overflow-hidden ${
                 compact ? "p-3.5 pb-2.5" : "p-5 pb-3"
               }`}
             >
@@ -867,89 +1042,155 @@ export default function ReviewDrawer({
                 ) : thread.length === 0 ? (
                   <p className="text-slate-500 italic">No messages recorded.</p>
                 ) : (
-                  thread.map((m, i) => (
-                    <div
-                      key={i}
-                      className={`max-w-[85%] rounded-lg border ${bubblePad} ${
-                        m.direction === "inbound"
-                          ? "bg-white border-emerald-100 text-slate-800"
-                          : "bg-emerald-600 border-emerald-600 text-white ml-auto"
-                      }`}
-                    >
-                      {m.media?.kind === "image" && m.media.previewUrl && (
-                        <a
-                          href={m.media.previewUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="block mb-1.5"
-                        >
-                          <img
-                            src={m.media.previewUrl}
-                            alt="WhatsApp image attachment"
-                            className="max-h-56 w-auto rounded-md border border-slate-200/70 object-contain bg-slate-50"
-                          />
-                        </a>
-                      )}
-                      {m.media?.kind === "image" && !m.media.previewUrl && (
-                        <p
-                          style={{ fontSize: metaSize }}
-                          className={`italic mb-1 ${
-                            m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
-                          }`}
-                        >
-                          {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
-                        </p>
-                      )}
-                      {m.media?.kind === "audio" && m.media.previewUrl && (
-                        <audio
-                          controls
-                          preload="none"
-                          src={m.media.previewUrl}
-                          className="w-full max-w-[260px] mb-1.5"
-                        />
-                      )}
-                      {m.media?.kind === "audio" && !m.media.previewUrl && (
-                        <p
-                          style={{ fontSize: metaSize }}
-                          className={`italic mb-1 ${
-                            m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
-                          }`}
-                        >
-                          {m.media.available ? "[voice preview disabled]" : "[voice note expired by retention]"}
-                        </p>
-                      )}
-                      <p className="whitespace-pre-wrap">{m.content}</p>
-                      <p
-                        style={{ fontSize: metaSize }}
-                        className={`mt-1 ${
-                          m.direction === "inbound" ? "text-slate-400" : "text-emerald-100"
+                  thread.map((m, i) => {
+                    const isOutbound = m.direction === "outbound";
+                    const msgFromMe = Boolean(m.fromMe ?? isOutbound);
+                    const canQuote = Boolean(m.id && m.quotable !== false);
+                    const isSelectedQuote = Boolean(
+                      quotedTarget && m.id && quotedTarget.id === m.id && quotedTarget.fromMe === msgFromMe,
+                    );
+                    const isHighlighted = Boolean(
+                      highlightedMsgKey && m.id && highlightedMsgKey === msgDomKey(m.id, msgFromMe),
+                    );
+                    const canJumpToQuoted = canJumpToQuotedInThread(thread, m.quoted);
+                    return (
+                      <div
+                        key={m.id ? `${m.id}-${msgFromMe ? "1" : "0"}` : i}
+                        data-msg-id={m.id ?? undefined}
+                        data-msg-from-me={msgFromMe ? "1" : "0"}
+                        className={`max-w-[85%] rounded-lg border transition ${bubblePad} ${
+                          !isOutbound
+                            ? "bg-white border-emerald-100 text-slate-800"
+                            : "bg-emerald-600 border-emerald-600 text-white ml-auto"
+                        } ${
+                          isSelectedQuote
+                            ? "ring-2 ring-emerald-500 ring-offset-1"
+                            : isHighlighted
+                              ? "ring-2 ring-amber-400 ring-offset-1"
+                              : ""
                         }`}
                       >
-                        {m.direction === "inbound" ? "In" : "Out"} •{" "}
-                        {new Date(m.created_at).toLocaleString()}
-                      </p>
-                    </div>
-                  ))
+                        {m.quoted && (
+                          <QuotedPreviewBubble
+                            quoted={m.quoted}
+                            isOutboundBubble={isOutbound}
+                            contactName={contactLabel}
+                            metaSize={Math.max(10, fontSize - 2)}
+                            subSize={Math.max(10, fontSize - 1)}
+                            canJump={canJumpToQuoted}
+                            onJump={() =>
+                              scrollToQuotedMessage(
+                                threadScrollRef.current,
+                                m.quoted!.id,
+                                m.quoted!.fromMe,
+                                setHighlightedMsgKey,
+                              )
+                            }
+                          />
+                        )}
+                        {m.media?.kind === "image" && m.media.previewUrl && (
+                          <a
+                            href={m.media.previewUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="block mb-1.5"
+                          >
+                            <img
+                              src={m.media.previewUrl}
+                              alt="WhatsApp image attachment"
+                              className="max-h-56 w-auto rounded-md border border-slate-200/70 object-contain bg-slate-50"
+                            />
+                          </a>
+                        )}
+                        {m.media?.kind === "image" && !m.media.previewUrl && (
+                          <p
+                            style={{ fontSize: metaSize }}
+                            className={`italic mb-1 ${
+                              !isOutbound ? "text-slate-400" : "text-emerald-100"
+                            }`}
+                          >
+                            {m.media.available ? "[image preview disabled]" : "[image expired by retention]"}
+                          </p>
+                        )}
+                        {m.media?.kind === "audio" && m.media.previewUrl && (
+                          <audio
+                            controls
+                            preload="none"
+                            src={m.media.previewUrl}
+                            className="w-full max-w-[260px] mb-1.5"
+                          />
+                        )}
+                        {m.media?.kind === "audio" && !m.media.previewUrl && (
+                          <p
+                            style={{ fontSize: metaSize }}
+                            className={`italic mb-1 ${
+                              !isOutbound ? "text-slate-400" : "text-emerald-100"
+                            }`}
+                          >
+                            {m.media.available ? "[voice preview disabled]" : "[voice note expired by retention]"}
+                          </p>
+                        )}
+                        <p className="whitespace-pre-wrap">{m.content}</p>
+                        <div className="mt-1 flex items-center justify-between gap-3">
+                          <p
+                            style={{ fontSize: metaSize }}
+                            className={!isOutbound ? "text-slate-400" : "text-emerald-100"}
+                          >
+                            {!isOutbound ? "In" : "Out"} •{" "}
+                            {new Date(m.created_at).toLocaleString()}
+                          </p>
+                          {canQuote && (
+                            <button
+                              type="button"
+                              onClick={() => toggleQuoteTarget(m)}
+                              aria-pressed={isSelectedQuote}
+                              title={
+                                isSelectedQuote
+                                  ? "Cancel quoting this message"
+                                  : "Quote this message in your WhatsApp reply"
+                              }
+                              style={{ fontSize: metaSize }}
+                              className={`px-1.5 py-0.5 rounded font-semibold transition flex-shrink-0 ${
+                                isSelectedQuote
+                                  ? isOutbound
+                                    ? "bg-white text-emerald-700"
+                                    : "bg-emerald-600 text-white"
+                                  : isOutbound
+                                    ? "text-emerald-100 hover:bg-emerald-700/70 hover:text-white"
+                                    : "text-slate-400 hover:bg-emerald-50 hover:text-emerald-700"
+                              }`}
+                            >
+                              {isSelectedQuote ? "✓ Quoting" : "↩ Quote"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </section>
 
-            {/* Bottom: Suggested Draft Replies + Editable Draft Box + Send Actions */}
+            {/* Bottom: Suggested Draft Replies + Editable Draft Box + Pinned Send Actions */}
             <div
-              className={`flex-shrink-0 border-t border-slate-200 bg-slate-50/70 md:max-h-[52%] md:overflow-y-auto ${
-                compact ? "p-3.5 space-y-2" : "p-4 pt-3 space-y-2.5"
+              className={`flex-shrink min-h-0 border-t border-slate-200 bg-slate-50/70 md:max-h-[70%] flex flex-col ${
+                compact ? "p-3.5 gap-2" : "p-4 pt-3 gap-2.5"
               }`}
             >
               {error && (
-                <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-2.5">
+                <div className="flex-shrink-0 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-2.5">
                   {error}
                 </div>
               )}
 
               {canApproveOrDismiss ? (
                 <>
-                  <section className={compact ? "space-y-1.5" : "space-y-2"}>
-                    <div className="flex items-center justify-between gap-2">
+                  <section
+                    className={`flex-1 min-h-0 overflow-y-auto pr-0.5 ${
+                      compact ? "space-y-1.5" : "space-y-2"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <label
                           htmlFor="drawer-draft"
@@ -964,16 +1205,36 @@ export default function ReviewDrawer({
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        disabled={regenBusy || draftsBusy}
-                        onClick={() => void refreshAi("stage2")}
-                        title="Re-run Stage 2 only using current memory & instructions — keeps your memory notes intact"
-                        style={{ fontSize: metaSize }}
-                        className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 hover:border-emerald-500 disabled:opacity-50 text-emerald-700 font-bold transition whitespace-nowrap flex-shrink-0"
-                      >
-                        {draftsBusy ? "Refreshing…" : "Refresh Drafts"}
-                      </button>
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        <label
+                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:border-emerald-300 cursor-pointer select-none"
+                          title="Default ON for the Warm draft option; uncheck to leave emojis/emoticons out of all drafts"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={includeEmojis}
+                            disabled={emojiSaving || regenBusy || draftsBusy}
+                            onChange={(e) => void toggleIncludeEmojis(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-emerald-600 rounded"
+                          />
+                          <span
+                            style={{ fontSize: metaSize }}
+                            className="font-semibold text-slate-700 whitespace-nowrap"
+                          >
+                            Include emojis
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={regenBusy || draftsBusy || instructionsSaving}
+                          onClick={() => void refreshAi("stage2")}
+                          title="Re-run Stage 2 only using AI Context & Memory + Custom Instructions to regenerate the 3 draft options (does not overwrite AI Context & Memory)"
+                          style={{ fontSize: `${Math.max(12, fontSize)}px` }}
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold shadow-sm transition whitespace-nowrap"
+                        >
+                          {draftsBusy ? "Refreshing…" : "Refresh Drafts"}
+                        </button>
+                      </div>
                     </div>
                     {draftsError && (
                       <div
@@ -1021,6 +1282,12 @@ export default function ReviewDrawer({
                         })}
                       </div>
                     )}
+                    <QuotingBanner
+                      target={quotedTarget}
+                      onClear={() => setQuotedTarget(null)}
+                      metaSize={Math.max(10, fontSize - 2)}
+                      subSize={Math.max(11, fontSize - 1)}
+                    />
                     <textarea
                       id="drawer-draft"
                       rows={compact ? 2 : 3}
@@ -1033,8 +1300,8 @@ export default function ReviewDrawer({
                     />
                   </section>
 
-                  {/* Action Buttons directly under Editable Draft Box */}
-                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                  {/* Action Buttons pinned below Editable Draft Box */}
+                  <div className="sticky bottom-0 z-10 bg-slate-50/95 backdrop-blur-xs md:static md:bg-transparent flex-shrink-0 pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
                     <button
                       onClick={onClose}
                       className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-100 rounded-xl text-slate-700 text-xs font-semibold transition"
@@ -1051,7 +1318,7 @@ export default function ReviewDrawer({
                       </button>
                       <button
                         disabled={busy}
-                        onClick={() => run(() => onApprove(draft))}
+                        onClick={() => void approveNow()}
                         className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition disabled:opacity-50"
                       >
                         {busy ? "Working…" : "Approve & Send to WhatsApp"}
@@ -1070,48 +1337,56 @@ export default function ReviewDrawer({
                 </>
               ) : (
                 <>
-                  {justSent && (
-                    <div
-                      style={{ fontSize: metaSize }}
-                      className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl px-3 py-2 font-medium"
-                    >
-                      Sent to WhatsApp — card moved to <strong>Pending on Recipient</strong>. Type a quick follow-up below or click <strong>Done</strong>.
-                    </div>
-                  )}
-                  <section className={compact ? "space-y-1.5" : "space-y-2"}>
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="drawer-followup"
-                        style={{ fontSize: labelSize }}
-                        className="font-bold uppercase tracking-wider text-slate-700"
+                  <div className="flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-2">
+                    {justSent && (
+                      <div
+                        style={{ fontSize: metaSize }}
+                        className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl px-3 py-2 font-medium"
                       >
-                        Send Follow-up Message
-                      </label>
-                      {followUpFlash && (
-                        <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
-                          Follow-up sent.
-                        </span>
-                      )}
-                    </div>
-                    <textarea
-                      id="drawer-followup"
-                      rows={compact ? 2 : 3}
-                      value={followUp}
-                      onChange={(e) => setFollowUp(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          void sendFollowUpNow();
-                        }
-                      }}
-                      style={bodyTextStyle}
-                      placeholder="Type a follow-up WhatsApp message… (Enter to send, Shift+Enter for newline)"
-                      className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
-                        compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
-                      }`}
-                    />
-                  </section>
-                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                        Sent to WhatsApp — card moved to <strong>Pending on Recipient</strong>. Type a quick follow-up below or click <strong>Done</strong>.
+                      </div>
+                    )}
+                    <section className={compact ? "space-y-1.5" : "space-y-2"}>
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="drawer-followup"
+                          style={{ fontSize: labelSize }}
+                          className="font-bold uppercase tracking-wider text-slate-700"
+                        >
+                          Send Follow-up Message
+                        </label>
+                        {followUpFlash && (
+                          <span style={{ fontSize: metaSize }} className="font-bold text-emerald-700">
+                            Follow-up sent.
+                          </span>
+                        )}
+                      </div>
+                      <QuotingBanner
+                        target={quotedTarget}
+                        onClear={() => setQuotedTarget(null)}
+                        metaSize={Math.max(10, fontSize - 2)}
+                        subSize={Math.max(11, fontSize - 1)}
+                      />
+                      <textarea
+                        id="drawer-followup"
+                        rows={compact ? 2 : 3}
+                        value={followUp}
+                        onChange={(e) => setFollowUp(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            void sendFollowUpNow();
+                          }
+                        }}
+                        style={bodyTextStyle}
+                        placeholder="Type a follow-up WhatsApp message… (Enter to send, Shift+Enter for newline)"
+                        className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                          compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
+                        }`}
+                      />
+                    </section>
+                  </div>
+                  <div className="sticky bottom-0 z-10 bg-slate-50/95 backdrop-blur-xs md:static md:bg-transparent flex-shrink-0 pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
                     <button
                       onClick={onClose}
                       className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-100 rounded-xl text-slate-700 text-xs font-semibold transition"

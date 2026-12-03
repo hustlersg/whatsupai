@@ -3,7 +3,7 @@ import { supabaseServiceClient } from "@/lib/supabase";
 import { mockState, mockTriageAction, notifyListeners } from "@/lib/mock";
 import { isBackendConfigured, localTriageAction } from "@/lib/local-backend";
 import { verifySameOrigin } from "@/lib/csrf";
-import { isServiceRoleConfigured, MISSING_ENV_MESSAGE } from "@/lib/dashboard";
+import { isServiceRoleConfigured, MISSING_ENV_MESSAGE, type QuotedMessageRef } from "@/lib/dashboard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,6 +25,7 @@ interface ActionBody {
   triageId?: string;
   conversationId?: string;
   draftText?: string;
+  quoted?: QuotedMessageRef;
 }
 
 type ValidActionBody = ActionBody & { action: "approve" | "dismiss" | "handle" };
@@ -60,7 +61,28 @@ async function parseBody(request: Request): Promise<{ body: ValidActionBody } | 
   if (body.draftText !== undefined && typeof body.draftText !== "string") {
     return badRequest("draftText must be a string");
   }
-  return { body: body as ValidActionBody };
+  let normalizedQuoted: QuotedMessageRef | undefined;
+  if (body.quoted !== undefined && body.quoted !== null) {
+    if (body.action !== "approve") {
+      return badRequest("quoted is only supported for approve");
+    }
+    const q = body.quoted as unknown as Record<string, unknown>;
+    if (
+      typeof q !== "object" ||
+      Array.isArray(q) ||
+      typeof q.id !== "string" ||
+      !q.id.trim() ||
+      q.id.trim().length > 200 ||
+      (q.fromMe !== undefined && typeof q.fromMe !== "boolean")
+    ) {
+      return badRequest("quoted must be { id: string, fromMe?: boolean }");
+    }
+    normalizedQuoted = {
+      id: q.id.trim(),
+      ...(q.fromMe !== undefined ? { fromMe: q.fromMe } : {}),
+    };
+  }
+  return { body: { ...body, quoted: normalizedQuoted } as ValidActionBody };
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -107,9 +129,21 @@ export async function POST(request: Request): Promise<NextResponse> {
         { status: 409 },
       );
     }
-    const result = mockTriageAction(body.action, body.triageId!, body.draftText);
-    if (result.ok) return NextResponse.json({ ok: true, action: body.action });
-    return NextResponse.json({ error: "db_error", message: result.message }, { status: result.status });
+    const result = mockTriageAction(body.action, body.triageId!, body.draftText, body.quoted);
+    if (result.ok) {
+      return NextResponse.json({
+        ok: true,
+        action: body.action,
+        ...(result.sentMessage ? { sentMessage: result.sentMessage } : {}),
+      });
+    }
+    return NextResponse.json(
+      {
+        error: result.status === 404 ? "not_found" : result.status === 400 ? "bad_request" : "db_error",
+        message: result.message,
+      },
+      { status: result.status },
+    );
   }
 
   if (isBackendConfigured()) {
@@ -117,8 +151,15 @@ export async function POST(request: Request): Promise<NextResponse> {
       triageId: body.triageId,
       conversationId: body.conversationId,
       draftText: body.draftText,
+      quoted: body.quoted,
     });
-    if (result.ok) return NextResponse.json({ ok: true, action: body.action });
+    if (result.ok) {
+      return NextResponse.json({
+        ok: true,
+        action: body.action,
+        ...(result.sentMessage ? { sentMessage: result.sentMessage } : {}),
+      });
+    }
     return NextResponse.json(
       {
         error: result.code ?? (result.status === 404 ? "not_found" : "action_failed"),
@@ -130,6 +171,10 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   if (body.action === "handle") {
     return badRequest("handle requires the local WhatsApp backend (WA_BACKEND_URL) or TRIAGE_MOCK mode")
+      .error;
+  }
+  if (body.quoted) {
+    return badRequest("Quote-reply requires the local WhatsApp backend (WA_BACKEND_URL) or TRIAGE_MOCK mode")
       .error;
   }
 
