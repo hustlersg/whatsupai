@@ -25,13 +25,16 @@ export async function GET(request: Request): Promise<NextResponse> {
 
   let instanceContext = "";
   let draftEmojisEnabled = true;
+  let autocompleteEnabled = false;
   try {
     const settings = readInstanceSettings();
     instanceContext = settings.instance_context;
     draftEmojisEnabled = settings.draft_emojis_enabled;
+    autocompleteEnabled = settings.autocomplete_enabled;
   } catch {
     instanceContext = "";
     draftEmojisEnabled = true;
+    autocompleteEnabled = false;
   }
 
   if (process.env.TRIAGE_MOCK === "true") {
@@ -47,6 +50,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       memory: mockChatMemory(conversationId),
       instanceContext,
       draftEmojisEnabled,
+      autocompleteEnabled,
     });
   }
   if (isBackendConfigured()) {
@@ -59,7 +63,13 @@ export async function GET(request: Request): Promise<NextResponse> {
         );
       }
       const memory = localChatMemory(conversationId);
-      return NextResponse.json({ messages, memory, instanceContext, draftEmojisEnabled });
+      return NextResponse.json({
+        messages,
+        memory,
+        instanceContext,
+        draftEmojisEnabled,
+        autocompleteEnabled,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown backend error";
       console.error("[thread] WhatsApp backend fetch failed:", message);
@@ -90,5 +100,6 @@ export async function GET(request: Request): Promise<NextResponse> {
   return NextResponse.json({
     messages: (data ?? []) as ThreadMessage[],
     memory: null as ChatMemorySummary | null,
+    autocompleteEnabled,
   });
 }

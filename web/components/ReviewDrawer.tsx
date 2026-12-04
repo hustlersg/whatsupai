@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatMemorySummary,
   DashboardCard,
   QuotedMessageRef,
   ThreadMessage,
 } from "@/lib/dashboard";
+import GhostAutocompleteTextarea from "@/components/GhostAutocompleteTextarea";
 import {
   canJumpToQuotedInThread,
   msgDomKey,
@@ -23,6 +24,8 @@ interface Props {
   memory: ChatMemorySummary | null;
   instanceContext: string;
   draftEmojisEnabled: boolean;
+  /** Opt-in inline ghost-text autocomplete (K4b); off until /api/dashboard/thread says true. */
+  autocompleteEnabled?: boolean;
   onDraftEmojisChanged: (enabled: boolean) => void;
   /** Called after a successful PUT /api/memory with the persisted memory. */
   onMemorySaved: (memory: ChatMemorySummary) => void | Promise<void>;
@@ -89,6 +92,7 @@ export default function ReviewDrawer({
   memory,
   instanceContext,
   draftEmojisEnabled,
+  autocompleteEnabled = false,
   onDraftEmojisChanged,
   onMemorySaved,
   onRegenerated,
@@ -243,11 +247,24 @@ export default function ReviewDrawer({
   };
 
   const canApproveOrDismiss = card.kind === "triage" && card.status === "pending_approval";
-  const canHandle = card.status === "pending_approval" || card.status === "waiting_on_client";
+  const canHandle =
+    card.status === "pending_approval" ||
+    card.status === "waiting_on_client" ||
+    card.status === "action_needed";
   const hasActions = canApproveOrDismiss || canHandle;
   const statusPill = !hasActions ? STATUS_PILLS[card.status] : null;
   const draftOptions = (card.draftOptions ?? []).filter(
     (opt) => typeof opt?.label === "string" && typeof opt?.text === "string",
+  );
+
+  // Bounded conversation context for the inline ghost-text autocomplete (K4b).
+  const recentMessagesForAutocomplete = useMemo(
+    () =>
+      thread.slice(-12).map((m) => ({
+        direction: m.direction === "outbound" ? ("outbound" as const) : ("inbound" as const),
+        content: m.content.slice(0, 400),
+      })),
+    [thread],
   );
 
   // ---- Per-chat custom instructions + Refresh Context & Memory / Refresh Drafts ----
@@ -498,6 +515,7 @@ export default function ReviewDrawer({
           chatInstructions: chatInstructionsDraft,
           includeEmojis,
           mode,
+          ...(mode !== "stage1" ? { expectedBoardVersion: card.boardVersion ?? 0 } : {}),
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -507,6 +525,7 @@ export default function ReviewDrawer({
         instanceContext?: string;
         chatInstructions?: string;
         draftEmojisEnabled?: boolean;
+        boardVersionConflict?: boolean;
         warning?: string;
         message?: string;
       };
@@ -518,6 +537,19 @@ export default function ReviewDrawer({
       }
       lastSyncedInstructionsRef.current =
         typeof body.chatInstructions === "string" ? body.chatInstructions : chatInstructionsDraft;
+      if (body.boardVersionConflict) {
+        const msg =
+          body.warning ?? "Board state changed during draft generation — refresh and retry";
+        if (isStage2) setDraftsError(msg);
+        else setRegenError(msg);
+        await onRegenerated(
+          null,
+          body.memory ?? null,
+          typeof body.instanceContext === "string" ? body.instanceContext : instanceContext,
+          typeof body.draftEmojisEnabled === "boolean" ? body.draftEmojisEnabled : includeEmojis,
+        );
+        return;
+      }
       if (body.warning) {
         const msg = `AI model fell back to mock/heuristics — ${body.warning}. Try switching to a faster model (e.g. gemini-3.5-flash-lite or gemini-3.8-flash) in Settings.`;
         if (isStage2) setDraftsError(msg);
@@ -1288,15 +1320,27 @@ export default function ReviewDrawer({
                       metaSize={Math.max(10, fontSize - 2)}
                       subSize={Math.max(11, fontSize - 1)}
                     />
-                    <textarea
+                    <GhostAutocompleteTextarea
                       id="drawer-draft"
+                      field="draft"
+                      enabled={Boolean(autocompleteEnabled)}
+                      conversationId={card.conversationId}
+                      triageId={card.triageId}
                       rows={compact ? 2 : 3}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       style={bodyTextStyle}
-                      className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                      className={`w-full border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
                         compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
                       }`}
+                      recentMessages={recentMessagesForAutocomplete}
+                      memorySummary={overallSummaryText.slice(0, 1000)}
+                      quotedKey={
+                        quotedTarget ? `${quotedTarget.id}:${quotedTarget.fromMe ? 1 : 0}` : undefined
+                      }
+                      quotedText={quotedTarget?.text?.slice(0, 500)}
+                      customInstructions={chatInstructionsDraft.slice(0, 2000)}
+                      includeEmojis={includeEmojis}
                     />
                   </section>
 
@@ -1367,22 +1411,34 @@ export default function ReviewDrawer({
                         metaSize={Math.max(10, fontSize - 2)}
                         subSize={Math.max(11, fontSize - 1)}
                       />
-                      <textarea
+                      <GhostAutocompleteTextarea
                         id="drawer-followup"
+                        field="followup"
+                        enabled={Boolean(autocompleteEnabled)}
+                        conversationId={card.conversationId}
+                        triageId={card.triageId}
                         rows={compact ? 2 : 3}
                         value={followUp}
                         onChange={(e) => setFollowUp(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
+                          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                             e.preventDefault();
                             void sendFollowUpNow();
                           }
                         }}
                         style={bodyTextStyle}
                         placeholder="Type a follow-up WhatsApp message… (Enter to send, Shift+Enter for newline)"
-                        className={`w-full bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
+                        className={`w-full border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium shadow-sm ${
                           compact ? "p-2 leading-snug" : "p-2.5 leading-relaxed"
                         }`}
+                        recentMessages={recentMessagesForAutocomplete}
+                        memorySummary={overallSummaryText.slice(0, 1000)}
+                        quotedKey={
+                          quotedTarget ? `${quotedTarget.id}:${quotedTarget.fromMe ? 1 : 0}` : undefined
+                        }
+                        quotedText={quotedTarget?.text?.slice(0, 500)}
+                        customInstructions={chatInstructionsDraft.slice(0, 2000)}
+                        includeEmojis={includeEmojis}
                       />
                     </section>
                   </div>

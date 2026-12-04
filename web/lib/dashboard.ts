@@ -34,6 +34,14 @@ export const MISSING_ENV_MESSAGE =
   "Supabase is not configured. Copy web/.env.example to web/.env.local and set " +
   "NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY.";
 
+/**
+ * Kanban board column ids (K2a). Shared by the single-column projection
+ * (board-projection.ts), `conversation_board_state.manual_column`, and
+ * `POST /api/board/move` so the UI, projection, and persistence layer all
+ * speak the same four-column vocabulary.
+ */
+export type BoardColumnId = "action" | "pending" | "handled" | "dismissed";
+
 export interface ListingChip {
   ref_tag?: string;
   title?: string;
@@ -77,6 +85,24 @@ export interface ChatMemorySummary {
   updated_at: string;
 }
 
+/**
+ * Browser-safe shadow-mode decision summary (K3): the latest
+ * `triage_shadow_decisions` row for a conversation, projected onto its card.
+ * Probabilities come from the calibrated `noul` outputs (P(spam)/P(attention),
+ * 0..1); `errorCode` is set when the classifier failed (safety block, rate
+ * limit, timeout, …) and no probabilities were recorded. Shadow mode NEVER
+ * hides or moves cards — the UI renders this as a subtle badge only.
+ */
+export interface ShadowDecisionSummary {
+  model: string;
+  source: string;
+  isSpamProb: number | null;
+  needsAttentionProb: number | null;
+  disposition: string | null;
+  disagreesWithStage2: boolean;
+  errorCode?: string | null;
+}
+
 export interface DashboardCard {
   kind: "triage" | "conversation";
   // triage card fields
@@ -99,6 +125,23 @@ export interface DashboardCard {
   createdAt: string;
   /** Stage 1 per-chat mini-memory (mock + local-backend modes; null in Supabase mode). */
   memory?: ChatMemorySummary | null;
+  /**
+   * `conversation_board_state.board_version` snapshot this card was projected
+   * from (K2a). 0 when the conversation has no manual board state yet — the
+   * optimistic-UI move/undo flow compare-and-sets against this number.
+   */
+  boardVersion?: number;
+  /**
+   * Manual column override (`conversation_board_state.manual_column`) that
+   * placed this card, or null when K1 priority rules alone decided the column.
+   */
+  manualColumn?: BoardColumnId | null;
+  /**
+   * Shadow-mode spam/decision summary for the conversation's latest message
+   * (K3), or null when no shadow decision exists. Advisory only — never
+   * affects column placement or card actions.
+   */
+  shadowDecision?: ShadowDecisionSummary | null;
 }
 
 export interface DashboardPayload {
@@ -109,6 +152,8 @@ export interface DashboardPayload {
   contacts: DashboardContact[];
   /** All-chats viewer; populated by mock and local-backend modes only. */
   chats?: ChatSummary[];
+  /** False in legacy Supabase mode where POST /api/board/move is unsupported. */
+  boardMovesSupported?: boolean;
 }
 
 export interface ChatSummary {

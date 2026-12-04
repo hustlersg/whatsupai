@@ -51,11 +51,31 @@ Keeping `whatsapp.db` (daemon-owned) separate from `crm.db` (web-owned) preserve
 ### Dashboard UX & Media Phasing
 
 - **Review Drawer & Approve Safety:** Displays chat history, editable per-chat mini-memory notes, structured triage extraction, and **2–3 clickable reply option pills** that populate the editable draft textarea before **Approve & Send to WhatsApp**. Approval executes an atomic SQLite compare-and-set (`WHERE id = ? AND status = 'pending_approval'`) returning `409` on double-click or superseded cards, resets the drawer `busy` flag on send failure, and supports **Mark Handled** (`closed`).
+- **Single-Column Kanban Projection, Replay-Safe Moves & Reopen (`K1`–`K2d`):**
+  - **One card per conversation:** A shared pure projection (`projectBoardColumns`) assigns each conversation to at most one column (`Action Needed`, `Pending on Recipient`, `Scheduled / Handled`, `Dismissed / Spam`) and at most one card per column across local SQLite and mock modes, emitting column-consistent `kind` and `status` so moved cards never expose one-click **Approve & Send** outside `Action Needed`. `Mark Handled` closes the conversation without leaking cards into `Dismissed / Spam`.
+  - **Replay-safe regeneration & reopen:** `upsertRegeneratedTriageAtomic` and `mockRegenerateConversation` never mutate an `approved` triage row back to `pending_approval`. `outbox` carries an additive nullable `triage_id` column as defense-in-depth against duplicate sends. Reopening a conversation into `Action Needed` creates a fresh synthetic working row (`created_at = now()`) while keeping historical `approved` rows immutable.
+  - **Reversible workflow moves (`POST /api/board/move`):** Backed by `conversation_board_state` (`conversation_id` PK, `manual_column`, `moved_at`, `board_version`, `manual_triage_id`, `updated_at`) with compare-and-set on `board_version`. Manual moves win unless a newer inbound triage row (`created_at > moved_at`), newer outbound message (`messageIso > moved_at`), or explicit user-triggered regeneration arrives; `reconcileOutboundMessage` skips older outbound messages so board sweeps never undo a manual reopen. Moving never sends a WhatsApp message; moving into `Action Needed` without an active draft triggers AI draft generation fenced by `board_version` so **Undo** cancels/ignores stale generation. Desktop cards support native HTML5 drag-and-drop (zero new npm dependencies) alongside a compact `Move to…` menu for keyboard/touch accessibility (WCAG 2.2 SC 2.5.7) and an Undo toast.
+- **Shadow-Mode Spam & Decision Routing (`K3`):**
+  - Additive `triage_shadow_decisions` table (`UNIQUE(message_id, criteria_version, model)`) records Stage 2 `spam_noise` + P1 signals and, when explicitly opted in via `shadow_decision_enabled`, calls Gemini Decisions API (`POST /v1beta/decisions`, model `gemini-decision-1`, `x-goog-api-key` header redacted in `secrets.ts`) outside the per-conversation triage queue after inbound persistence.
+  - Shadow mode logs calibrated probabilities (`noul` spam/attention + `choice` disposition) and renders a subtle shadow badge without auto-hiding cards or failing inbound triage on API errors, rate limits, or safety blocks. Includes a free-tier Gemini data-use notice.
+- **Opt-In Inline Ghost-Text Autocomplete (`K4a`–`K4c`):**
+  - Dedicated `autocomplete` role in `settings` (`autocomplete_enabled` default `false` with free-tier Gemini data-use notice, `autocomplete_provider` defaulting to `gemini` when `GEMINI_API_KEY` is configured, `autocomplete_model` defaulting to `gemini-3.5-flash-lite`) exposed in Settings alongside Stage 1 and Stage 2.
+  - Stateless `POST /api/triage/autocomplete` endpoint outside the conversation queue using a dedicated plain-text Gemini/mock adapter (`4s` timeout, zero retries, caller `AbortSignal`, `maxOutputTokens: 48`, uppercase `thinkingLevel: "MINIMAL"` on Gemini 3+ models, bounded input context).
+  - Mirror-synced ghost-text overlay on both `#drawer-draft` (pending cards) and `#drawer-followup` (non-pending cards) with `500ms` debounce, single in-flight `AbortController`, request fingerprinting (`conversationId`, `triageId`, field, text, quote target, custom instructions, emoji flag), `Tab` + mobile tap-to-accept chip, `Shift+Tab` focus navigation, inactivity expiry, and `Escape` preserved to close the drawer.
 - **Media & Voice Phasing:**
   1. **Text Core first:** Text messages, per-chat mini-memory, 2–3 reply options, and 7-day `message_raw` retention.
   2. **Images next:** Daemon downloads images via `downloadMediaMessage` to `<DATA_DIR>/media/` (7-day default retention); Next.js serves previews safely; Node converts images to Base64 natively and attaches image content blocks to Stage 1/2 only when the selected model supports `vision`.
   3. **Voice ASR after Linux deploy:** Transcribe `.ogg`/Opus voice notes via configured cloud API (OpenAI Whisper or Gemini audio) from Node first, with optional local Linux `faster-whisper` later; feed transcripts into the text pipeline.
   4. **Video:** Ignored (caption and `[video]` placeholder only).
+
+### Research Rationale & Deferred Evaluation
+
+- **Classification is not workflow:** Topic/category, P1–P5 urgency, and board placement are independent. Recognizing `spam_noise` or P1 does not authorize hiding a conversation. An acknowledgment such as "ok" or "thanks" may relate to an unresolved request or active commitment; no-reply-needed is not equivalent to spam.
+- **One authoritative classifier:** Stage 2 retains ownership of topic, urgency, and drafts; Decisions probabilities and suggested disposition remain advisory. Decisions questions are independent, so any future routing policy must reconcile conflicts and allow abstention. Manual moves correct workflow only: they do not retrain the model, erase history, block contacts, or create calendar events.
+- **Safety before automatic routing:** A future pre-triage gate or automatic dismissal requires separately approved policy and labeled evaluation. False spam positives are more costly than leaving junk visible; probability/confidence alone is not an accuracy guarantee. Preserve outstanding unanswered requests and useful memory, and never hide a conversation because of a malformed, conflicting, safety-blocked, timed-out, or rate-limited result.
+- **Privacy, quotas, and cost:** Gemini unpaid-service terms can permit product-improvement use and human review; minimize context and use a suitable paid project for sensitive customer chats. Provider quotas can be shared across WhatsApp instances in the same project, and aborting a request does not guarantee billing stops. Historical price and quota estimates are not deployment guarantees; verify current provider terms before production rollout.
+
+Research references: [Decisions API](https://ai.google.dev/gemini-api/docs/decisions-api), [Gemini terms](https://ai.google.dev/gemini-api/docs/terms), [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), and [WCAG non-drag alternatives](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements.html). The approved native drag-and-drop + Move menu design, both-composer autocomplete scope, and Escape-to-close behavior supersede the earlier feasibility proposals.
 
 ### Deferred / Low-Priority Cloud Hybrid (Preserved from MVP)
 
@@ -78,6 +98,11 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
    - Pure SemVer + channel + pagination + Ed25519 manifest verification unit checks via `--test-updater-u1`.
    - Generation-scoped startup ordering probe proving the passive launch check fires strictly after `/api/health` returns `200` (and is suppressed on failed/stopped auto-start), plus `verifyLayoutGeometry()` and PNG snapshots at `740×600` via `--test-updater-u2 --render-preview`.
    - Real mounted `.dmg` swap + negative rejection (tampered `.sha256`, wrong tag/signer, read-only/translocated path) + rollback + elevated-command quoting/execution probes against a disposable `.app` target via `--test-updater-u3`.
+7. **Kanban Projection, Moves, Shadow Decisions & Autocomplete Seams (`K1`–`K4c`):**
+   - Pure `projectBoardColumns` unit checks (zero runtime `@/` imports so Node runs directly in `verify-invariants.mjs` Part 1) verifying single-column/single-card invariants, `Mark Handled` non-leakage, `moved_at` precedence, and column-consistent card status.
+   - Replay-safety and CAS move probes (`approve → Refresh Drafts / Reopen → approve` returning `409` with 1 outbox row; `POST /api/board/move` across all 4 columns surviving sweeps/SSE; `board_version` fencing against Undo races).
+   - Shadow-decision idempotency and error-isolation probes (`UNIQUE(message_id, criteria_version, model)`, 400/429/offline resilience) plus stateless autocomplete endpoint abort/mock/fingerprint checks and live browser verification across desktop, mobile, `#drawer-draft`, and `#drawer-followup` with zero console errors.
+   - Live Gemini classification accuracy and pause-to-suggestion latency remain unmeasured; deterministic mock demos and synthetic provider fixtures do not establish production accuracy or the `<= 1.5s` p95 latency target. Before automatic routing, evaluate labeled business inquiries (including loan/bank language), acknowledgments, active commitments, old/new inbound messages, mixed-language and media-only messages, and classifier-manipulation attempts; report spam precision and coverage with sample counts. Real-provider evaluation needs separate approval for its data and spend.
 
 ---
 
@@ -103,12 +128,18 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
 - **U1:** Version stamping (`WhatsUpAIReleaseTag` + `WhatsUpAIGitHubRepo` in `Info.plist`), backward-compatible `includePrereleases` config, SemVer + paginated GitHub Releases client, and Ed25519 manifest signing/verification.
 - **U2:** Compact Update Bar UI, generation-scoped post-engine passive check ordering, `verifyLayoutGeometry()` + snapshot failure checks.
 - **U3:** Preflight guards (read-only `.dmg` / App Translocation / symlink refusal), `.dmg` mount/verify, `stopLocalPreview()`, same-volume recoverable swap + narrow `osascript` admin fallback + normal-user relaunch & rollback.
+- **K1:** Single-column board projection (`projectBoardColumns`), rename 4th column to **Dismissed / Spam**, fix `Mark Handled` leakage, and enforce replay-safe regeneration/approval (`outbox.triage_id` + immutable `approved` rows).
+- **K2a–K2d:** `conversation_board_state` (`moved_at`, `board_version`), `POST /api/board/move`, board-aware `reconcileOutboundMessage`, `Move to…` menu + Undo toast, native HTML5 drag-and-drop, and `board_version`-fenced reopen + auto-draft generation.
+- **K3:** Shadow-mode spam/decision classifier (`triage_shadow_decisions`, opt-in `gemini-decision-1` adapter, shadow badge).
+- **K4a–K4c:** Opt-in inline ghost-text autocomplete (`autocomplete_*` settings, Gemini Flash-Lite plain-text adapter, `POST /api/triage/autocomplete`, mirror overlay on `#drawer-draft` and `#drawer-followup`, `Tab` + tap-to-accept chip).
 
 ---
 
 ## Out of Scope
 
-- Public `/c/[slug]` NFC card deployment and live Supabase Postgres sync worker (schema alignment preserved for future sync).
+- Public `/c/[slug]` NFC card deployment and live Supabase Postgres sync worker (schema alignment preserved for future sync; drag-and-drop moves and autocomplete target local SQLite + mock modes).
+- Automatic hiding/dismissal or pre-triage generation skipping based on classifier results (deferred until separately approved labeled false-positive evaluation and outstanding-request safeguards justify enabling auto-routing).
+- Non-Gemini autocomplete providers in v1 (Gemini + Mock first; other providers can be added later), arbitrary mid-text completions, and per-instance provider request budgets.
 - Targeted Broadcast / batch messaging (deferred until multi-instance core is proven on Linux).
 - Per-user individual Next.js login accounts and per-person approval audit logs (shared Caddy login covers team access for now).
 - Video file downloading or video LLM processing (captions/placeholders only).

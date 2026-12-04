@@ -1,4 +1,5 @@
 import type {
+  BoardColumnId,
   ChatMemorySummary,
   ChatSummary,
   DashboardCard,
@@ -7,8 +8,16 @@ import type {
   DraftOption,
   QuotedMessagePreview,
   QuotedMessageRef,
+  ShadowDecisionSummary,
   ThreadMessage,
 } from "@/lib/dashboard";
+import {
+  buildTriageCard,
+  conversationColumn,
+  projectBoardColumns,
+  type BoardStateSnapshot,
+  type BoardTriageRecord,
+} from "@/lib/board-projection";
 import { mockTriageResult, type TriageResult } from "@/lib/triage";
 import { mockMemoryUpdate } from "@/lib/memory";
 import { readInstanceSettings, writeInstanceSettings } from "@/lib/settings";
@@ -385,12 +394,18 @@ function makeMemories(): Record<string, ChatMemorySummary> {
   };
 }
 
+export interface MockBoardState extends BoardStateSnapshot {
+  auto_draft_from_version?: number | null;
+}
+
 export interface MockState {
   contacts: DashboardContact[];
   conversations: MockConversation[];
   triage: MockTriageRecord[];
   threads: Record<string, ThreadMessage[]>;
   memories: Record<string, ChatMemorySummary>;
+  /** K2a manual board state per conversation (moved_at / board_version). */
+  boardStates: Record<string, MockBoardState>;
   seq: number;
 }
 
@@ -404,41 +419,83 @@ export function mockState(): MockState {
       triage: makeTriage(),
       threads: makeThreads(),
       memories: makeMemories(),
+      boardStates: {},
       seq: 0,
     };
   }
   return state;
 }
 
-function cardFromTriage(row: MockTriageRecord, status: string): DashboardCard {
-  const s = mockState();
-  const conversation = s.conversations.find((c) => c.id === row.conversation_id);
-  const contact = conversation?.contact ?? null;
-  const entities = row.extracted_entities;
-  const refTag =
-    entities && typeof entities === "object" && "ref_tag" in entities
-      ? String(entities.ref_tag ?? "") || null
-      : null;
-  return {
-    kind: "triage",
-    triageId: row.id,
-    conversationId: row.conversation_id,
-    status,
-    displayName: contact?.display_name ?? null,
-    phone: contact?.phone ?? null,
-    senderRole: contact?.sender_role ?? null,
-    refTag,
-    category: row.category,
-    urgencyScore: row.urgency_score,
-    entities,
-    summary: row.summary,
-    recommendedAction: row.recommended_action,
-    draftReply: row.draft_reply,
-    draftOptions: row.draft_options?.length ? row.draft_options : null,
-    rawMessage: row.message,
-    createdAt: row.created_at,
-    memory: s.memories[row.conversation_id] ?? null,
+/** Advance (or create) one conversation's board state; returns the snapshot. */
+function advanceBoardState(
+  s: MockState,
+  conversationId: string,
+  manualColumn: BoardColumnId,
+  movedAt: string,
+  autoDraftFromVersion?: number | null,
+): MockBoardState {
+  const next: MockBoardState = {
+    manual_column: manualColumn,
+    moved_at: movedAt,
+    board_version: (s.boardStates[conversationId]?.board_version ?? 0) + 1,
+    auto_draft_from_version: autoDraftFromVersion ?? null,
   };
+  s.boardStates[conversationId] = next;
+  return next;
+}
+
+/** Project a mock triage record into the shared board-projection shape (K1). */
+function toBoardRecord(row: MockTriageRecord): BoardTriageRecord {
+  return {
+    id: row.id,
+    conversation_id: row.conversation_id,
+    status: row.status,
+    category: row.category,
+    urgency_score: row.urgency_score,
+    extracted_entities: row.extracted_entities,
+    summary: row.summary,
+    recommended_action: row.recommended_action,
+    draft_reply: row.draft_reply,
+    draft_options: row.draft_options,
+    raw_message: row.message,
+    created_at: row.created_at,
+  };
+}
+
+/**
+ * K3 shadow mode (deterministic mock): the Gemini Decisions API runs against
+ * the two spam fixtures so the shadow badge is visible and testable in Mock
+ * Mode without any network. Both agree with Stage 2's `spam_noise` call —
+ * disagreement styling comes from real rows only.
+ */
+const MOCK_SHADOW_DECISIONS: Record<string, ShadowDecisionSummary> = {
+  "conv-spam": {
+    model: "gemini-decision-1",
+    source: "gemini",
+    isSpamProb: 0.96,
+    needsAttentionProb: 0.04,
+    disposition: "spam_noise",
+    disagreesWithStage2: false,
+    errorCode: null,
+  },
+  "conv-spam-old": {
+    model: "gemini-decision-1",
+    source: "gemini",
+    isSpamProb: 0.98,
+    needsAttentionProb: 0.02,
+    disposition: "spam_noise",
+    disagreesWithStage2: false,
+    errorCode: null,
+  },
+};
+
+function attachMockShadowDecisions(
+  cards: DashboardCard[],
+): DashboardCard[] {
+  return cards.map((card) => ({
+    ...card,
+    shadowDecision: MOCK_SHADOW_DECISIONS[card.conversationId] ?? null,
+  }));
 }
 
 function mockChats(): ChatSummary[] {
@@ -462,40 +519,58 @@ function mockChats(): ChatSummary[] {
 
 export function mockDashboardPayload(): DashboardPayload {
   const s = mockState();
-  const actionNeeded = s.triage
-    .filter((r) => r.status === "pending_approval")
-    .map((r) => cardFromTriage(r, "pending_approval"))
-    .sort((a, b) => (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt));
-  const dismissed = s.triage
-    .filter((r) => r.status === "dismissed")
-    .map((r) => cardFromTriage(r, "dismissed"));
-  const waitingOnClient = s.conversations
-    .filter((r) => r.status === "waiting_on_client")
-    .map((r): DashboardCard => ({
-      kind: "conversation",
-      conversationId: r.id,
-      status: "waiting_on_client",
-      displayName: r.contact.display_name,
-      phone: r.contact.phone,
-      senderRole: r.contact.sender_role,
-      refTag: null,
-      createdAt: r.last_message_at,
-      memory: s.memories[r.id] ?? null,
-    }));
-  const handled = s.conversations
-    .filter((r) => r.status === "closed")
-    .map((r): DashboardCard => ({
-      kind: "conversation",
-      conversationId: r.id,
-      status: "closed",
-      displayName: r.contact.display_name,
-      phone: r.contact.phone,
-      senderRole: r.contact.sender_role,
-      refTag: null,
-      createdAt: r.last_message_at,
-      memory: s.memories[r.id] ?? null,
-    }));
-  return { actionNeeded, waitingOnClient, handled, dismissed, contacts: s.contacts, chats: mockChats() };
+  // K2a: conversations moved while they had no conversation row yet (orphan
+  // triage history) still surface — synthesize their board-state-governed row.
+  const conversationIds = new Set(s.conversations.map((c) => c.id));
+  const movedOrphans = Object.entries(s.boardStates)
+    .filter(([id]) => !conversationIds.has(id))
+    .map(([id, boardState]) => {
+      const latest = [...s.triage]
+        .filter((r) => r.conversation_id === id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+      const contact =
+        s.contacts.find((c) => c.id === id) ?? {
+          id,
+          display_name: id,
+          phone: null,
+          sender_role: null,
+          first_ref_tag: null,
+          persona: {},
+          created_at: latest?.created_at ?? boardState.moved_at,
+        };
+      return {
+        id,
+        status: "unprocessed" as const,
+        last_message_at: latest?.created_at ?? boardState.moved_at,
+        created_at: latest?.created_at ?? boardState.moved_at,
+        contact,
+      };
+    });
+
+  // Single-column-per-conversation projection shared with the local backend
+  // (K1/K2a): every conversation lands in at most one column, never duplicated.
+  const projection = projectBoardColumns({
+    conversations: [...s.conversations, ...movedOrphans].map((conv) => ({
+      id: conv.id,
+      status: conv.status,
+      last_message_at: conv.last_message_at,
+      contact: conv.contact,
+      memory: s.memories[conv.id] ?? null,
+      boardState: s.boardStates[conv.id] ?? null,
+    })),
+    triageRecords: s.triage.map(toBoardRecord),
+    contactFor: (conversationId) =>
+      s.conversations.find((c) => c.id === conversationId)?.contact ?? null,
+    memoryFor: (conversationId) => s.memories[conversationId] ?? null,
+  });
+  return {
+    actionNeeded: attachMockShadowDecisions(projection.actionNeeded),
+    waitingOnClient: attachMockShadowDecisions(projection.waitingOnClient),
+    handled: attachMockShadowDecisions(projection.handled),
+    dismissed: attachMockShadowDecisions(projection.dismissed),
+    contacts: s.contacts,
+    chats: mockChats(),
+  };
 }
 
 export function mockThreadMessages(conversationId: string): ThreadMessage[] | null {
@@ -561,12 +636,16 @@ export function mockRegenerateConversation(
   stage2Only?: boolean,
   mode?: "both" | "stage1" | "stage2",
   includeEmojis?: boolean,
+  expectedBoardVersion?: number,
 ): {
   card: DashboardCard | null;
   memory: ChatMemorySummary | null;
   instanceContext: string;
   chatInstructions: string;
   draftEmojisEnabled: boolean;
+  /** K2d: true when the board_version fence lost — no draft was written. */
+  boardVersionConflict?: boolean;
+  warning?: string;
 } | null {
   const s = mockState();
   const conv = s.conversations.find((c) => c.id === conversationId);
@@ -674,8 +753,21 @@ export function mockRegenerateConversation(
 
   if (effectiveMode === "stage1") {
     notifyListeners();
+    const stage1Card = record
+      ? buildTriageCard(
+          toBoardRecord(record),
+          conv.contact,
+          record.status,
+          updatedMem,
+          s.boardStates[conversationId]?.board_version ?? 0,
+          s.boardStates[conversationId]?.manual_column ?? null,
+        )
+      : null;
     return {
-      card: record ? cardFromTriage(record, record.status) : null,
+      // K3: the card carries the conversation's latest shadow decision.
+      card: stage1Card
+        ? { ...stage1Card, shadowDecision: MOCK_SHADOW_DECISIONS[conversationId] ?? null }
+        : null,
       memory: updatedMem,
       instanceContext: effectiveContext,
       chatInstructions: effectiveChatInstructions,
@@ -687,43 +779,79 @@ export function mockRegenerateConversation(
   const latestText = latestInbound?.content ?? thread[thread.length - 1]?.content ?? "";
   const triage = mockTriageResult(latestText, { includeEmojis: effectiveIncludeEmojis });
 
-  if (!record) {
+  // K2d board_version fence: drop the stale generation when the board moved
+  // since the caller observed it (Undo wins over in-flight draft generation).
+  const existingBoardVersion = s.boardStates[conversationId]?.board_version ?? 0;
+  if (
+    expectedBoardVersion !== undefined &&
+    existingBoardVersion !== expectedBoardVersion
+  ) {
+    notifyListeners();
+    return {
+      card: null,
+      memory: updatedMem,
+      instanceContext: effectiveContext,
+      chatInstructions: effectiveChatInstructions,
+      draftEmojisEnabled: effectiveIncludeEmojis,
+      boardVersionConflict: true,
+      warning: "Board state changed during draft generation — refresh and retry",
+    };
+  }
+
+  // Replay-safe reopen (K1): a historical approved / dismissed / superseded
+  // record is NEVER mutated back to pending_approval. Refresh the
+  // conversation's existing pending working record in place; otherwise
+  // create a fresh reopen record (id "t-reopen-*", created_at = now).
+  const contextEntities = combinedNote ? { context: combinedNote.slice(0, 60) } : {};
+  const summary = combinedNote
+    ? `${triage.summary} (Context: ${combinedNote.slice(0, 60)})`
+    : triage.summary;
+  let working = s.triage.find(
+    (r) => r.conversation_id === conversationId && r.status === "pending_approval",
+  );
+  if (working) {
+    working.category = triage.category;
+    working.urgency_score = triage.urgency;
+    working.extracted_entities = { ...triage.extracted_entities, ...contextEntities, mock: true };
+    working.summary = summary;
+    working.recommended_action = triage.recommended_action;
+    working.draft_reply = triage.draft_reply;
+    working.draft_options = triage.draft_replies;
+  } else {
     s.seq += 1;
-    record = {
-      id: `t-regen-${s.seq}`,
+    working = {
+      id: `t-reopen-${s.seq}`,
       conversation_id: conversationId,
       status: "pending_approval",
       category: triage.category,
       urgency_score: triage.urgency,
-      extracted_entities: { ...triage.extracted_entities, mock: true },
-      summary: triage.summary,
+      extracted_entities: { ...triage.extracted_entities, ...contextEntities, mock: true },
+      summary,
       recommended_action: triage.recommended_action,
       draft_reply: triage.draft_reply,
       draft_options: triage.draft_replies,
       created_at: nowIso,
       message: latestText,
     };
-    s.triage.push(record);
-  } else {
-    record.status = "pending_approval";
-    record.category = triage.category;
-    record.urgency_score = triage.urgency;
-    record.extracted_entities = {
-      ...triage.extracted_entities,
-      ...(combinedNote ? { context: combinedNote.slice(0, 60) } : {}),
-      mock: true,
-    };
-    record.summary = combinedNote
-      ? `${triage.summary} (Context: ${combinedNote.slice(0, 60)})`
-      : triage.summary;
-    record.recommended_action = triage.recommended_action;
-    record.draft_reply = triage.draft_reply;
-    record.draft_options = triage.draft_replies;
+    s.triage.push(working);
   }
   conv.status = "action_needed";
+  advanceBoardState(s, conversationId, "action", nowIso, expectedBoardVersion ?? null);
   notifyListeners();
+  // K2a/K2d: stamp the regenerated card with the board snapshot it was
+  // generated against (post-reopen "action" state) so the UI's next move /
+  // regenerate fences against the version this draft actually observed.
+  const regeneratedCard = buildTriageCard(
+    toBoardRecord(working),
+    conv.contact,
+    "pending_approval",
+    updatedMem,
+    s.boardStates[conversationId]?.board_version ?? 0,
+    s.boardStates[conversationId]?.manual_column ?? null,
+  );
   return {
-    card: cardFromTriage(record, "pending_approval"),
+    // K3: the card carries the conversation's latest shadow decision.
+    card: { ...regeneratedCard, shadowDecision: MOCK_SHADOW_DECISIONS[conversationId] ?? null },
     memory: updatedMem,
     instanceContext: effectiveContext,
     chatInstructions: effectiveChatInstructions,
@@ -765,16 +893,27 @@ export function mockTriageAction(
   triageId: string,
   draftText?: string,
   quoted?: QuotedMessageRef,
-): { ok: true; sentMessage?: ThreadMessage } | { ok: false; status: 404 | 400 | 500; message: string } {
+): { ok: true; sentMessage?: ThreadMessage } | { ok: false; status: 404 | 400 | 409 | 500; message: string } {
   const s = mockState();
   const record = s.triage.find((r) => r.id === triageId);
   if (!record) return { ok: false, status: 404, message: "Triage record not found" };
+  // Idempotency guard BEFORE any write: a record that already left
+  // pending_approval (approved / dismissed / superseded) must never act again.
+  if (record.status !== "pending_approval") {
+    return {
+      ok: false,
+      status: 409,
+      message: `Triage record already processed (${record.status})`,
+    };
+  }
   const conversation = s.conversations.find((c) => c.id === record.conversation_id);
   if (!conversation || !conversation.contact?.phone) {
     return { ok: false, status: 500, message: "Cannot resolve recipient phone for this conversation" };
   }
   if (action === "dismiss") {
     record.status = "dismissed";
+    // K2a: a dismissal is a board transition (parity with dismissTriageAtomic).
+    advanceBoardState(s, record.conversation_id, "dismissed", new Date().toISOString());
     notifyListeners();
     return { ok: true };
   }
@@ -803,6 +942,8 @@ export function mockTriageAction(
   record.status = "approved";
   conversation.status = "waiting_on_client";
   conversation.last_message_at = nowIso;
+  // K2a: an approval is a board transition too (parity with approveTriageAtomic).
+  advanceBoardState(s, record.conversation_id, "pending", nowIso);
   notifyListeners();
   return { ok: true, ...(sentMessage ? { sentMessage } : {}) };
 }
@@ -837,16 +978,237 @@ export function mockSendChatMessage(
   };
   s.threads[conversationId] = [...existingThread, msg];
   conv.last_message_at = nowIso;
-  for (const rec of s.triage) {
-    if (rec.conversation_id === conversationId && rec.status === "pending_approval") {
-      rec.status = "superseded";
+  // K2a board-aware reconcile (parity with reconcileOutboundMessage): a
+  // genuinely newer outbound message supersedes pending drafts and wins the
+  // conversation into Pending on Recipient (even overriding a manual Handled
+  // move); a replayed send at/before moved_at never undoes a manual move or
+  // drops a newer draft.
+  const boardState = s.boardStates[conversationId];
+  if (boardState) {
+    if (nowIso > boardState.moved_at) {
+      for (const rec of s.triage) {
+        if (rec.conversation_id === conversationId && rec.status === "pending_approval") {
+          rec.status = "superseded";
+        }
+      }
+      conv.status = "waiting_on_client";
+      advanceBoardState(s, conversationId, "pending", nowIso);
     }
-  }
-  if (conv.status !== "closed") {
-    conv.status = "waiting_on_client";
+  } else {
+    for (const rec of s.triage) {
+      if (rec.conversation_id === conversationId && rec.status === "pending_approval") {
+        rec.status = "superseded";
+      }
+    }
+    if (conv.status !== "closed") {
+      conv.status = "waiting_on_client";
+      advanceBoardState(s, conversationId, "pending", nowIso);
+    }
   }
   notifyListeners();
   return { ok: true, message: msg };
+}
+
+export interface MockMoveResult {
+  ok: boolean;
+  status: number;
+  code?: string;
+  message?: string;
+  conversationId?: string;
+  targetColumn?: BoardColumnId;
+  previousColumn?: BoardColumnId | null;
+  previousTriageId?: string | null;
+  boardVersion?: number;
+  needsDraft?: boolean;
+  currentVersion?: number;
+  /** Re-projected card after the move (null on failure / when unplaced). */
+  card?: DashboardCard | null;
+}
+
+/**
+ * Move one conversation to a Kanban column in mock mode (K2a) — the exact
+ * contract twin of `moveConversation` / `localMoveConversation`: 404 on
+ * unknown conversations, 409 compare-and-set on `expectedVersion`, Undo
+ * fields (`previousColumn` / `previousTriageId`), `needsDraft` for the
+ * regenerate flow, and a re-projected card. NEVER sends a WhatsApp message.
+ */
+export function mockMoveConversation(
+  conversationId: string,
+  targetColumn: BoardColumnId,
+  opts?: { expectedVersion?: number; restoreTriageId?: string; isUndo?: boolean },
+): MockMoveResult {
+  const s = mockState();
+  let conv = s.conversations.find((c) => c.id === conversationId);
+  if (!conv) {
+    const orphan = s.triage.find((r) => r.conversation_id === conversationId);
+    if (!orphan) {
+      return { ok: false, status: 404, code: "not_found", message: "Conversation not found" };
+    }
+    // Orphan triage history: materialize fallback contact + conversation rows
+    // (parity with crm-db moveConversation; never clobbers persisted names).
+    const nowIso = new Date().toISOString();
+    let contact = s.contacts.find((c) => c.id === conversationId);
+    if (!contact) {
+      contact = {
+        id: conversationId,
+        display_name: conversationId,
+        phone: null,
+        sender_role: "unknown",
+        first_ref_tag: null,
+        persona: {},
+        created_at: nowIso,
+      };
+      s.contacts.push(contact);
+    }
+    conv = {
+      id: conversationId,
+      status: "unprocessed",
+      last_message_at: nowIso,
+      created_at: nowIso,
+      contact,
+    };
+    s.conversations.push(conv);
+  }
+
+  // Project the CURRENT placement BEFORE any mutation (Undo target).
+  const boardState = s.boardStates[conversationId] ?? null;
+  const currentVersion = boardState?.board_version ?? 0;
+  const matchesAutoDraftBase =
+    opts?.isUndo === true &&
+    boardState?.auto_draft_from_version !== null &&
+    boardState?.auto_draft_from_version !== undefined &&
+    opts?.expectedVersion === boardState.auto_draft_from_version;
+  if (
+    opts?.expectedVersion !== undefined &&
+    currentVersion !== opts.expectedVersion &&
+    !matchesAutoDraftBase
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: "version_conflict",
+      currentVersion,
+      message: "Board state changed concurrently — refresh and retry",
+    };
+  }
+  const records = s.triage.filter((r) => r.conversation_id === conversationId);
+  const previousTriageId =
+    [...records]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .find((r) => r.status === "pending_approval")?.id ?? null;
+  const previousColumn = conversationColumn(
+    projectBoardColumns({
+      conversations: [
+        {
+          id: conv.id,
+          status: conv.status,
+          last_message_at: conv.last_message_at,
+          contact: conv.contact,
+          memory: s.memories[conversationId] ?? null,
+          boardState,
+        },
+      ],
+      triageRecords: records.map(toBoardRecord),
+    }),
+    conversationId,
+  );
+
+  const nowIso = new Date().toISOString();
+  let activePendingId: string | null = previousTriageId;
+  let needsDraft = false;
+
+  if (targetColumn === "pending") {
+    for (const rec of records) {
+      if (rec.status === "pending_approval") rec.status = "superseded";
+    }
+    conv.status = "waiting_on_client";
+    activePendingId = null;
+  } else if (targetColumn === "handled") {
+    conv.status = "closed";
+    for (const rec of records) {
+      if (rec.status === "pending_approval") rec.status = "dismissed";
+    }
+    activePendingId = null;
+  } else if (targetColumn === "dismissed") {
+    for (const rec of records) {
+      if (rec.status === "pending_approval") rec.status = "dismissed";
+    }
+    if (conv.status === "action_needed" || conv.status === "closed") {
+      conv.status = "unprocessed";
+    }
+    activePendingId = null;
+  } else {
+    // "action": reopen into Action Needed.
+    conv.status = "action_needed";
+    if (!activePendingId && opts?.restoreTriageId) {
+      const src = records.find((r) => r.id === opts.restoreTriageId);
+      // NEVER resurrect an `approved` row — only dismissed/superseded drafts
+      // restore, and only when no active draft already occupies the slot.
+      if (src && (src.status === "dismissed" || src.status === "superseded")) {
+        s.seq += 1;
+        const reopenId = `t-reopen-${s.seq}`;
+        s.triage.push({
+          id: reopenId,
+          conversation_id: conversationId,
+          status: "pending_approval",
+          category: src.category,
+          urgency_score: src.urgency_score,
+          extracted_entities: src.extracted_entities,
+          summary: src.summary,
+          recommended_action: src.recommended_action,
+          draft_reply: src.draft_reply,
+          draft_options: src.draft_options,
+          created_at: nowIso,
+          message: src.message,
+        });
+        activePendingId = reopenId;
+      } else {
+        needsDraft = true;
+      }
+    } else if (!activePendingId) {
+      // No active draft and nothing to restore — the UI must regenerate
+      // (board_version-fenced, K2d). Never fabricate a fake draft here.
+      needsDraft = true;
+    }
+  }
+
+  const nextBoard = advanceBoardState(s, conversationId, targetColumn, nowIso);
+  const boardVersion = nextBoard.board_version;
+
+  // Re-project the moved conversation so the UI gets the fresh card.
+  const freshRecords = s.triage.filter((r) => r.conversation_id === conversationId);
+  const projection = projectBoardColumns({
+    conversations: [
+      {
+        id: conv.id,
+        status: conv.status,
+        last_message_at: conv.last_message_at,
+        contact: conv.contact,
+        memory: s.memories[conversationId] ?? null,
+        boardState: s.boardStates[conversationId],
+      },
+    ],
+    triageRecords: freshRecords.map(toBoardRecord),
+  });
+  const card =
+    [...projection.actionNeeded, ...projection.waitingOnClient, ...projection.handled, ...projection.dismissed].find(
+      (c) => c.conversationId === conversationId,
+    ) ?? null;
+
+  notifyListeners();
+  return {
+    ok: true,
+    status: 200,
+    conversationId,
+    targetColumn,
+    previousColumn,
+    previousTriageId,
+    boardVersion,
+    needsDraft,
+    card: card
+      ? { ...card, shadowDecision: MOCK_SHADOW_DECISIONS[conversationId] ?? null }
+      : card,
+  };
 }
 
 // ---- In-process SSE emitter shared by triage-action and /api/realtime ----
@@ -960,10 +1322,16 @@ export function addMockTriagedMessage(
     updated_at: nowIso,
   };
 
+  // K2a board-aware inbound parity (recordInboundTriageAtomic): a newer
+  // inbound message wins the conversation back into Action Needed; a stale
+  // catch-up message at/before moved_at lands as historical `superseded` and
+  // never undoes a manual move.
+  const boardState = s.boardStates[conversationId];
+  const staleCatchUp = Boolean(boardState && nowIso <= boardState.moved_at);
   s.triage.push({
     id: messageId,
     conversation_id: conversationId,
-    status: "pending_approval",
+    status: staleCatchUp ? "superseded" : "pending_approval",
     category: result.category,
     urgency_score: result.urgency,
     extracted_entities: { ...result.extracted_entities, mock: true },
@@ -974,5 +1342,8 @@ export function addMockTriagedMessage(
     created_at: nowIso,
     message: content,
   });
+  if (!staleCatchUp) {
+    advanceBoardState(s, conversationId, "action", nowIso);
+  }
   notifyListeners();
 }

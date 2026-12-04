@@ -16,6 +16,9 @@ const regenerateSchema = z.object({
   includeEmojis: z.boolean().optional(),
   stage2Only: z.boolean().optional(),
   mode: z.enum(["both", "stage1", "stage2"]).optional(),
+  // K2d: board_version fence observed by the caller — a concurrent board move
+  // (e.g. Undo) drops the stale generation instead of overwriting the board.
+  expectedBoardVersion: z.number().int().min(0).optional(),
 });
 
 /**
@@ -48,6 +51,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     includeEmojis,
     stage2Only,
     mode,
+    expectedBoardVersion,
   } = parsed.data;
 
   if (process.env.TRIAGE_MOCK === "true") {
@@ -58,6 +62,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       stage2Only,
       mode,
       includeEmojis,
+      expectedBoardVersion,
     );
     if (!result) {
       return NextResponse.json(
@@ -83,6 +88,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       includeEmojis,
       stage2Only,
       mode,
+      expectedBoardVersion,
     });
     return NextResponse.json({ ok: true, ...result });
   } catch (error) {

@@ -14,7 +14,11 @@ import { backendBaseUrl, isBackendConfigured } from "./wa-daemon";
  *
  * All values are stored as strings and coerced at the read boundary; booleans
  * default true (`"false"` is the only false spelling) so a missing key never
- * silently disables images/voice.
+ * silently disables images/voice. The exceptions are `autocomplete_enabled`
+ * and `shadow_decision_enabled` — explicit opt-ins that default FALSE
+ * (`"true"` is the only true spelling): inline ghost text must never start
+ * sending typed drafts to a provider, and the Gemini Decisions API must never
+ * see customer chats, without the operator asking for it.
  */
 
 export interface InstanceSettings {
@@ -26,6 +30,10 @@ export interface InstanceSettings {
   draft_max_tokens: number; // integer 256..65536, default 2048
   asr_provider: string;
   asr_model: string;
+  autocomplete_enabled: boolean; // default FALSE (explicit opt-in — sends typed text upstream)
+  autocomplete_provider: string; // "" = auto-detect (gemini when configured, else mock)
+  autocomplete_model: string; // "" = provider default (gemini-3.5-flash-lite)
+  shadow_decision_enabled: boolean; // default FALSE (explicit opt-in — sends inbound chats to the Gemini Decisions API)
   instance_context: string; // optional per-number instructions/context (blank = generic)
   triage_debounce_seconds: number; // integer 0..300, default 0 (instant)
   ai_history_limit: number; // integer 5..200, default 30 (messages read per AI run)
@@ -53,6 +61,10 @@ export const DEFAULT_INSTANCE_SETTINGS: InstanceSettings = {
   draft_max_tokens: DEFAULT_OUTPUT_TOKENS,
   asr_provider: "",
   asr_model: "",
+  autocomplete_enabled: false,
+  autocomplete_provider: "",
+  autocomplete_model: "",
+  shadow_decision_enabled: false,
   instance_context: "",
   triage_debounce_seconds: 0,
   ai_history_limit: DEFAULT_AI_HISTORY_LIMIT,
@@ -72,6 +84,10 @@ const SETTINGS_KEYS = [
   "draft_max_tokens",
   "asr_provider",
   "asr_model",
+  "autocomplete_enabled",
+  "autocomplete_provider",
+  "autocomplete_model",
+  "shadow_decision_enabled",
   "instance_context",
   "triage_debounce_seconds",
   "ai_history_limit",
@@ -165,6 +181,14 @@ function coerceSettings(raw: Record<string, string>): InstanceSettings {
     draft_max_tokens: parseMaxTokens(raw.draft_max_tokens),
     asr_provider: raw.asr_provider ?? DEFAULT_INSTANCE_SETTINGS.asr_provider,
     asr_model: raw.asr_model ?? DEFAULT_INSTANCE_SETTINGS.asr_model,
+    // Explicit opt-in: "true" is the ONLY true spelling — anything missing or
+    // unexpected keeps inline autocomplete OFF (it sends typed text upstream).
+    autocomplete_enabled: raw.autocomplete_enabled === "true",
+    autocomplete_provider: raw.autocomplete_provider ?? DEFAULT_INSTANCE_SETTINGS.autocomplete_provider,
+    autocomplete_model: raw.autocomplete_model ?? DEFAULT_INSTANCE_SETTINGS.autocomplete_model,
+    // Same explicit-opt-in contract: shadow mode sends inbound chats to the
+    // Gemini Decisions API, so it stays OFF unless the operator asked for it.
+    shadow_decision_enabled: raw.shadow_decision_enabled === "true",
     instance_context: raw.instance_context ?? DEFAULT_INSTANCE_SETTINGS.instance_context,
     triage_debounce_seconds: parseDebounceSeconds(raw.triage_debounce_seconds),
     ai_history_limit: parseAiHistoryLimit(raw.ai_history_limit),
@@ -257,12 +281,14 @@ export interface ResolvedTargetPreview {
  * credentials, return what was requested plus the reason, so the Settings
  * UI can show the misconfiguration instead of a 500.
  */
-export function resolveTargetPreview(role: "memory" | "draft"): ResolvedTargetPreview {
+export function resolveTargetPreview(
+  role: "memory" | "draft" | "autocomplete",
+): ResolvedTargetPreview {
   try {
     const target = resolveLlmTarget(role);
     return { provider: target.provider, model: target.model };
   } catch (error) {
-    const upper = role === "draft" ? "DRAFT" : "MEMORY";
+    const upper = role.toUpperCase();
     const raw = rawSettings();
     return {
       provider:

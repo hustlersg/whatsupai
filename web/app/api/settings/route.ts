@@ -44,6 +44,13 @@ const asrProviderOrAuto = z
     message: `asr_provider must be "" (auto-detect) or one of: ${ASR_PROVIDERS.join(", ")}`,
   });
 
+const autocompleteProviderOrAuto = z.string().refine(
+  (value) => value === "" || value === "gemini" || value === "mock",
+  {
+    message: 'autocomplete_provider must be "" (auto-detect), "gemini", or "mock"',
+  },
+);
+
 const settingsPatchSchema = z
   .object({
     memory_provider: providerOrAuto,
@@ -54,6 +61,10 @@ const settingsPatchSchema = z
     draft_max_tokens: z.number().int().min(MIN_OUTPUT_TOKENS).max(MAX_OUTPUT_TOKENS),
     asr_provider: asrProviderOrAuto,
     asr_model: z.string().max(200),
+    autocomplete_enabled: z.boolean(),
+    autocomplete_provider: autocompleteProviderOrAuto,
+    autocomplete_model: z.string().max(200),
+    shadow_decision_enabled: z.boolean().optional(),
     instance_context: z.string().max(4000),
     triage_debounce_seconds: z.number().int().min(0).max(MAX_DEBOUNCE_SECONDS),
     ai_history_limit: z.number().int().min(MIN_AI_HISTORY_LIMIT).max(MAX_AI_HISTORY_LIMIT),
@@ -76,6 +87,7 @@ interface SaveResponse {
   resolved: {
     memory: ResolvedTargetPreview;
     draft: ResolvedTargetPreview;
+    autocomplete: ResolvedTargetPreview;
     asr: ResolvedTargetPreview;
   };
   prune?: PruneOutcome;
@@ -117,6 +129,7 @@ export async function GET(): Promise<NextResponse> {
     resolved: {
       memory: resolveTargetPreview("memory"),
       draft: resolveTargetPreview("draft"),
+      autocomplete: resolveTargetPreview("autocomplete"),
       asr: resolveAsrPreview(),
     },
     providers,
@@ -172,6 +185,7 @@ async function saveSettings(request: Request): Promise<NextResponse> {
     resolved: {
       memory: resolveTargetPreview("memory"),
       draft: resolveTargetPreview("draft"),
+      autocomplete: resolveTargetPreview("autocomplete"),
       asr: resolveAsrPreview(),
     },
   };

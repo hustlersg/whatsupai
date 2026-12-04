@@ -142,6 +142,7 @@ export async function GET(): Promise<NextResponse> {
       handled,
       dismissed,
       contacts,
+      boardMovesSupported: false,
     };
     return NextResponse.json(payload);
   } catch (error) {

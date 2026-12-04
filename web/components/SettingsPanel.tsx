@@ -48,6 +48,10 @@ interface InstanceSettingsShape {
   draft_max_tokens: number;
   asr_provider: string;
   asr_model: string;
+  autocomplete_enabled: boolean;
+  autocomplete_provider: string;
+  autocomplete_model: string;
+  shadow_decision_enabled: boolean;
   instance_context: string;
   triage_debounce_seconds: number;
   ai_history_limit: number;
@@ -84,7 +88,12 @@ function clampHistoryLimit(value: number): number {
 
 interface SettingsResponse {
   settings: InstanceSettingsShape;
-  resolved: { memory: ResolvedTarget; draft: ResolvedTarget; asr?: ResolvedTarget };
+  resolved: {
+    memory: ResolvedTarget;
+    draft: ResolvedTarget;
+    autocomplete: ResolvedTarget;
+    asr?: ResolvedTarget;
+  };
   providers: Record<string, { configured: boolean; defaultModel: string }>;
   catalog: ModelCatalog | null;
   mode: { mock: boolean; daemonConfigured: boolean };
@@ -96,6 +105,12 @@ const ASR_PROVIDER_OPTIONS: { value: string; label: string }[] = [
   { value: "gemini", label: "Gemini Audio" },
   { value: "local", label: "Local faster-whisper (Linux)" },
   { value: "mock", label: "Disabled / Mock" },
+];
+
+const AUTOCOMPLETE_PROVIDER_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "Auto-detect (Gemini if configured)" },
+  { value: "gemini", label: "Gemini" },
+  { value: "mock", label: "Mock" },
 ];
 
 interface Banner {
@@ -396,6 +411,10 @@ export default function SettingsPanel({ fontSize = 13 }: { fontSize?: number }) 
           draft_max_tokens: clampOutputTokens(form.draft_max_tokens),
           asr_provider: form.asr_provider,
           asr_model: form.asr_model,
+          autocomplete_enabled: form.autocomplete_enabled ?? false,
+          autocomplete_provider: form.autocomplete_provider ?? "",
+          autocomplete_model: form.autocomplete_model ?? "",
+          shadow_decision_enabled: form.shadow_decision_enabled ?? false,
           instance_context: form.instance_context,
           triage_debounce_seconds: clampDebounceSeconds(form.triage_debounce_seconds ?? 0),
           ai_history_limit: clampHistoryLimit(form.ai_history_limit ?? 30),
@@ -484,6 +503,14 @@ export default function SettingsPanel({ fontSize = 13 }: { fontSize?: number }) 
     .filter(([name]) => name !== "mock")
     .sort(([a], [b]) => a.localeCompare(b));
   const anyRealKeyConfigured = realProviderKeys.some(([, info]) => info.configured);
+  const autocompleteEffectiveProvider =
+    form.autocomplete_provider || data.resolved.autocomplete?.provider || "";
+  const autocompleteDiscovered = catalog
+    ? catalog.models.filter((m) => m.provider === autocompleteEffectiveProvider)
+    : [];
+  const autocompleteModelInList =
+    !(form.autocomplete_model ?? "") ||
+    autocompleteDiscovered.some((m) => m.id === form.autocomplete_model);
 
   return (
     <main className="flex-1 overflow-y-auto p-4 sm:p-6">
@@ -671,6 +698,109 @@ export default function SettingsPanel({ fontSize = 13 }: { fontSize?: number }) 
                 </label>
               </div>
             </div>
+
+            {/* Inline ghost-text autocomplete (explicit opt-in, default OFF) */}
+            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50">
+              <div className="flex items-baseline justify-between gap-2 mb-3">
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">Inline Autocomplete (Draft &amp; Follow-up)</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ghost-text continuation while typing in the Reply Overlay (AUTOCOMPLETE_PROVIDER / AUTOCOMPLETE_MODEL).
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">Resolved now</p>
+                  <p className="text-xs font-mono text-slate-700">
+                    {data.resolved.autocomplete.error ? (
+                      <span className="text-rose-600 font-semibold">{data.resolved.autocomplete.provider} — error</span>
+                    ) : (
+                      `${data.resolved.autocomplete.provider} / ${data.resolved.autocomplete.model}`
+                    )}
+                  </p>
+                </div>
+              </div>
+              {data.resolved.autocomplete.error && (
+                <p className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1.5 mb-3">
+                  {data.resolved.autocomplete.error}
+                </p>
+              )}
+
+              <label className="flex items-start gap-2 mb-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={form.autocomplete_enabled ?? false}
+                  onChange={(e) => setForm({ ...form, autocomplete_enabled: e.target.checked })}
+                  className="mt-0.5 w-4 h-4 accent-emerald-600"
+                />
+                <span className="text-sm font-semibold text-slate-700">
+                  Enable inline ghost-text autocomplete (<code className="font-mono">Tab</code> to accept)
+                </span>
+              </label>
+              <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mb-3">
+                Sends the typed draft prefix, recent chat context, and custom instructions on typing pauses.
+                Google&apos;s free Gemini tier may use submitted prompts for product improvement and human
+                review — use a paid Gemini project for sensitive customer chats.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">Provider</span>
+                  <select
+                    value={form.autocomplete_provider ?? ""}
+                    onChange={(e) => setForm({ ...form, autocomplete_provider: e.target.value })}
+                    className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {AUTOCOMPLETE_PROVIDER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+                    Discovered model
+                    {autocompleteEffectiveProvider ? ` (${autocompleteEffectiveProvider})` : ""}
+                  </span>
+                  <select
+                    value={autocompleteModelInList ? (form.autocomplete_model ?? "") : ""}
+                    onChange={(e) => setForm({ ...form, autocomplete_model: e.target.value })}
+                    disabled={autocompleteDiscovered.length === 0}
+                    className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:bg-slate-100 disabled:text-slate-400"
+                  >
+                    {!autocompleteModelInList && (
+                      <option value="">{form.autocomplete_model} (manual — pick or keep)</option>
+                    )}
+                    <option value="">
+                      {form.autocomplete_model ? `${form.autocomplete_model} (keep current)` : "Provider default"}
+                    </option>
+                    {autocompleteDiscovered.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id === m.displayName ? m.id : `${m.displayName} — ${m.id}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label className="block mt-3">
+                <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+                  Manual model slug (works without discovery)
+                </span>
+                <input
+                  type="text"
+                  value={form.autocomplete_model ?? ""}
+                  onChange={(e) => setForm({ ...form, autocomplete_model: e.target.value })}
+                  placeholder="e.g. gemini-3.5-flash-lite"
+                  className="mt-1 w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </label>
+              <p className="mt-2 text-[11px] text-slate-400">
+                Leave the slug blank for the provider default (
+                <code className="font-mono">gemini-3.5-flash-lite</code>). With no Gemini key configured,
+                autocomplete falls back to deterministic mock suggestions.
+              </p>
+            </div>
           </div>
         </section>
 
@@ -698,6 +828,28 @@ export default function SettingsPanel({ fontSize = 13 }: { fontSize?: number }) 
               placeholder="Optional: your role, reply tone, or key facts to extract across all chats (e.g. 'Sales desk — extract item, price, and timeline; keep replies concise')."
               className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
             />
+          </div>
+
+          {/* Shadow-mode spam & attention classifier (explicit opt-in, default OFF) */}
+          <div className="pt-4 border-t border-slate-100">
+            <label className="flex items-start gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={form.shadow_decision_enabled ?? false}
+                onChange={(e) => setForm({ ...form, shadow_decision_enabled: e.target.checked })}
+                className="mt-0.5 w-4 h-4 accent-emerald-600"
+              />
+              <span className="text-sm font-semibold text-slate-700">
+                Enable shadow-mode spam &amp; attention classifier (
+                <code className="font-mono">gemini-decision-1</code>)
+              </span>
+            </label>
+            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2">
+              Evaluates inbound messages in shadow mode (zero output tokens, never auto-hides
+              cards). Google&apos;s free Gemini tier may use submitted prompts for product
+              improvement and human review — use a paid Gemini project for sensitive customer
+              chats.
+            </p>
           </div>
 
           {/* Background triage cooldown (per-chat debounce) */}

@@ -40,6 +40,7 @@ export interface WaMessage {
   text: string | null;
   status: number;
   timestamp: number;
+  received_at_ms?: number | null;
   raw: string | null;
   quotable?: boolean;
   quoted?: WaQuotedInfo | null;
@@ -210,4 +211,35 @@ export function chatSummary(chat: WaChat): ChatSummary {
 /** Daemon unix-second timestamps → ISO string; "now" when missing/zero. */
 export function isoFromTs(ts: number | null | undefined): string {
   return ts && ts > 0 ? new Date(ts * 1000).toISOString() : new Date().toISOString();
+}
+
+/**
+ * Daemon message timestamp → ISO string with sub-second precision when
+ * `received_at_ms` is present (or for live same-second SSE events from an
+ * older daemon without `received_at_ms`). Falls back to `timestamp * 1000`
+ * for historical/backfilled/future synthetic timestamps.
+ */
+export function isoFromMessage(
+  msg: Pick<WaMessage, "timestamp" | "received_at_ms"> | null | undefined,
+  opts?: { live?: boolean },
+): string {
+  if (!msg) return new Date().toISOString();
+  const ts = Number(msg.timestamp);
+  const tsMs = Number.isFinite(ts) && ts > 0 ? ts * 1000 : 0;
+  const recMs =
+    typeof msg.received_at_ms === "number" &&
+    Number.isFinite(msg.received_at_ms) &&
+    msg.received_at_ms > 0
+      ? msg.received_at_ms
+      : 0;
+  if (recMs > 0) {
+    return new Date(Math.max(tsMs, recMs)).toISOString();
+  }
+  if (opts?.live && tsMs > 0) {
+    const nowMs = Date.now();
+    if (ts === Math.floor(nowMs / 1000)) {
+      return new Date(Math.max(tsMs, nowMs)).toISOString();
+    }
+  }
+  return isoFromTs(msg.timestamp);
 }

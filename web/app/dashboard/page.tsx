@@ -377,6 +377,7 @@ export default function DashboardPage() {
           waitingOnClient={waiting}
           handled={handled}
           dismissed={dismissed}
+          canMove={payload.boardMovesSupported !== false}
           onChanged={refresh}
           resetWidthsTick={resetColWidthsTick}
           onCustomWidthsChange={setHasCustomColWidths}

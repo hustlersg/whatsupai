@@ -67,6 +67,8 @@ function getStatus() {
 async function sendText(jid, text, opts = {}) {
   const sendOpts = opts?.quoted ? { quoted: opts.quoted } : undefined
   const result = await sock.sendMessage(jid, { text }, sendOpts)
+  const nowMs = Date.now()
+  const ts = Number(result.messageTimestamp) || Math.floor(nowMs / 1000)
   const rec = {
     chat_jid: jid,
     id: result.key.id,
@@ -75,7 +77,8 @@ async function sendText(jid, text, opts = {}) {
     push_name: null,
     text,
     status: 1,
-    timestamp: Number(result.messageTimestamp) || Math.floor(Date.now() / 1000),
+    timestamp: ts,
+    received_at_ms: ts <= Math.floor(nowMs / 1000) ? Math.max(ts * 1000, nowMs) : ts * 1000,
     raw: JSON.stringify(result.message),
   }
   store.saveMessageFromRecord(rec)
@@ -171,7 +174,7 @@ async function start() {
       if (ct.id && (ct.name || ct.notify)) store.setChatName(ct.name || ct.notify, ct.id)
     }
     for (const m of messages || []) {
-      if (store.saveMessage(m) === 'new') saved++
+      if (store.saveMessage(m, { isBackfill: true }) === 'new') saved++
     }
     console.log(`History sync: ${chats?.length || 0} chats, ${messages?.length || 0} messages (${saved} new stored)`)
     broadcast({ type: 'sync', chats: store.listChats(), saved })
@@ -179,7 +182,18 @@ async function start() {
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     for (const m of messages) {
-      const outcome = store.saveMessage(m)
+      const nowMs = Date.now()
+      const ts = Number(m.messageTimestamp)
+      const nowSec = Math.floor(nowMs / 1000)
+      const isBackfill = type === 'append'
+      const receivedAtMs =
+        !isBackfill &&
+        Number.isFinite(ts) &&
+        ts > 0 &&
+        (ts === nowSec || (ts === nowSec - 1 && nowMs - ts * 1000 <= 2000))
+          ? nowMs
+          : undefined
+      const outcome = store.saveMessage(m, { isBackfill, receivedAtMs })
       if (outcome === 'skipped') continue
 
       const mediaInfo = detectMediaInfo(m.message)

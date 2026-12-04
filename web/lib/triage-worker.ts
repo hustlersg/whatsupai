@@ -2,17 +2,25 @@ import http from "node:http";
 import {
   type ChatMemoryRow,
   type InsertTriageInput,
+  type InsertShadowDecisionInput,
   type TriageRow,
   getChatMemory,
   getTriageRecord,
+  hasShadowDecision,
   hasTriageRecord,
   recordInboundTriageAtomic,
+  recordShadowDecisionAtomic,
   reconcileOutboundMessage,
   updateChatMemoryNotes,
   upsertContact,
   upsertConversation,
   upsertRegeneratedTriageAtomic,
 } from "@/lib/crm-db";
+import {
+  DECISION_MODEL,
+  SHADOW_CRITERIA_VERSION,
+  classifyShadowDecision,
+} from "@/lib/decision-classifier";
 import { reloadInstanceAndSharedEnv } from "@/lib/env-loader";
 import { callTriageLLM, isMockMode, mockTriageResult, type TriageResult } from "@/lib/triage";
 import { resolveLlmTarget } from "@/lib/llm";
@@ -36,6 +44,7 @@ import {
   fetchMessages,
   isBackendConfigured,
   isDirectChat,
+  isoFromMessage,
   isoFromTs,
   phoneFromJid,
 } from "@/lib/wa-daemon";
@@ -243,7 +252,7 @@ async function triagePipeline(
   try {
     if (hasTriageRecord(targetRecordId)) return false;
 
-    const createdAt = isoFromTs(targetMsg.timestamp);
+    const createdAt = isoFromMessage(targetMsg);
     // FK targets first — the worker may see a message before any browser
     // synced the chat. push_name from the client fills the display name
     // (coalesce in crm-db keeps an already-persisted name intact).
@@ -318,6 +327,12 @@ async function triagePipeline(
         triageId: targetRecordId,
         at: Date.now(),
       });
+      // K3 shadow mode: mirror the Stage 2 classification as a synchronous
+      // shadow receipt, then — when explicitly opted in — fire the Gemini
+      // Decisions API OUTSIDE the conversation queue (never awaited, never
+      // blocks triage, never mutates triage_records / board state).
+      recordStage2ShadowDecision(chatJid, effectiveTarget.id, result);
+      maybeQueueShadowDecision(chatJid, effectiveTarget, result);
     }
     return inserted;
   } catch (error) {
@@ -326,6 +341,131 @@ async function triagePipeline(
       error instanceof Error ? error.message : error,
     );
     return false;
+  }
+}
+
+// ---- Shadow-mode decisions (K3 — advisory receipts, never actioned) ----
+
+/**
+ * Mirror the Stage 2 classification itself into `triage_shadow_decisions`
+ * (model `stage2-shadow`). Synchronous + idempotent so the shadow badge always
+ * has at least the Stage 2 signal for the latest message, and
+ * `listLatestShadowDecisions` can compare the Gemini call against it.
+ * A failure here must never fail the triage that just persisted.
+ */
+function recordStage2ShadowDecision(
+  chatJid: string,
+  messageId: string,
+  result: TriageResult,
+): void {
+  const isSpam = result.category === "spam_noise";
+  const receipt: InsertShadowDecisionInput = {
+    message_id: messageId,
+    conversation_id: chatJid,
+    criteria_version: SHADOW_CRITERIA_VERSION,
+    model: "stage2-shadow",
+    source: "stage2",
+    is_spam_prob: isSpam ? 1 : 0,
+    needs_attention_prob: isSpam ? 0 : 1,
+    disposition: isSpam ? "spam_noise" : "action_needed",
+    stage2_category: result.category,
+    stage2_urgency: result.urgency,
+    disagrees_with_stage2: 0,
+    created_at: new Date().toISOString(),
+  };
+  try {
+    recordShadowDecisionAtomic(receipt);
+  } catch (error) {
+    console.error(
+      "[triage-worker] stage2 shadow receipt failed:",
+      sanitizeError(error),
+    );
+  }
+}
+
+/**
+ * Opt-in Gemini Decisions API shadow pass for one freshly-triaged message.
+ * Gate order: settings opt-in → configured `GEMINI_API_KEY` → not mock mode →
+ * idempotent receipt guard. ALL of this runs OUTSIDE `enqueueOnConversation`
+ * (the caller fire-and-forgets) so a slow/hanging classifier never blocks
+ * inbound triage or the conversation queue. The async part NEVER hides,
+ * dismisses, or mutates `triage_records` / `conversations` /
+ * `conversation_board_state` — it only appends an advisory receipt and nudges
+ * open dashboards.
+ */
+async function runShadowDecisionAsync(
+  chatJid: string,
+  targetMsg: WaMessage,
+  result: TriageResult,
+): Promise<void> {
+  try {
+    const messageId = targetMsg.id;
+    if (hasShadowDecision(messageId, SHADOW_CRITERIA_VERSION, DECISION_MODEL)) return;
+
+    const outcome = await classifyShadowDecision({
+      messageId,
+      conversationId: chatJid,
+      text: formatMessageLineText(targetMsg),
+      stage2Category: result.category,
+      stage2Urgency: result.urgency,
+    });
+
+    recordShadowDecisionAtomic({
+      message_id: messageId,
+      conversation_id: chatJid,
+      criteria_version: SHADOW_CRITERIA_VERSION,
+      model: DECISION_MODEL,
+      source: "gemini",
+      is_spam_prob: outcome.isSpamProb,
+      needs_attention_prob: outcome.needsAttentionProb,
+      disposition: outcome.disposition,
+      disposition_confidence: outcome.dispositionConfidence,
+      stage2_category: result.category,
+      stage2_urgency: result.urgency,
+      disagrees_with_stage2: outcome.disagreesWithStage2 ? 1 : 0,
+      error_code: outcome.errorCode,
+      raw_json: JSON.stringify(outcome.raw ?? {}),
+      created_at: new Date().toISOString(),
+    });
+    // Refresh open dashboards so the shadow badge appears without a reload.
+    notifyLocal();
+  } catch (error) {
+    // Shadow mode is advisory by contract — a receipt write or FK hiccup
+    // (e.g. conversation cascaded away mid-flight) must never surface.
+    console.error(
+      "[triage-worker] shadow decision failed:",
+      sanitizeError(error),
+    );
+  }
+}
+
+/**
+ * Fire-and-forget shadow decision for a JUST-inserted triage record. Reads the
+ * opt-in gates synchronously (so the setting applies to THIS message), then
+ * drops the async work on the floor — the returned promise is deliberately
+ * not awaited by the pipeline.
+ */
+function maybeQueueShadowDecision(
+  chatJid: string,
+  targetMsg: WaMessage,
+  result: TriageResult,
+): void {
+  try {
+    let enabled: boolean;
+    try {
+      enabled = readInstanceSettings().shadow_decision_enabled;
+    } catch {
+      return; // settings unavailable — shadow mode stays OFF
+    }
+    if (!enabled) return;
+    if (!process.env.GEMINI_API_KEY?.trim()) return;
+    if (isMockMode()) return;
+    void runShadowDecisionAsync(chatJid, targetMsg, result);
+  } catch (error) {
+    console.error(
+      "[triage-worker] shadow decision gate failed:",
+      sanitizeError(error),
+    );
   }
 }
 
@@ -471,7 +611,7 @@ export async function syncAndSweepDirectChats(
           if (latest.from_me === 1) {
             const changed = reconcileOutboundMessage(
               chat.jid,
-              isoFromTs(latest.timestamp),
+              isoFromMessage(latest),
             );
             if (changed) {
               notifyLocalEvent("triage", {
@@ -617,30 +757,37 @@ async function handleDaemonEvent(payload: {
       notifyLocalEvent("conversation", { eventType: "message.new", at: Date.now() });
       if (!isDirectChat(msg.chat_jid)) return;
 
-      const createdAt = isoFromTs(msg.timestamp);
+      const nowMs = Date.now();
+      const liveMsg: WaMessage =
+        payload.source !== "append" &&
+        !(typeof msg.received_at_ms === "number" && msg.received_at_ms > 0) &&
+        msg.timestamp === Math.floor(nowMs / 1000)
+          ? { ...msg, received_at_ms: nowMs }
+          : msg;
+      const createdAt = isoFromMessage(liveMsg);
       upsertContact({
-        id: msg.chat_jid,
-        phone: phoneFromJid(msg.chat_jid),
-        display_name: msg.from_me === 0 ? (msg.push_name || null) : null,
+        id: liveMsg.chat_jid,
+        phone: phoneFromJid(liveMsg.chat_jid),
+        display_name: liveMsg.from_me === 0 ? (liveMsg.push_name || null) : null,
         created_at: createdAt,
       });
       upsertConversation({
-        id: msg.chat_jid,
-        contact_id: msg.chat_jid,
+        id: liveMsg.chat_jid,
+        contact_id: liveMsg.chat_jid,
         last_message_at: createdAt,
         created_at: createdAt,
       });
 
-      if (msg.from_me === 1) {
+      if (liveMsg.from_me === 1) {
         // `append` = history backfill of old outbound messages — never a
         // signal that a current draft lost its slot.
         if (payload.source !== "append") {
-          clearDebounceTimer(msg.chat_jid);
-          const changed = reconcileOutboundMessage(msg.chat_jid, createdAt);
+          clearDebounceTimer(liveMsg.chat_jid);
+          const changed = reconcileOutboundMessage(liveMsg.chat_jid, createdAt);
           if (changed) {
             notifyLocalEvent("triage", {
               eventType: "UPDATE",
-              conversationId: msg.chat_jid,
+              conversationId: liveMsg.chat_jid,
               at: Date.now(),
             });
           }
@@ -648,27 +795,27 @@ async function handleDaemonEvent(payload: {
         return;
       }
 
-      if (!isTriageableInbound(msg)) return;
+      if (!isTriageableInbound(liveMsg)) return;
       if (payload.source === "append") {
         // Backfilled inbound: only triage when it is still the chat's
         // unanswered latest message (an agent reply may already follow it).
         let messages: WaMessage[] = [];
         try {
-          messages = await fetchMessages(msg.chat_jid, readAiHistoryLimit());
+          messages = await fetchMessages(liveMsg.chat_jid, readAiHistoryLimit());
         } catch {
           return;
         }
         const latest = messages[messages.length - 1];
         if (isTriageableInbound(latest)) {
-          void triageInboundMessage(msg.chat_jid, latest, messages);
+          void triageInboundMessage(liveMsg.chat_jid, latest, messages);
         }
         return;
       }
       const debounceSec = readTriageDebounceSeconds();
       if (debounceSec > 0) {
-        scheduleDebouncedTriage(msg.chat_jid, msg, debounceSec);
+        scheduleDebouncedTriage(liveMsg.chat_jid, liveMsg, debounceSec);
       } else {
-        void triageInboundMessage(msg.chat_jid, msg);
+        void triageInboundMessage(liveMsg.chat_jid, liveMsg);
       }
       return;
     }
@@ -888,6 +1035,11 @@ export interface RegenerateTriageResult {
  * Manually regenerate Stage 1 mini-memory, Stage 2 triage/drafts, or both for
  * one conversation. Serialized through the conversation's queue slot so it
  * never races background SSE triage.
+ *
+ * K2d: `expectedBoardVersion` compare-and-set fences the regenerated draft
+ * against concurrent board moves — when the board moved since the caller
+ * observed it, the stale generation is dropped (`row: null` + `warning`) so
+ * Undo wins over in-flight LLM work.
  */
 export async function regenerateConversationTriage(
   chatJid: string,
@@ -898,6 +1050,7 @@ export async function regenerateConversationTriage(
     includeEmojis?: boolean;
     stage2Only?: boolean;
     mode?: RegenerateMode;
+    expectedBoardVersion?: number;
   },
 ): Promise<RegenerateTriageResult> {
   reloadInstanceAndSharedEnv();
@@ -932,7 +1085,7 @@ export async function regenerateConversationTriage(
     }
     const latestInbound = [...rawHistory].reverse().find((m) => m.from_me === 0);
     const targetMsg = latestInbound ?? rawHistory[rawHistory.length - 1];
-    const createdAt = isoFromTs(targetMsg.timestamp);
+    const createdAt = isoFromMessage(targetMsg);
 
     upsertContact({
       id: chatJid,
@@ -1010,8 +1163,22 @@ export async function regenerateConversationTriage(
             draft_reply: result.draft_reply || result.draft_replies[0]?.text || "",
             draft_options: result.draft_replies,
             raw_message: targetMsg.text,
-            created_at: createdAt,
+            // Reopened/refreshed drafts are NEW working items: stamp them with
+            // now (never the stale inbound timestamp) so they sort to the top
+            // of Action Needed and survive reconcileOutboundMessage sweeps
+            // (a draft created_at <= the last outbound message would be
+            // instantly superseded).
+            created_at: new Date().toISOString(),
+            // K2d fencing: drop the generation when the board moved meanwhile.
+            expectedBoardVersion: opts?.expectedBoardVersion,
           });
+
+    if (!row) {
+      // upsertRegeneratedTriageAtomic returned null: the board_version fence
+      // lost (a concurrent board move/Undo). Surface it instead of a phantom
+      // card — the caller drops the stale generation.
+      warnings.push("Board state changed during draft generation — refresh and retry");
+    }
 
     notifyLocal();
     return {

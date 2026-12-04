@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseServiceClient } from "@/lib/supabase";
-import { mockState, mockTriageAction, notifyListeners } from "@/lib/mock";
+import { mockMoveConversation, mockState, mockTriageAction } from "@/lib/mock";
 import { isBackendConfigured, localTriageAction } from "@/lib/local-backend";
 import { verifySameOrigin } from "@/lib/csrf";
 import { isServiceRoleConfigured, MISSING_ENV_MESSAGE, type QuotedMessageRef } from "@/lib/dashboard";
@@ -106,14 +106,8 @@ export async function POST(request: Request): Promise<NextResponse> {
           { status: 404 },
         );
       }
-      conversation.status = "closed";
       conversation.last_message_at = new Date().toISOString();
-      for (const t of s.triage) {
-        if (t.conversation_id === conversation.id && t.status === "pending_approval") {
-          t.status = "dismissed";
-        }
-      }
-      notifyListeners();
+      mockMoveConversation(conversation.id, "handled");
       return NextResponse.json({ ok: true, action: "handle" });
     }
     const record = mockState().triage.find((r) => r.id === body.triageId);
@@ -139,7 +133,14 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
     return NextResponse.json(
       {
-        error: result.status === 404 ? "not_found" : result.status === 400 ? "bad_request" : "db_error",
+        error:
+          result.status === 404
+            ? "not_found"
+            : result.status === 400
+              ? "bad_request"
+              : result.status === 409
+                ? "already_processed"
+                : "db_error",
         message: result.message,
       },
       { status: result.status },

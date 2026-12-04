@@ -65,6 +65,28 @@ async function canBindLoopback() {
   });
 }
 
+/**
+ * Import the pure TS projection module directly (K1 Part 1 seam). Node ≥ 22.18
+ * / ≥ 23.6 strips types by default; older nodes re-exec the suite ONCE with
+ * `--experimental-strip-types`.
+ */
+async function importBoardProjection() {
+  const projectionPath = path.join(WEB_DIR, "lib", "board-projection.ts");
+  try {
+    return await import(projectionPath);
+  } catch (err) {
+    if (err?.code === "ERR_UNKNOWN_FILE_EXTENSION" && !process.env.WHATSUPAI_TS_REEXEC) {
+      const rerun = spawnSync(
+        process.execPath,
+        [...process.execArgv, "--experimental-strip-types", path.join(__dirname, "verify-invariants.mjs")],
+        { stdio: "inherit", env: { ...process.env, WHATSUPAI_TS_REEXEC: "1" } },
+      );
+      process.exit(rerun.status ?? 1);
+    }
+    throw err;
+  }
+}
+
 async function runPart1() {
   // 1. Daemon store: media, video skip, 7-day retention, path traversal, backupTo
   const storeDir = path.join(TMP, "store");
@@ -109,6 +131,52 @@ async function runPart1() {
   const msgs = store.getMessages(chat, { limit: 10 });
   assert.equal(msgs[0].text, "Keep caption");
   assert.equal(msgs[0].media.available, false);
+  assert.equal(msgs[0].received_at_ms, null, "historical message leaves received_at_ms null");
+
+  // Sub-second received_at_ms invariants: live same-second messages record ms,
+  // backfill/old messages stay null, and re-saves preserve original ms.
+  const liveTs = Math.floor(Date.now() / 1000);
+  store.saveMessage({
+    key: { remoteJid: chat, id: "live-ms-1", fromMe: false },
+    pushName: "Tester",
+    messageTimestamp: liveTs,
+    message: { conversation: "Live same-second message" },
+  });
+  const liveSaved = store.getMessage(chat, "live-ms-1", 0);
+  assert.ok(
+    typeof liveSaved.received_at_ms === "number" &&
+      liveSaved.received_at_ms >= liveTs * 1000 &&
+      liveSaved.received_at_ms < (liveTs + 1) * 1000,
+    "live same-second message records sub-second received_at_ms",
+  );
+  const firstMs = liveSaved.received_at_ms;
+  await sleep(15);
+  store.saveMessage({
+    key: { remoteJid: chat, id: "live-ms-1", fromMe: false },
+    pushName: "Tester",
+    messageTimestamp: liveTs,
+    message: { conversation: "Live same-second message" },
+  });
+  assert.equal(
+    store.getMessage(chat, "live-ms-1", 0).received_at_ms,
+    firstMs,
+    "re-saving an existing message preserves its original received_at_ms",
+  );
+  store.saveMessage(
+    {
+      key: { remoteJid: chat, id: "backfill-ms-1", fromMe: false },
+      pushName: "Tester",
+      messageTimestamp: liveTs,
+      message: { conversation: "Backfilled same-second message" },
+    },
+    { isBackfill: true },
+  );
+  assert.equal(
+    store.getMessage(chat, "backfill-ms-1", 0).received_at_ms,
+    null,
+    "backfilled message leaves received_at_ms null",
+  );
+
   const backupPath = path.join(TMP, "backup.db");
   await store.backupTo(backupPath);
   assert.ok(fs.existsSync(backupPath));
@@ -366,6 +434,318 @@ async function runPart1() {
   const backupScript = fs.readFileSync(path.join(ROOT_DIR, "deploy/linux/scripts/backup.sh"), "utf8");
   assert.ok(/\bumask\s+077\b/.test(backupScript), "backup.sh must set umask 077");
   console.log("PASS [Part 1.3]: Caddyfile fail-closed auth, port collision guards, backup umask 077");
+
+  // 6. projectBoardColumns pure projection invariants (K1) — imported directly
+  // from web/lib/board-projection.ts with zero runtime @/ imports.
+  const projectionSource = fs.readFileSync(path.join(WEB_DIR, "lib", "board-projection.ts"), "utf8");
+  for (const line of projectionSource.split("\n")) {
+    if (line.includes(`from "@/`) && !line.trim().startsWith("import type")) {
+      assert.fail(`board-projection.ts must keep runtime imports free of @/ aliases: ${line.trim()}`);
+    }
+  }
+  const { projectBoardColumns } = await importBoardProjection();
+
+  const mkBoardConv = (id, status, last = "2026-01-01T00:00:00.000Z") => ({
+    id,
+    status,
+    last_message_at: last,
+    contact: { display_name: id, phone: "+6590000000", sender_role: "customer" },
+    memory: null,
+  });
+  const mkBoardTri = (id, conversationId, status, urgency = 3, created = "2026-01-01T00:00:00.000Z") => ({
+    id,
+    conversation_id: conversationId,
+    status,
+    category: "question_inquiry",
+    urgency_score: urgency,
+    extracted_entities: null,
+    summary: `summary ${id}`,
+    recommended_action: "act",
+    draft_reply: `draft ${id}`,
+    draft_options: [{ label: "Direct", text: `draft ${id}` }],
+    raw_message: `msg ${id}`,
+    created_at: created,
+  });
+  const allColumns = (p) => [...p.actionNeeded, ...p.waitingOnClient, ...p.handled, ...p.dismissed];
+
+  // 6a. Single column, single card per conversation; column-consistent kind/status.
+  const single = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "action_needed")],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 5)],
+  });
+  assert.equal(allColumns(single).length, 1, "conversation renders exactly one card");
+  assert.equal(single.actionNeeded.length, 1);
+  assert.equal(single.actionNeeded[0].kind, "triage");
+  assert.equal(single.actionNeeded[0].status, "pending_approval");
+  assert.equal(single.actionNeeded[0].triageId, "t1");
+
+  // 6b. Active pending draft wins over waiting_on_client (replayed draft is
+  // actionable again from Action Needed only).
+  const pendingWins = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "waiting_on_client")],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 5)],
+  });
+  assert.equal(pendingWins.actionNeeded.length, 1);
+  assert.equal(pendingWins.waitingOnClient.length, 0);
+
+  // 6c. Mark Handled non-leakage: closed conversation lands in handled ONLY,
+  // even though its pending drafts were flipped to dismissed.
+  const handledOnly = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "closed")],
+    triageRecords: [
+      mkBoardTri("t1", "c1", "dismissed", 3, "2026-01-01T00:00:02.000Z"),
+      mkBoardTri("t2", "c1", "approved", 3, "2026-01-01T00:00:01.000Z"),
+    ],
+  });
+  assert.equal(handledOnly.handled.length, 1);
+  assert.equal(handledOnly.handled[0].kind, "conversation");
+  assert.equal(handledOnly.handled[0].status, "closed");
+  assert.equal(handledOnly.dismissed.length, 0, "Mark Handled never leaks into dismissed");
+  assert.equal(handledOnly.actionNeeded.length, 0, "closed never shows Approve & Send");
+
+  // 6d. Duplicate dismissed records for one conversation deduplicate to the latest.
+  const deduped = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "action_needed")],
+    triageRecords: [
+      mkBoardTri("t1", "c1", "dismissed", 1, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t2", "c1", "dismissed", 1, "2026-01-01T00:00:02.000Z"),
+    ],
+  });
+  assert.equal(deduped.dismissed.length, 1, "one card per conversation in dismissed");
+  assert.equal(deduped.dismissed[0].triageId, "t2", "keeps the latest dismissed record");
+  assert.equal(deduped.dismissed[0].kind, "triage");
+  assert.equal(deduped.dismissed[0].status, "dismissed");
+
+  // 6e. Orphan dismissed records (no conversation row) surface once, deduped
+  // by conversation id (mock fixture t-randall / conv-spam-old).
+  const orphans = projectBoardColumns({
+    conversations: [],
+    triageRecords: [
+      mkBoardTri("t1", "c-orphan", "dismissed", 1, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t2", "c-orphan", "dismissed", 1, "2026-01-01T00:00:02.000Z"),
+    ],
+  });
+  assert.equal(orphans.dismissed.length, 1);
+  assert.equal(orphans.dismissed[0].triageId, "t2");
+
+  // 6f. A conversation never occupies two columns (older dismissed + newer pending).
+  const bothKinds = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "action_needed")],
+    triageRecords: [
+      mkBoardTri("t1", "c1", "dismissed", 1, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t2", "c1", "pending_approval", 5, "2026-01-01T00:00:02.000Z"),
+    ],
+  });
+  assert.equal(allColumns(bothKinds).filter((c) => c.conversationId === "c1").length, 1);
+  assert.equal(bothKinds.actionNeeded.length, 1);
+  assert.equal(bothKinds.dismissed.length, 0);
+
+  // 6g. Latest record not dismissed (e.g. newer approved) → no dismissed card.
+  const approvedLatest = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "action_needed")],
+    triageRecords: [
+      mkBoardTri("t1", "c1", "dismissed", 1, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t2", "c1", "approved", 3, "2026-01-01T00:00:02.000Z"),
+    ],
+  });
+  assert.equal(allColumns(approvedLatest).length, 0);
+
+  // 6h. Action Needed sorts urgency desc, then newest first.
+  const sorted = projectBoardColumns({
+    conversations: [
+      mkBoardConv("a", "action_needed"),
+      mkBoardConv("b", "action_needed"),
+      mkBoardConv("c", "action_needed"),
+    ],
+    triageRecords: [
+      mkBoardTri("t-a", "a", "pending_approval", 3, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t-b", "b", "pending_approval", 5, "2026-01-01T00:00:01.000Z"),
+      mkBoardTri("t-c", "c", "pending_approval", 3, "2026-01-01T00:00:00.000Z"),
+    ],
+  });
+  assert.deepEqual(sorted.actionNeeded.map((c) => c.triageId), ["t-b", "t-a", "t-c"]);
+
+  // 6i. waiting_on_client / closed cards are conversation-kind (never actionable).
+  const convCols = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "waiting_on_client"), mkBoardConv("c2", "closed")],
+    triageRecords: [],
+  });
+  assert.equal(convCols.waitingOnClient[0].kind, "conversation");
+  assert.equal(convCols.waitingOnClient[0].status, "waiting_on_client");
+  assert.equal(convCols.handled[0].kind, "conversation");
+  assert.equal(convCols.handled[0].status, "closed");
+
+  // 6j–6q. moved_at precedence (K2a): manual board state governs unless a
+  // newer inbound triage row arrived strictly after the manual move.
+  const mkBoardState = (manualColumn, movedAt, version = 2) => ({
+    manual_column: manualColumn,
+    moved_at: movedAt,
+    board_version: version,
+  });
+
+  // 6j. Manual move to pending wins over an OLDER pending draft (created_at
+  // <= moved_at): Pending on Recipient, non-actionable, board state stamped.
+  const movedPending = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "waiting_on_client"),
+        boardState: mkBoardState("pending", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 5, "2026-01-01T00:05:00.000Z")],
+  });
+  assert.equal(movedPending.waitingOnClient.length, 1, "manual pending move keeps the conversation pending");
+  assert.equal(movedPending.actionNeeded.length, 0, "older pending draft does not reopen after manual move");
+  assert.equal(movedPending.waitingOnClient[0].kind, "conversation");
+  assert.equal(movedPending.waitingOnClient[0].status, "waiting_on_client");
+  assert.equal(movedPending.waitingOnClient[0].boardVersion, 2);
+  assert.equal(movedPending.waitingOnClient[0].manualColumn, "pending");
+
+  // 6k. A NEWER inbound draft (created_at > moved_at) wins back into Action
+  // Needed, keeping boardVersion stamped for CAS while clearing manualColumn.
+  const newerInboundWins = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "unprocessed"),
+        boardState: mkBoardState("handled", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 5, "2026-01-01T00:20:00.000Z")],
+  });
+  assert.equal(newerInboundWins.actionNeeded.length, 1, "newer inbound re-opens a manually handled conversation");
+  assert.equal(newerInboundWins.handled.length, 0);
+  assert.equal(newerInboundWins.actionNeeded[0].kind, "triage");
+  assert.equal(newerInboundWins.actionNeeded[0].status, "pending_approval");
+  assert.equal(newerInboundWins.actionNeeded[0].boardVersion, 2);
+  assert.equal(newerInboundWins.actionNeeded[0].manualColumn, null);
+
+  // 6l. Boundary: created_at exactly equal to moved_at does NOT win (strict >).
+  const boundary = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "waiting_on_client"),
+        boardState: mkBoardState("pending", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 5, "2026-01-01T00:10:00.000Z")],
+  });
+  assert.equal(boundary.waitingOnClient.length, 1, "created_at == moved_at stays governed by the manual move");
+  assert.equal(boundary.actionNeeded.length, 0);
+
+  // 6m. Manual "action" without an active draft renders a NON-actionable
+  // conversation card (never Approve & Send without an active draft).
+  const movedActionNoDraft = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "action_needed"),
+        boardState: mkBoardState("action", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [],
+  });
+  assert.equal(movedActionNoDraft.actionNeeded.length, 1);
+  assert.equal(movedActionNoDraft.actionNeeded[0].kind, "conversation", "no active draft → conversation card");
+  assert.equal(movedActionNoDraft.actionNeeded[0].status, "action_needed");
+  assert.equal(movedActionNoDraft.actionNeeded[0].boardVersion, 2);
+  assert.equal(movedActionNoDraft.actionNeeded[0].manualColumn, "action");
+
+  // 6m2. Manual "action" with an active draft renders the pending triage card.
+  const movedActionWithDraft = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "action_needed"),
+        boardState: mkBoardState("action", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "pending_approval", 4, "2026-01-01T00:05:00.000Z")],
+  });
+  assert.equal(movedActionWithDraft.actionNeeded.length, 1);
+  assert.equal(movedActionWithDraft.actionNeeded[0].kind, "triage");
+  assert.equal(movedActionWithDraft.actionNeeded[0].status, "pending_approval");
+  assert.equal(movedActionWithDraft.actionNeeded[0].triageId, "t1");
+  assert.equal(movedActionWithDraft.actionNeeded[0].manualColumn, "action");
+
+  // 6n. Manual "handled" renders the closed conversation card in handled.
+  const movedHandled = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "closed"),
+        boardState: mkBoardState("handled", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "dismissed", 3, "2026-01-01T00:05:00.000Z")],
+  });
+  assert.equal(movedHandled.handled.length, 1);
+  assert.equal(movedHandled.handled[0].kind, "conversation");
+  assert.equal(movedHandled.handled[0].status, "closed");
+  assert.equal(movedHandled.handled[0].boardVersion, 2);
+  assert.equal(movedHandled.handled[0].manualColumn, "handled");
+  assert.equal(movedHandled.dismissed.length, 0, "manual handled never leaks into dismissed");
+
+  // 6o. Manual "dismissed" forces status "dismissed" even when the latest
+  // record is a historical `approved` row (never Approve & Send here).
+  const movedDismissedApproved = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "unprocessed"),
+        boardState: mkBoardState("dismissed", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [mkBoardTri("t1", "c1", "approved", 3, "2026-01-01T00:05:00.000Z")],
+  });
+  assert.equal(movedDismissedApproved.dismissed.length, 1);
+  assert.equal(movedDismissedApproved.dismissed[0].kind, "triage");
+  assert.equal(movedDismissedApproved.dismissed[0].status, "dismissed", "historical approved row is forced to dismissed");
+  assert.equal(movedDismissedApproved.dismissed[0].boardVersion, 2);
+  assert.equal(movedDismissedApproved.dismissed[0].manualColumn, "dismissed");
+  assert.equal(movedDismissedApproved.actionNeeded.length, 0);
+
+  // 6p. Manual "dismissed" without any triage record → conversation card.
+  const movedDismissedNoTriage = projectBoardColumns({
+    conversations: [
+      {
+        ...mkBoardConv("c1", "unprocessed"),
+        boardState: mkBoardState("dismissed", "2026-01-01T00:10:00.000Z"),
+      },
+    ],
+    triageRecords: [],
+  });
+  assert.equal(movedDismissedNoTriage.dismissed.length, 1);
+  assert.equal(movedDismissedNoTriage.dismissed[0].kind, "conversation");
+  assert.equal(movedDismissedNoTriage.dismissed[0].status, "dismissed");
+
+  // 6q. Without board state, K1 rules apply and cards carry boardVersion 0.
+  const noBoardState = projectBoardColumns({
+    conversations: [mkBoardConv("c1", "waiting_on_client")],
+    triageRecords: [],
+  });
+  assert.equal(noBoardState.waitingOnClient[0].boardVersion, 0, "no board state → boardVersion 0");
+  assert.equal(noBoardState.waitingOnClient[0].manualColumn, null, "no board state → manualColumn null");
+
+  // 6q2. Orphan dismissed records (no conversation row) stay at boardVersion 0.
+  const orphanVersion = projectBoardColumns({
+    conversations: [],
+    triageRecords: [mkBoardTri("t1", "c-orphan", "dismissed", 1, "2026-01-01T00:00:01.000Z")],
+  });
+  assert.equal(orphanVersion.dismissed.length, 1);
+  assert.equal(orphanVersion.dismissed[0].boardVersion, 0);
+
+  console.log("PASS [Part 1.4]: projectBoardColumns single-column/single-card invariants + moved_at precedence (K1/K2a)");
+
+  // 7. Secret redaction trims whitespace-padded env & extra secrets.
+  const { sanitizeError } = await import(path.join(WEB_DIR, "lib", "secrets.ts"));
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  try {
+    process.env.GEMINI_API_KEY = "  AIzaSyPADDED-ENV-KEY-12345\n";
+    const redactedEnv = sanitizeError("upstream echoed AIzaSyPADDED-ENV-KEY-12345 in body");
+    assert.ok(!redactedEnv.includes("AIzaSyPADDED-ENV-KEY-12345"), "trimmed env secret is redacted");
+    const redactedExtra = sanitizeError("echo AIzaSyPADDED-EXTRA-67890", ["  AIzaSyPADDED-EXTRA-67890  "]);
+    assert.ok(!redactedExtra.includes("AIzaSyPADDED-EXTRA-67890"), "trimmed extra secret is redacted");
+  } finally {
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+  }
+  console.log("PASS [Part 1.5]: sanitizeError trims whitespace-padded env and extra secrets");
 }
 
 async function runPart2() {
@@ -379,6 +759,9 @@ async function runPart2() {
   }
 
   const { startServer } = await import(path.join(ROOT_DIR, "backend/whatsapp/server.js"));
+  const { default: BetterSqlite3 } = await import(
+    path.join(ROOT_DIR, "backend/whatsapp/node_modules/better-sqlite3/lib/index.js")
+  );
   const sharedEnv = path.join(TMP, "shared.env");
   fs.writeFileSync(
     sharedEnv,
@@ -388,16 +771,25 @@ async function runPart2() {
   // Mock Gemini:
   // - GET /v1beta/models (paginated) verifies nextPageToken + non-chat filtering
   // - generateContent returns 400 echoing ?key=... to verify C2.1 secret redaction
+  // - POST /v1beta/decisions (K3 shadow mode) records x-goog-api-key header +
+  //   call count + last body; TRIGGER_SAFETY_BLOCK / TRIGGER_429 fixtures
+  //   exercise the zero-retry resilience paths
+  // - gemini-3.5-flash-lite:generateContent (K4a autocomplete) records header,
+  //   maxOutputTokens and thinkingLevel, and returns a fixed continuation
   const seenMaxOutputTokens = {};
   const seenPrompts = {};
   const seenCallCounts = {};
+  const decisionState = { calls: 0, apiKey: null, url: "", lastBody: null };
+  const flashLiteSeen = { calls: 0, apiKey: null, maxOutputTokens: null, thinkingLevel: null, keyQuery: false };
   const gemini = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     let reqBody = "";
+    let parsedBody = null;
     if (req.method === "POST") {
       for await (const chunk of req) reqBody += chunk;
       try {
-        const parsed = JSON.parse(reqBody || "{}");
+        parsedBody = JSON.parse(reqBody || "{}");
+        const parsed = parsedBody;
         const modelMatch = u.pathname.match(/\/models\/([^:]+):generateContent/);
         if (modelMatch) {
           seenCallCounts[modelMatch[1]] = (seenCallCounts[modelMatch[1]] ?? 0) + 1;
@@ -437,6 +829,73 @@ async function runPart2() {
             { name: "models/lyria-3.5", displayName: "Lyria 3.5", supportedGenerationMethods: ["generateContent"] },
             { name: "models/antigravity-preview-09-2026", displayName: "Antigravity", supportedGenerationMethods: ["generateContent"] },
           ],
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/v1beta/decisions") {
+      // K3 shadow mode: the key travels ONLY in the x-goog-api-key header —
+      // assert no ?key= query param ever reaches the wire.
+      decisionState.calls += 1;
+      decisionState.apiKey = req.headers["x-goog-api-key"] ?? null;
+      decisionState.url = req.url ?? "";
+      decisionState.lastBody = parsedBody;
+      const input = typeof parsedBody?.input === "string" ? parsedBody.input : "";
+      if (input.includes("TRIGGER_SAFETY_BLOCK")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "safety", message: "Blocked by safety" } }));
+        return;
+      }
+      if (input.includes("TRIGGER_SECRET_ECHO")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { status: "INVALID_ARGUMENT", echo: "AIzaSySECRET-KEY-99999999" } }));
+        return;
+      }
+      if (input.includes("TRIGGER_429")) {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Rate limited" } }));
+        return;
+      }
+      if (input.includes("TRIGGER_NULL_200")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("null");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          answers: {
+            is_spam: { type: "noul", noul: 0.93, confidence: 0.93 },
+            needs_attention: { type: "noul", noul: 0.08, confidence: 0.92 },
+            disposition: {
+              type: "choice",
+              choice: "spam_noise",
+              probabilities: { spam_noise: 0.93, action_needed: 0.04, ack_no_reply: 0.02, other: 0.01 },
+              confidence: 0.93,
+            },
+          },
+          usage: { total_input_tokens: 42, total_output_tokens: 0, total_tokens: 42 },
+        }),
+      );
+      return;
+    }
+    if (req.method === "POST" && u.pathname.includes("gemini-3.5-flash-lite:generateContent")) {
+      // K4a autocomplete: latency-first plain-text adapter contract.
+      flashLiteSeen.calls += 1;
+      flashLiteSeen.apiKey = req.headers["x-goog-api-key"] ?? null;
+      flashLiteSeen.keyQuery = u.searchParams.has("key");
+      flashLiteSeen.maxOutputTokens = parsedBody?.generationConfig?.maxOutputTokens ?? null;
+      flashLiteSeen.thinkingLevel = parsedBody?.generationConfig?.thinkingConfig?.thinkingLevel ?? null;
+      const userText = parsedBody?.contents?.[0]?.parts?.[0]?.text ?? "";
+      if (userText.includes("TRIGGER_THINKING_400")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "thinkingConfig is not supported" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "and I can confirm the slot tomorrow." }] } }],
         }),
       );
       return;
@@ -502,6 +961,22 @@ async function runPart2() {
   const startPair = async (slug, waPort, webPort) => {
     const dataDir = path.join(TMP, "instances", slug);
     fs.mkdirSync(path.join(dataDir, "auth"), { recursive: true });
+    // Legacy crm.db WITHOUT the outbox.triage_id column (K1): the web process
+    // must migrate it idempotently on first open.
+    const legacyCrm = new BetterSqlite3(path.join(dataDir, "crm.db"));
+    legacyCrm.exec(`
+      CREATE TABLE outbox (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        to_phone TEXT NOT NULL,
+        message_text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed')),
+        error_log TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+    `);
+    legacyCrm.close();
     const instEnv = path.join(dataDir, "instance.env");
     fs.writeFileSync(
       instEnv,
@@ -1293,6 +1768,828 @@ async function runPart2() {
     }
 
     console.log("PASS [Part 2.14]: end-to-end WhatsApp quote-reply across send, approve, validation, and thread");
+
+    // 15. K1 replay safety: approve → Refresh Drafts (reopen) → approve the
+    // ORIGINAL triage id again → 409 with zero double-send; the original row
+    // stays approved; outbox records triage_id; the reopen card is actionable.
+    const tsReplay = tsQuote + 10;
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "m-replay", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: tsReplay,
+      message: { conversation: "Is the $20k quote still valid for replay?" },
+    });
+    const recReplay = p1.store.getMessage(chat1, "m-replay", 0);
+    p1.store.saveChatFromMessage(recReplay);
+    p1.events.emit("broadcast", { type: "message.new", message: recReplay, source: "notify" });
+
+    const replayCard = await waitFor("replay pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chat1 && c.rawMessage === "Is the $20k quote still valid for replay?",
+      );
+    });
+    const replayTriageId = replayCard.triageId;
+    const approveReplay = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "approve", triageId: replayTriageId, draftText: "Approved exactly once" }),
+    });
+    assert.equal(approveReplay.status, 200, "first approve succeeds");
+
+    const refreshDrafts = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, triageId: replayTriageId, stage2Only: true }),
+    });
+    assert.equal(refreshDrafts.status, 200, "Refresh Drafts succeeds");
+
+    const boardAfterReopen = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    const chat1ActionCards = boardAfterReopen.body.actionNeeded.filter((c) => c.conversationId === chat1);
+    assert.equal(chat1ActionCards.length, 1, "exactly one Action Needed card after reopen");
+    const reopenCard = chat1ActionCards[0];
+    assert.notEqual(reopenCard.triageId, replayTriageId, "reopen card is a NEW working row");
+    assert.equal(reopenCard.status, "pending_approval");
+    assert.notEqual(reopenCard.createdAt, replayCard.createdAt, "reopen row gets a fresh created_at");
+
+    const sendsBeforeReplayApprove = p1.sends.length;
+    const replayedApprove = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "approve", triageId: replayTriageId, draftText: "Should replay to 409" }),
+    });
+    assert.equal(replayedApprove.status, 409, "re-approving the original id after reopen returns 409");
+    assert.equal(p1.sends.length, sendsBeforeReplayApprove, "zero double-send on replayed approve");
+
+    const crm = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+    const origRow = crm.prepare("select status from triage_records where id = ?").get(replayTriageId);
+    assert.equal(origRow?.status, "approved", "original row stays approved after regenerate reopen");
+    const outboxCols = crm.prepare("pragma table_info(outbox)").all().map((c) => c.name);
+    assert.ok(outboxCols.includes("triage_id"), "outbox.triage_id migration applied to legacy crm.db");
+    assert.equal(
+      crm.prepare("select count(*) as n from outbox where triage_id = ? and status = 'sent'").get(replayTriageId).n,
+      1,
+      "exactly one sent outbox row recorded for the approved triage id",
+    );
+    crm.close();
+
+    const approveReopen = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "approve", triageId: reopenCard.triageId, draftText: "Approved after reopen" }),
+    });
+    assert.equal(approveReopen.status, 200, "approving the reopen row succeeds");
+    assert.equal(p1.sends.length, sendsBeforeReplayApprove + 1, "reopen approve sends exactly once");
+    console.log("PASS [Part 2.15]: replay-safe regenerate reopen (409, immutable approved row, outbox triage_id)");
+
+    // 16. K1 Mark Handled: closed conversation → handled column, NEVER dismissed.
+    const tsHandle = tsReplay + 5;
+    p1.store.saveMessage({
+      key: { remoteJid: chat1, id: "m-handle", fromMe: false },
+      pushName: "Buyer One",
+      messageTimestamp: tsHandle,
+      message: { conversation: "One last question before we wrap up" },
+    });
+    const recHandle = p1.store.getMessage(chat1, "m-handle", 0);
+    p1.store.saveChatFromMessage(recHandle);
+    p1.events.emit("broadcast", { type: "message.new", message: recHandle, source: "notify" });
+
+    const handleCard = await waitFor("handle pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chat1 && c.rawMessage === "One last question before we wrap up",
+      );
+    });
+    const handleRes = await jsonFetch("http://127.0.0.1:4701/api/triage-action", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "handle", conversationId: chat1, triageId: handleCard.triageId }),
+    });
+    assert.equal(handleRes.status, 200, "Mark Handled succeeds");
+    const boardAfterHandle = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.ok(
+      boardAfterHandle.body.handled.some(
+        (c) => c.conversationId === chat1 && c.kind === "conversation" && c.status === "closed",
+      ),
+      "handled column contains the closed conversation",
+    );
+    assert.equal(
+      boardAfterHandle.body.handled.filter((c) => c.conversationId === chat1).length,
+      1,
+      "exactly one handled card for the conversation",
+    );
+    assert.ok(
+      !boardAfterHandle.body.dismissed.some((c) => c.conversationId === chat1),
+      "Mark Handled never leaks the conversation into dismissed",
+    );
+    assert.ok(
+      !boardAfterHandle.body.actionNeeded.some((c) => c.conversationId === chat1),
+      "no pending card remains after Mark Handled",
+    );
+    console.log("PASS [Part 2.16]: Mark Handled closes into handled without dismissed leakage");
+
+    // 17. K2a/K2d: board moves are pure workflow transitions (never send),
+    // sweeps never undo a manual move, 409 version fencing, and the
+    // board_version-fenced reopen generation (Undo wins over stale drafts).
+    // Use a fresh direct chat so synthetic future timestamps from Parts 2.14–2.16
+    // on chat1 never outrank wall-clock moved_at timestamps.
+    const chatMove = "6599990001@s.whatsapp.net";
+    const tsMove = Math.floor(Date.now() / 1000);
+    const moveText = "Board move fence test — is the 2pm viewing slot still open?";
+    p1.store.saveMessage({
+      key: { remoteJid: chatMove, id: "m-move", fromMe: false },
+      pushName: "Move Probe",
+      messageTimestamp: tsMove,
+      message: { conversation: moveText },
+    });
+    const recMove = p1.store.getMessage(chatMove, "m-move", 0);
+    p1.store.saveChatFromMessage(recMove);
+    p1.events.emit("broadcast", { type: "message.new", message: recMove, source: "notify" });
+
+    const moveCard = await waitFor("board-move pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatMove && c.rawMessage === moveText,
+      );
+    });
+    assert.equal(moveCard.status, "pending_approval");
+    assert.ok(
+      Number.isInteger(moveCard.boardVersion) && moveCard.boardVersion >= 1,
+      "initial inbound triage advances boardVersion from 0",
+    );
+
+    // Outbound sweep probe BEFORE the first move: it must be the thread's
+    // newest message yet strictly older than every moved_at we are about to
+    // stamp, so the board-aware sweep treats it as a replayed backfill.
+    const tsOut = Math.floor(Date.now() / 1000);
+    p1.store.saveMessage({
+      key: { remoteJid: chatMove, id: "m-out", fromMe: true },
+      messageTimestamp: tsOut,
+      message: { conversation: "Outbound sweep probe (already accounted for)" },
+    });
+    await sleep(50);
+
+    const sendsBeforeMoves = p1.sends.length;
+    const moveUrl = "http://127.0.0.1:4701/api/board/move";
+    const moveBody = (targetColumn, expectedVersion, extra = {}) => ({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chatMove,
+        targetColumn,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...extra,
+      }),
+    });
+
+    // Stale client holding version 0 cannot bypass CAS after inbound triage.
+    const staleZeroMove = await jsonFetch(moveUrl, moveBody("dismissed", 0));
+    assert.equal(staleZeroMove.status, 409, "stale expectedVersion=0 returns 409 after inbound triage");
+    assert.equal(staleZeroMove.body.error, "version_conflict");
+
+    const moveRes1 = await jsonFetch(moveUrl, moveBody("dismissed"));
+    assert.equal(moveRes1.status, 200, "move action -> dismissed succeeds");
+    assert.equal(moveRes1.body.ok, true);
+    assert.equal(moveRes1.body.previousColumn, "action", "Undo source column reported");
+    assert.equal(moveRes1.body.targetColumn, "dismissed");
+    assert.equal(moveRes1.body.needsDraft, false, "non-action moves never need a draft");
+    const v1 = moveRes1.body.boardVersion;
+    assert.ok(Number.isInteger(v1) && v1 >= 1, "boardVersion advances on the first move");
+
+    // The dashboard sweep (syncAndSweepDirectChats) now sees an OUTBOUND
+    // latest message at/before moved_at — the moved card must stay put.
+    const boardAfterDismiss = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.equal(boardAfterDismiss.status, 200);
+    assert.ok(
+      boardAfterDismiss.body.dismissed.some((c) => c.conversationId === chatMove),
+      "moved card stays in Dismissed / Spam after the outbound sweep",
+    );
+    assert.ok(
+      !boardAfterDismiss.body.waitingOnClient.some((c) => c.conversationId === chatMove),
+      "the sweep must not undo the manual move into Pending on Recipient",
+    );
+
+    const moveRes2 = await jsonFetch(moveUrl, moveBody("pending"));
+    assert.equal(moveRes2.status, 200, "move dismissed -> pending succeeds");
+    assert.equal(moveRes2.body.previousColumn, "dismissed");
+    assert.equal(moveRes2.body.boardVersion, v1 + 1, "board_version advances monotonically");
+    assert.equal(moveRes2.body.needsDraft, false);
+
+    const moveRes3 = await jsonFetch(moveUrl, moveBody("handled"));
+    assert.equal(moveRes3.status, 200, "move pending -> handled succeeds");
+    assert.equal(moveRes3.body.previousColumn, "pending");
+    assert.equal(moveRes3.body.boardVersion, v1 + 2);
+    assert.equal(moveRes3.body.needsDraft, false);
+
+    const moveRes4 = await jsonFetch(moveUrl, moveBody("action"));
+    assert.equal(moveRes4.status, 200, "move handled -> action (reopen) succeeds");
+    assert.equal(moveRes4.body.previousColumn, "handled");
+    assert.equal(moveRes4.body.boardVersion, v1 + 3);
+    assert.equal(
+      moveRes4.body.needsDraft,
+      true,
+      "reopening without an active draft requires board-fenced regeneration",
+    );
+    assert.equal(
+      p1.sends.length,
+      sendsBeforeMoves,
+      "board moves NEVER send a WhatsApp message",
+    );
+
+    // 409 version_conflict on a stale expectedVersion (optimistic CAS).
+    const currentVersion = moveRes4.body.boardVersion;
+    const staleMove = await jsonFetch(moveUrl, moveBody("pending", currentVersion - 1));
+    assert.equal(staleMove.status, 409, "stale expectedVersion returns 409");
+    assert.equal(staleMove.body.error, "version_conflict");
+    assert.equal(staleMove.body.currentVersion, currentVersion, "409 carries the fresh version");
+
+    // K2d fence: regenerate with a STALE expectedBoardVersion drops the
+    // generation (boardVersionConflict + card null) without overwriting the
+    // board state.
+    const staleRegen = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chatMove, expectedBoardVersion: currentVersion - 1 }),
+    });
+    assert.equal(staleRegen.status, 200, "stale-fenced regenerate answers 200 with a conflict payload");
+    assert.equal(staleRegen.body.boardVersionConflict, true, "boardVersionConflict surfaced");
+    assert.equal(staleRegen.body.card, null, "no stale card is returned");
+    assert.ok(
+      typeof staleRegen.body.warning === "string" && staleRegen.body.warning.includes("Board state changed"),
+      "conflict warning explains the dropped generation",
+    );
+    const fenceDb = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+    const fenceRow = fenceDb
+      .prepare("select manual_column, board_version from conversation_board_state where conversation_id = ?")
+      .get(chatMove);
+    fenceDb.close();
+    assert.equal(fenceRow?.manual_column, "action", "board state untouched by the stale generation");
+    assert.equal(fenceRow?.board_version, currentVersion, "board_version untouched by the stale generation");
+
+    // Matching expectedBoardVersion succeeds: fresh reopen card with the
+    // post-write board version.
+    const okRegen = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chatMove, expectedBoardVersion: currentVersion }),
+    });
+    assert.equal(okRegen.status, 200, "matching-fence regenerate succeeds");
+    assert.equal(okRegen.body.boardVersionConflict, undefined, "no conflict on the matching fence");
+    assert.ok(okRegen.body.card, "regenerated reopen card returned");
+    assert.equal(okRegen.body.card.status, "pending_approval");
+    assert.equal(
+      okRegen.body.card.boardVersion,
+      currentVersion + 1,
+      "card carries the post-write board_version",
+    );
+    const boardAfterRegen = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.ok(
+      boardAfterRegen.body.actionNeeded.some(
+        (c) => c.conversationId === chatMove && c.status === "pending_approval",
+      ),
+      "reopened card is actionable after the fenced regenerate",
+    );
+
+    const moveCsrf = await jsonFetch(moveUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ conversationId: chatMove, targetColumn: "pending" }),
+    });
+    assert.equal(moveCsrf.status, 403, "POST /api/board/move rejects cross-origin CSRF");
+
+    // K2d Undo-after-auto-draft-commit race: move handled -> action (vReopen),
+    // commit auto-draft (vReopen + 1), then Undo with pre-draft expectedVersion
+    // (vReopen) — must succeed while unrelated stale versions still 409.
+    const toHandled = await jsonFetch(moveUrl, moveBody("handled"));
+    assert.equal(toHandled.status, 200);
+    const toReopen = await jsonFetch(moveUrl, moveBody("action"));
+    assert.equal(toReopen.status, 200);
+    assert.equal(toReopen.body.needsDraft, true);
+    const vReopen = toReopen.body.boardVersion;
+    const autoDraftCommit = await jsonFetch("http://127.0.0.1:4701/api/triage/regenerate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chatMove, expectedBoardVersion: vReopen }),
+    });
+    assert.equal(autoDraftCommit.status, 200);
+    assert.equal(autoDraftCommit.body.card?.boardVersion, vReopen + 1);
+    // Non-undo move with pre-draft expectedVersion must still 409 (only explicit Undo matches auto_draft_from_version).
+    const nonUndoStale = await jsonFetch(moveUrl, moveBody("dismissed", vReopen));
+    assert.equal(nonUndoStale.status, 409, "non-undo move with pre-draft expectedVersion returns 409");
+    const delayedUndo = await jsonFetch(moveUrl, moveBody("handled", vReopen, { isUndo: true }));
+    assert.equal(delayedUndo.status, 200, "Undo with pre-draft expectedVersion succeeds after auto-draft commit");
+    assert.equal(delayedUndo.body.boardVersion, vReopen + 2);
+    const unrelatedStale = await jsonFetch(moveUrl, moveBody("pending", vReopen, { isUndo: true }));
+    assert.equal(unrelatedStale.status, 409, "unrelated stale expectedVersion still returns 409");
+
+    // Same-second sub-second ordering: move to Handled, then receive a live
+    // inbound message in the SAME integer second -> must reopen into Action Needed.
+    while (Date.now() % 1000 > 350) await sleep(25);
+    const sameSecHandled1 = await jsonFetch(moveUrl, moveBody("handled"));
+    assert.equal(sameSecHandled1.status, 200);
+    await sleep(25);
+    const sameSecInTs = Math.floor(Date.now() / 1000);
+    const sameSecInText = "Same-second inbound message after manual Handled";
+    p1.store.saveMessage({
+      key: { remoteJid: chatMove, id: "m-same-sec-in", fromMe: false },
+      pushName: "Move Probe",
+      messageTimestamp: sameSecInTs,
+      message: { conversation: sameSecInText },
+    });
+    const recSameSecIn = p1.store.getMessage(chatMove, "m-same-sec-in", 0);
+    p1.store.saveChatFromMessage(recSameSecIn);
+    p1.events.emit("broadcast", { type: "message.new", message: recSameSecIn, source: "notify" });
+    const reopenedSameSec = await waitFor("same-second inbound reopens manual Handled", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatMove && c.rawMessage === sameSecInText,
+      );
+    });
+    assert.ok(reopenedSameSec, "same-second inbound message reopens manual Handled");
+
+    // Same-second outbound message overrides manual Handled into Pending on Recipient.
+    while (Date.now() % 1000 > 350) await sleep(25);
+    const sameSecHandled2 = await jsonFetch(moveUrl, moveBody("handled"));
+    assert.equal(sameSecHandled2.status, 200);
+    await sleep(25);
+    const sameSecOutTs = Math.floor(Date.now() / 1000);
+    p1.store.saveMessage({
+      key: { remoteJid: chatMove, id: "m-same-sec-out", fromMe: true },
+      messageTimestamp: sameSecOutTs,
+      message: { conversation: "Same-second outbound reply after manual Handled" },
+    });
+    const recSameSecOut = p1.store.getMessage(chatMove, "m-same-sec-out", 1);
+    p1.events.emit("broadcast", { type: "message.new", message: recSameSecOut, source: "notify" });
+    const movedToPendingByOut = await waitFor("same-second outbound overrides manual Handled", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.waitingOnClient?.find((c) => c.conversationId === chatMove);
+    });
+    assert.ok(movedToPendingByOut, "same-second outbound message advances manual Handled to Pending");
+
+    // Concurrent move + approve double-send guard: Undo cannot restore a draft
+    // whose outbox row is already marked sent.
+    const raceDb = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+    const raceTriageId = `${chatMove}|race-sent`;
+    const raceNow = new Date().toISOString();
+    raceDb
+      .prepare(
+        `insert into triage_records
+           (id, message_id, conversation_id, category, urgency_score, extracted_entities_json,
+            summary, recommended_action, draft_reply, draft_options_json, raw_message, status, created_at)
+         values (?, ?, ?, 'question_inquiry', 3, '{}', 'Race test', 'Reply', 'Already sent text', '[]', 'Race msg', 'dismissed', ?)`,
+      )
+      .run(raceTriageId, `msg:${raceTriageId}`, chatMove, raceNow);
+    raceDb
+      .prepare(
+        `insert into outbox (id, conversation_id, to_phone, message_text, status, created_at, sent_at, triage_id)
+         values (?, ?, ?, 'Already sent text', 'sent', ?, ?, ?)`,
+      )
+      .run(`out-${raceTriageId}`, chatMove, chatMove, raceNow, raceNow, raceTriageId);
+    raceDb.close();
+    const undoSentDraft = await jsonFetch(moveUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chatMove, targetColumn: "action", restoreTriageId: raceTriageId }),
+    });
+    assert.equal(undoSentDraft.status, 200);
+    assert.equal(undoSentDraft.body.needsDraft, true, "Undo refuses to restore an already-sent draft");
+    assert.notEqual(undoSentDraft.body.card?.draftReply, "Already sent text", "sent draft text is never resurrected");
+    console.log("PASS [Part 2.17]: board moves never send, sweeps respect moved_at, 409 CAS, K2d regenerate fence, Undo race & sent-draft guard");
+
+    // 18. K3 shadow mode: stage2-shadow receipts always record; the opt-in
+    // Gemini Decisions pass is header-authed, zero-retry, and never auto-hides
+    // or fails inbound triage.
+    const shadowSettingsBefore = await jsonFetch("http://127.0.0.1:4701/api/settings");
+    assert.equal(shadowSettingsBefore.status, 200);
+    assert.equal(
+      shadowSettingsBefore.body.settings?.shadow_decision_enabled,
+      false,
+      "shadow_decision_enabled defaults to false",
+    );
+
+    const chatShadow = "6599990002@s.whatsapp.net";
+    let lastShadowTs = Math.floor(Date.now() / 1000);
+    const nextShadowTs = () => {
+      lastShadowTs = Math.max(Math.floor(Date.now() / 1000), lastShadowTs + 1);
+      return lastShadowTs;
+    };
+    const sendInbound = (id, text, ts) => {
+      p1.store.saveMessage({
+        key: { remoteJid: chatShadow, id, fromMe: false },
+        pushName: "Shadow Probe",
+        messageTimestamp: ts,
+        message: { conversation: text },
+      });
+      const rec = p1.store.getMessage(chatShadow, id, 0);
+      p1.store.saveChatFromMessage(rec);
+      p1.events.emit("broadcast", { type: "message.new", message: rec, source: "notify" });
+    };
+    const shadowRow = (messageId, model) => {
+      const db = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+      try {
+        return db
+          .prepare(
+            "select * from triage_shadow_decisions where conversation_id = ? and message_id = ? and model = ?",
+          )
+          .get(chatShadow, messageId, model);
+      } finally {
+        db.close();
+      }
+    };
+
+    // Shadow OFF: inbound triage still mirrors Stage 2 into the receipts, and
+    // the Decisions API is NEVER called.
+    const shadow1Text = "Shadow baseline message — nothing opt-in yet";
+    sendInbound("m-shadow1", shadow1Text, nextShadowTs());
+    const shadow1Card = await waitFor("shadow-off pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === shadow1Text,
+      );
+    });
+    assert.ok(shadow1Card, "inbound triage succeeds with shadow mode off");
+    assert.ok(shadowRow("m-shadow1", "stage2-shadow"), "stage2-shadow receipt recorded");
+    assert.equal(decisionState.calls, 0, "ZERO /v1beta/decisions calls while opt-in is off");
+
+    // Shadow ON: the next inbound message fires exactly one Decisions call.
+    const shadowEnable = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ shadow_decision_enabled: true }),
+    });
+    assert.equal(shadowEnable.status, 200);
+    assert.equal(shadowEnable.body.settings?.shadow_decision_enabled, true);
+
+    const shadow2Text = "Will the price include the insurance fee for shadow mode?";
+    sendInbound("m-shadow2", shadow2Text, nextShadowTs());
+    const shadow2Card = await waitFor("shadow-on pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === shadow2Text,
+      );
+    });
+    assert.ok(shadow2Card, "inbound triage succeeds with shadow mode on");
+    const geminiReceipt = await waitFor("gemini-decision-1 receipt", () => shadowRow("m-shadow2", "gemini-decision-1"));
+    assert.equal(decisionState.calls, 1, "exactly one Decisions call for the opted-in message");
+    assert.equal(decisionState.apiKey, "AIzaSySECRET-KEY-99999999", "key travels in the header");
+    assert.ok(!decisionState.url.includes("key="), "no ?key= query param ever reaches the wire");
+    assert.equal(geminiReceipt.is_spam_prob, 0.93, "calibrated noul P(spam) recorded");
+    assert.equal(geminiReceipt.disagrees_with_stage2, 1, "Gemini disagreement flagged vs Stage 2");
+    // Fresh dashboard read AFTER the receipt: the badge summary reflects the
+    // gemini-decision-1 row, and the card is STILL actionable (never auto-hidden).
+    const boardAfterShadow = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    const shadow2CardBadged = boardAfterShadow.body.actionNeeded?.find(
+      (c) => c.conversationId === chatShadow && c.rawMessage === shadow2Text,
+    );
+    assert.ok(shadow2CardBadged, "card still lands in Action Needed (never auto-hidden)");
+    assert.ok(shadow2CardBadged.shadowDecision, "card carries the shadow badge summary");
+    assert.equal(shadow2CardBadged.shadowDecision.model, "gemini-decision-1");
+    assert.equal(shadow2CardBadged.shadowDecision.isSpamProb, 0.93);
+    assert.equal(shadow2CardBadged.shadowDecision.disagreesWithStage2, true);
+
+    // Safety block: terminal 400, zero retries, triage still succeeds.
+    const safetyText = "TRIGGER_SAFETY_BLOCK please classify me";
+    sendInbound("m-shadow3", safetyText, nextShadowTs());
+    const safetyCard = await waitFor("safety-block pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === safetyText,
+      );
+    });
+    assert.ok(safetyCard, "inbound triage still succeeds through a safety block");
+    const safetyReceipt = await waitFor("safety error receipt", () => shadowRow("m-shadow3", "gemini-decision-1"));
+    assert.equal(safetyReceipt.error_code, "safety");
+    const boardAfterSafety = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    const safetyCardAfter = boardAfterSafety.body.actionNeeded?.find(
+      (c) => c.conversationId === chatShadow && c.rawMessage === safetyText,
+    );
+    assert.equal(
+      safetyCardAfter?.shadowDecision?.model,
+      "stage2-shadow",
+      "failed gemini-decision-1 receipt falls back to usable stage2-shadow mirror",
+    );
+    assert.equal(decisionState.calls, 2, "safety block is terminal — no retry");
+    await sleep(400);
+    assert.equal(decisionState.calls, 2, "still zero retries after the safety block settles");
+
+    // 429 rate limit: fail fast, zero retries, triage still succeeds.
+    const rateText = "TRIGGER_429 please classify me too";
+    sendInbound("m-shadow4", rateText, nextShadowTs());
+    const rateCard = await waitFor("rate-limit pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === rateText,
+      );
+    });
+    assert.ok(rateCard, "inbound triage still succeeds through a 429");
+    const rateReceipt = await waitFor("429 error receipt", () => shadowRow("m-shadow4", "gemini-decision-1"));
+    assert.equal(rateReceipt.error_code, "http_429");
+    assert.equal(decisionState.calls, 3, "429 is terminal — no retry");
+    await sleep(400);
+    assert.equal(decisionState.calls, 3, "still zero retries after the 429 settles");
+
+    // JSON error without error.message echoing a secret must still be redacted.
+    const secretEchoText = "TRIGGER_SECRET_ECHO please redact me";
+    sendInbound("m-shadow5", secretEchoText, nextShadowTs());
+    await waitFor("secret-echo pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === secretEchoText,
+      );
+    });
+    const secretReceipt = await waitFor("secret-echo error receipt", () => shadowRow("m-shadow5", "gemini-decision-1"));
+    assert.equal(secretReceipt.error_code, "http_400");
+    assert.ok(
+      !String(secretReceipt.raw_json).includes("AIzaSySECRET-KEY-99999999"),
+      "shadow error receipt never persists an unredacted credential",
+    );
+
+    // HTTP 200 returning JSON `null` records malformed_response without throwing.
+    const null200Text = "TRIGGER_NULL_200 please handle non-object JSON";
+    sendInbound("m-shadow6", null200Text, nextShadowTs());
+    await waitFor("null-200 pending card", async () => {
+      const b = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+      return b.body.actionNeeded?.find(
+        (c) => c.conversationId === chatShadow && c.rawMessage === null200Text,
+      );
+    });
+    const null200Receipt = await waitFor("null-200 error receipt", () => shadowRow("m-shadow6", "gemini-decision-1"));
+    assert.equal(null200Receipt.error_code, "malformed_response", "HTTP 200 JSON null records malformed_response");
+
+    // Delayed older shadow verdict cannot displace the newer message's receipt,
+    // including when two messages share the exact same created_at timestamp.
+    const delayDb = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+    const sameSecIso = new Date(Date.now() + 30_000).toISOString();
+    delayDb
+      .prepare(
+        `insert into triage_records
+           (id, message_id, conversation_id, category, urgency_score, extracted_entities_json,
+            summary, recommended_action, draft_reply, draft_options_json, raw_message, status, created_at)
+         values (?, 'm-tie-1', ?, 'question_inquiry', 3, '{}', 'Tie 1', 'Reply', 'Draft 1', '[]', 'Tie 1', 'superseded', ?)`,
+      )
+      .run(`${chatShadow}|m-tie-1`, chatShadow, sameSecIso);
+    delayDb
+      .prepare(
+        `insert into triage_records
+           (id, message_id, conversation_id, category, urgency_score, extracted_entities_json,
+            summary, recommended_action, draft_reply, draft_options_json, raw_message, status, created_at)
+         values (?, 'm-tie-2', ?, 'question_inquiry', 3, '{}', 'Tie 2', 'Reply', 'Draft 2', '[]', 'Tie 2', 'pending_approval', ?)`,
+      )
+      .run(`${chatShadow}|m-tie-2`, chatShadow, sameSecIso);
+    delayDb
+      .prepare(
+        `insert into triage_shadow_decisions
+           (id, message_id, conversation_id, criteria_version, model, source,
+            is_spam_prob, needs_attention_prob, disposition, disposition_confidence,
+            stage2_category, stage2_urgency, disagrees_with_stage2, error_code, raw_json, created_at)
+         values ('tie-2-stage2', 'm-tie-2', ?, 'v1', 'stage2-shadow', 'stage2',
+                 0, 1, 'action_needed', null, 'question_inquiry', 3, 0, null, '{}', ?)`,
+      )
+      .run(chatShadow, sameSecIso);
+    delayDb
+      .prepare(
+        `insert into triage_shadow_decisions
+           (id, message_id, conversation_id, criteria_version, model, source,
+            is_spam_prob, needs_attention_prob, disposition, disposition_confidence,
+            stage2_category, stage2_urgency, disagrees_with_stage2, error_code, raw_json, created_at)
+         values ('delayed-tie-1', 'm-tie-1', ?, 'v1', 'gemini-decision-1', 'gemini',
+                 0.99, 0.01, 'spam_noise', 0.99, 'question_inquiry', 3, 1, null, '{}', ?)`,
+      )
+      .run(chatShadow, new Date(Date.now() + 60_000).toISOString());
+    delayDb.close();
+    const boardAfterDelayedShadow = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    const latestShadowCard = boardAfterDelayedShadow.body.actionNeeded?.find(
+      (c) => c.conversationId === chatShadow,
+    );
+    assert.notEqual(
+      latestShadowCard?.shadowDecision?.isSpamProb,
+      0.99,
+      "delayed older shadow verdict never displaces the latest inbound message even on same-second ties",
+    );
+    console.log("PASS [Part 2.18]: shadow decisions opt-in gate, header auth, idempotent receipts, zero-retry & redaction resilience");
+
+    // 19. K4a: opt-in inline ghost-text autocomplete — disabled by default,
+    // soft-gated, latency-first Gemini Flash-Lite adapter contract.
+    const acSettingsBefore = await jsonFetch("http://127.0.0.1:4701/api/settings");
+    assert.equal(acSettingsBefore.status, 200);
+    assert.equal(
+      acSettingsBefore.body.settings?.autocomplete_enabled,
+      false,
+      "autocomplete_enabled defaults to false",
+    );
+    const acThreadBefore = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(acThreadBefore.status, 200);
+    assert.equal(acThreadBefore.body.autocompleteEnabled, false, "thread exposes the opt-in gate");
+
+    const acDisabled = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, field: "draft", prefix: "Great, see you then" }),
+    });
+    assert.equal(acDisabled.status, 200, "disabled autocomplete answers softly");
+    assert.deepEqual(
+      acDisabled.body,
+      { ok: true, enabled: false, suggestion: "" },
+      "disabled gate returns the exact soft payload",
+    );
+    assert.equal(flashLiteSeen.calls, 0, "ZERO Gemini calls while autocomplete is disabled");
+
+    const acEnable = await jsonFetch("http://127.0.0.1:4701/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ autocomplete_enabled: true }),
+    });
+    assert.equal(acEnable.status, 200);
+    assert.equal(acEnable.body.settings?.autocomplete_enabled, true);
+    const acThreadAfter = await jsonFetch(
+      `http://127.0.0.1:4701/api/dashboard/thread?conversation_id=${encodeURIComponent(chat1)}`,
+    );
+    assert.equal(acThreadAfter.body.autocompleteEnabled, true, "thread exposes the enabled gate");
+
+    const acEnabled = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, field: "draft", prefix: "Great, see you then" }),
+    });
+    assert.equal(acEnabled.status, 200, "enabled autocomplete succeeds");
+    assert.equal(acEnabled.body.ok, true);
+    assert.equal(acEnabled.body.enabled, true);
+    assert.equal(acEnabled.body.provider, "gemini");
+    assert.equal(acEnabled.body.model, "gemini-3.5-flash-lite");
+    assert.equal(
+      acEnabled.body.suggestion,
+      " and I can confirm the slot tomorrow.",
+      "ghost text joins the prefix with exactly one leading space",
+    );
+    assert.equal(flashLiteSeen.calls, 1, "exactly one Flash-Lite call when enabled");
+    assert.equal(flashLiteSeen.apiKey, "AIzaSySECRET-KEY-99999999", "autocomplete key travels in the header");
+    assert.equal(flashLiteSeen.keyQuery, false, "no ?key= query param for autocomplete");
+    assert.equal(flashLiteSeen.maxOutputTokens, 48, "autocomplete forwards maxOutputTokens=48");
+    assert.equal(flashLiteSeen.thinkingLevel, "MINIMAL", "Flash-Lite uses uppercase MINIMAL thinking");
+
+    const acCsrf = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ conversationId: chat1, field: "draft", prefix: "Hi" }),
+    });
+    assert.equal(acCsrf.status, 403, "POST /api/triage/autocomplete rejects cross-origin CSRF");
+    const acInvalid = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, field: "draft" }),
+    });
+    assert.equal(acInvalid.status, 400, "missing prefix rejected with 400");
+
+    // Zero retries on HTTP 400 mentioning thinkingConfig (single 4s deadline).
+    const callsBefore400 = flashLiteSeen.calls;
+    const acThinking400 = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, field: "draft", prefix: "TRIGGER_THINKING_400 test" }),
+    });
+    assert.equal(acThinking400.status, 200);
+    assert.equal(acThinking400.body.ok, false);
+    assert.equal(acThinking400.body.suggestion, "");
+    assert.equal(flashLiteSeen.calls, callsBefore400 + 1, "autocomplete makes strictly ONE attempt (zero retries)");
+    console.log("PASS [Part 2.19]: opt-in ghost-text autocomplete gate, Flash-Lite contract, zero retries, CSRF + validation");
+
+    // 20. Active drafts and moved cards are never crowded out by 300+ newer
+    // unprocessed conversations.
+    const crowdDb = new BetterSqlite3(path.join(p1.dataDir, "crm.db"));
+    const futureBase = Date.now() + 120_000;
+    const insertContact = crowdDb.prepare(
+      `insert or ignore into contacts (id, phone, display_name, sender_role, first_ref_tag, persona_json, created_at)
+       values (?, null, ?, 'unknown', null, '{}', ?)`,
+    );
+    const insertConv = crowdDb.prepare(
+      `insert or ignore into conversations (id, contact_id, status, last_message_at, created_at)
+       values (?, ?, 'unprocessed', ?, ?)`,
+    );
+    crowdDb.transaction(() => {
+      for (let i = 0; i < 305; i++) {
+        const jid = `658888${String(i).padStart(4, "0")}@s.whatsapp.net`;
+        const tsIso = new Date(futureBase + i * 1000).toISOString();
+        insertContact.run(jid, jid, tsIso);
+        insertConv.run(jid, jid, tsIso, tsIso);
+      }
+    })();
+    crowdDb.close();
+    const boardAfterCrowd = await jsonFetch("http://127.0.0.1:4701/api/dashboard");
+    assert.equal(boardAfterCrowd.status, 200);
+    assert.ok(
+      boardAfterCrowd.body.actionNeeded?.some((c) => c.conversationId === chatShadow),
+      "active Action Needed card survives 305 newer unprocessed conversations",
+    );
+    console.log("PASS [Part 2.20]: 305 newer unprocessed chats never crowd out active drafts");
+
+    // 21. Mock-mode board state machine, K2d Undo race, approved-row restore
+    // guard, outbound reconcile, and autocomplete parity (TRIAGE_MOCK=true).
+    const mockDataDir = path.join(TMP, "instances", "mock-probe");
+    fs.mkdirSync(mockDataDir, { recursive: true });
+    const mockWeb = spawn(process.execPath, [STANDALONE_SERVER], {
+      cwd: path.dirname(STANDALONE_SERVER),
+      env: {
+        PATH: process.env.PATH,
+        HOSTNAME: "127.0.0.1",
+        PORT: "4704",
+        DATA_DIR: mockDataDir,
+        TRIAGE_MOCK: "true",
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await waitFor("mock-probe ready", async () => {
+        const r = await jsonFetch("http://127.0.0.1:4704/api/health");
+        return r.status === 200 && r.body.mode?.mock === true;
+      });
+      const mockBoard0 = await jsonFetch("http://127.0.0.1:4704/api/dashboard");
+      assert.equal(mockBoard0.status, 200);
+      assert.notEqual(mockBoard0.body.boardMovesSupported, false);
+      assert.ok(
+        mockBoard0.body.actionNeeded?.some((c) => c.conversationId === "conv-spam" && c.shadowDecision?.model === "gemini-decision-1"),
+        "mock board surfaces shadow decision on conv-spam",
+      );
+
+      // Reopen conv-sarah (handled -> action), auto-draft with expectedBoardVersion,
+      // verify non-undo stale 409 vs isUndo=true 200.
+      const mockReopen = await jsonFetch("http://127.0.0.1:4704/api/board/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-sarah", targetColumn: "action", expectedVersion: 0 }),
+      });
+      assert.equal(mockReopen.status, 200);
+      assert.equal(mockReopen.body.needsDraft, true);
+      assert.equal(mockReopen.body.boardVersion, 1);
+
+      const mockDraft = await jsonFetch("http://127.0.0.1:4704/api/triage/regenerate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-sarah", mode: "stage2", expectedBoardVersion: 1 }),
+      });
+      assert.equal(mockDraft.status, 200);
+      assert.equal(mockDraft.body.card?.boardVersion, 2);
+
+      const mockNonUndoStale = await jsonFetch("http://127.0.0.1:4704/api/board/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-sarah", targetColumn: "dismissed", expectedVersion: 1 }),
+      });
+      assert.equal(mockNonUndoStale.status, 409, "mock non-undo move with pre-draft version returns 409");
+
+      const mockUndo = await jsonFetch("http://127.0.0.1:4704/api/board/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-sarah", targetColumn: "handled", expectedVersion: 1, isUndo: true }),
+      });
+      assert.equal(mockUndo.status, 200, "mock Undo with pre-draft version succeeds");
+      assert.equal(mockUndo.body.boardVersion, 3);
+
+      // Approve t-candy, then verify restoreTriageId refuses to resurrect approved row.
+      const mockApprove = await jsonFetch("http://127.0.0.1:4704/api/triage-action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "approve", triageId: "t-candy", draftText: "Mock approved once" }),
+      });
+      assert.equal(mockApprove.status, 200);
+      const mockRestoreApproved = await jsonFetch("http://127.0.0.1:4704/api/board/move", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-candy", targetColumn: "action", restoreTriageId: "t-candy" }),
+      });
+      assert.equal(mockRestoreApproved.status, 200);
+      assert.equal(mockRestoreApproved.body.needsDraft, true, "mock move refuses to resurrect approved triage row");
+
+      // Mock autocomplete opt-in gate + deterministic suggestion.
+      const mockAcOff = await jsonFetch("http://127.0.0.1:4704/api/triage/autocomplete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-candy", field: "draft", prefix: "Thanks for checking" }),
+      });
+      assert.deepEqual(mockAcOff.body, { ok: true, enabled: false, suggestion: "" });
+      await jsonFetch("http://127.0.0.1:4704/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autocomplete_enabled: true }),
+      });
+      const mockAcOn = await jsonFetch("http://127.0.0.1:4704/api/triage/autocomplete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-candy", field: "draft", prefix: "Thanks for checking" }),
+      });
+      assert.equal(mockAcOn.status, 200);
+      assert.equal(mockAcOn.body.ok, true);
+      assert.equal(mockAcOn.body.enabled, true);
+      assert.equal(mockAcOn.body.provider, "mock");
+      assert.ok(typeof mockAcOn.body.suggestion === "string" && mockAcOn.body.suggestion.length > 0);
+      console.log("PASS [Part 2.21]: mock-mode board moves, 409 CAS, K2d Undo race, approved-row guard, and autocomplete parity");
+    } finally {
+      if (mockWeb.exitCode === null) mockWeb.kill("SIGTERM");
+      await sleep(200);
+      if (mockWeb.exitCode === null) mockWeb.kill("SIGKILL");
+    }
   } finally {
     for (const p of [p1, p2]) {
       if (p.web.exitCode === null) p.web.kill("SIGTERM");

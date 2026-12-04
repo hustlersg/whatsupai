@@ -2,32 +2,43 @@ import {
   type DashboardCard,
   type DashboardContact,
   type DashboardPayload,
-  type DraftOption,
   type QuotedMessageRef,
   type ThreadMessage,
   type ChatMemorySummary,
 } from "@/lib/dashboard";
 import {
   type ChatMemoryRow,
-  type ConversationRow,
-  type TriageRow,
   approveTriageAtomic,
   dismissTriageAtomic,
+  getBoardState,
   getChatMemory,
   getContact,
+  getConversation,
   getTriageRecord,
   handleConversationClosed,
+  hasSentOutboxForTriage,
   insertOutbox,
+  listBoardStates,
+  listBoardConversations,
   listChatMemories,
   listContacts,
-  listConversationsByStatus,
-  listTriageByStatus,
+  listLatestShadowDecisions,
+  listLatestTriagePerConversation,
+  listTriageRecordsForConversation,
   listVoiceTranscripts,
   markOutboxFailed,
   markOutboxSent,
+  moveConversation,
   reconcileOutboundMessage,
   updateChatMemoryNotes,
 } from "@/lib/crm-db";
+import {
+  buildTriageCard,
+  projectBoardColumns,
+  type BoardColumnId,
+  type BoardContact,
+} from "@/lib/board-projection";
+import type { ShadowDecisionSummary } from "@/lib/dashboard";
 import { notifyLocal, notifyLocalEvent } from "@/lib/local-events";
 import { readInstanceSettings } from "@/lib/settings";
 import {
@@ -44,6 +55,7 @@ import {
   fetchChats,
   fetchMessages,
   isDirectChat,
+  isoFromMessage,
   isoFromTs,
   phoneFromJid,
   sendText,
@@ -78,6 +90,7 @@ export {
   fetchMessages,
   isBackendConfigured,
   isDirectChat,
+  isoFromMessage,
   isoFromTs,
   phoneFromJid,
   sendText,
@@ -104,25 +117,6 @@ function contactFromChat(chat: WaChat): DashboardContact {
   };
 }
 
-/** Guard for persisted JSON options — tolerate drift, keep only valid pairs. */
-function isDraftOption(value: unknown): value is DraftOption {
-  return (
-    Boolean(value) &&
-    typeof value === "object" &&
-    typeof (value as Record<string, unknown>).label === "string" &&
-    typeof (value as Record<string, unknown>).text === "string"
-  );
-}
-
-/** Normalize `draft_options_json` into card pills; fall back to draft_reply. */
-function draftOptionsFromRecord(record: TriageRow): DraftOption[] | null {
-  const valid = Array.isArray(record.draft_options)
-    ? record.draft_options.filter(isDraftOption)
-    : [];
-  if (valid.length > 0) return valid;
-  return record.draft_reply ? [{ label: "Suggested", text: record.draft_reply }] : null;
-}
-
 /** Browser-safe projection of a crm.db chat_memory row. */
 function toChatMemorySummary(row: ChatMemoryRow): ChatMemorySummary {
   return {
@@ -137,56 +131,19 @@ function toChatMemorySummary(row: ChatMemoryRow): ChatMemorySummary {
   };
 }
 
-function triageCard(
-  record: TriageRow,
-  contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
-  status: string,
-  memory: ChatMemorySummary | null,
-): DashboardCard {
-  const entities = record.extracted_entities;
-  const refTag =
-    entities && typeof entities === "object" && "ref_tag" in entities
-      ? String((entities as Record<string, unknown>).ref_tag ?? "") || null
-      : null;
-  return {
-    kind: "triage",
-    triageId: record.id,
-    conversationId: record.conversation_id,
-    status,
-    displayName: contact?.display_name ?? null,
-    phone: contact?.phone ?? null,
-    senderRole: contact?.sender_role ?? null,
-    refTag,
-    category: record.category,
-    urgencyScore: record.urgency_score,
-    entities,
-    summary: record.summary,
-    recommendedAction: record.recommended_action,
-    draftReply: record.draft_reply,
-    draftOptions: draftOptionsFromRecord(record),
-    rawMessage: record.raw_message,
-    createdAt: record.created_at,
-    memory,
-  };
-}
-
-function conversationCard(
-  conv: ConversationRow,
-  contact: { display_name: string | null; phone: string | null; sender_role: string } | undefined,
-  status: string,
-  memory: ChatMemorySummary | null,
-): DashboardCard {
-  return {
-    kind: "conversation",
-    conversationId: conv.id,
-    status,
-    displayName: contact?.display_name ?? null,
-    phone: contact?.phone ?? null,
-    senderRole: contact?.sender_role ?? null,
-    refTag: null,
-    createdAt: conv.last_message_at,
-    memory,
-  };
+/**
+ * K3 shadow mode: stamp each projected card with its conversation's latest
+ * shadow decision (null when none). Advisory only — column placement is
+ * untouched; the UI renders the summary as a subtle badge.
+ */
+function attachShadowDecisions(
+  cards: DashboardCard[],
+  byConversation: Map<string, ShadowDecisionSummary>,
+): DashboardCard[] {
+  return cards.map((card) => ({
+    ...card,
+    shadowDecision: byConversation.get(card.conversationId) ?? null,
+  }));
 }
 
 export async function localDashboardPayload(): Promise<DashboardPayload> {
@@ -206,34 +163,51 @@ export async function localDashboardPayload(): Promise<DashboardPayload> {
     logPrefix: "[dashboard] sweep",
   });
 
-  const pendingRecords = listTriageByStatus(["pending_approval"]);
-  const pendingByConv = new Set(pendingRecords.map((r) => r.conversation_id));
   const contactsById = new Map(listContacts().map((c) => [c.id, c]));
-  const contactOf = (conversationId: string) => contactsById.get(conversationId);
+  const contactOf = (conversationId: string): BoardContact | null => {
+    const contact = contactsById.get(conversationId);
+    return contact
+      ? { display_name: contact.display_name, phone: contact.phone, sender_role: contact.sender_role }
+      : null;
+  };
   const memoryByConv = new Map(listChatMemories().map((m) => [m.conversation_id, toChatMemorySummary(m)]));
   const memoryOf = (conversationId: string): ChatMemorySummary | null =>
     memoryByConv.get(conversationId) ?? null;
 
-  const actionNeeded = pendingRecords
-    .map((r) => triageCard(r, contactOf(r.conversation_id), "pending_approval", memoryOf(r.conversation_id)))
-    .sort(
-      (a, b) => (b.urgencyScore ?? 0) - (a.urgencyScore ?? 0) || b.createdAt.localeCompare(a.createdAt),
-    );
-  const dismissed = listTriageByStatus(["dismissed"]).map((r) =>
-    triageCard(r, contactOf(r.conversation_id), "dismissed", memoryOf(r.conversation_id)),
+  // K2a: manual board states (`moved_at` precedence + optimistic CAS version)
+  // feed the same projection so moved cards stay put until a newer message.
+  const boardStateByConv = new Map(
+    listBoardStates().map((b) => [
+      b.conversation_id,
+      { manual_column: b.manual_column, moved_at: b.moved_at, board_version: b.board_version },
+    ]),
   );
-  const waitingOnClient = listConversationsByStatus(["waiting_on_client"])
-    .filter((c) => !pendingByConv.has(c.id))
-    .map((c) => conversationCard(c, contactOf(c.id), "waiting_on_client", memoryOf(c.id)));
-  const handled = listConversationsByStatus(["closed"])
-    .filter((c) => !pendingByConv.has(c.id))
-    .map((c) => conversationCard(c, contactOf(c.id), "closed", memoryOf(c.id)));
+
+  // Single-column-per-conversation projection (K1): every conversation lands
+  // in at most one column with a column-consistent kind/status.
+  const projection = projectBoardColumns({
+    conversations: listBoardConversations().map((c) => ({
+      id: c.id,
+      status: c.status,
+      last_message_at: c.last_message_at,
+      contact: contactOf(c.id),
+      memory: memoryOf(c.id),
+      boardState: boardStateByConv.get(c.id) ?? null,
+    })),
+    triageRecords: listLatestTriagePerConversation(),
+    contactFor: contactOf,
+    memoryFor: memoryOf,
+  });
+
+  // K3 shadow decisions: latest receipt per conversation, attached to every
+  // projected card (null when the conversation has none).
+  const shadowByConversation = listLatestShadowDecisions();
 
   return {
-    actionNeeded,
-    waitingOnClient,
-    handled,
-    dismissed,
+    actionNeeded: attachShadowDecisions(projection.actionNeeded, shadowByConversation),
+    waitingOnClient: attachShadowDecisions(projection.waitingOnClient, shadowByConversation),
+    handled: attachShadowDecisions(projection.handled, shadowByConversation),
+    dismissed: attachShadowDecisions(projection.dismissed, shadowByConversation),
     contacts: directChats.map(contactFromChat),
     chats: allChats.map(chatSummary),
   };
@@ -271,7 +245,7 @@ function waMessageToThreadMessage(
     quotable: m.quotable !== false,
     direction: m.from_me === 1 ? "outbound" : "inbound",
     content,
-    created_at: new Date(m.timestamp * 1000).toISOString(),
+    created_at: isoFromMessage(m),
     senderName: m.from_me === 0 ? (m.push_name ?? null) : null,
     media,
     quoted: m.quoted
@@ -351,6 +325,8 @@ export async function localRegenerateConversation(
     includeEmojis?: boolean;
     stage2Only?: boolean;
     mode?: RegenerateMode;
+    /** K2d: board_version fence — drop the stale generation when the board moved. */
+    expectedBoardVersion?: number;
   },
 ): Promise<{
   card: DashboardCard | null;
@@ -358,15 +334,42 @@ export async function localRegenerateConversation(
   instanceContext: string;
   chatInstructions: string;
   draftEmojisEnabled: boolean;
+  /** K2d: true when the board_version fence lost — no draft was written. */
+  boardVersionConflict?: boolean;
   warning?: string;
 }> {
   const { row, memory, instanceContext, chatInstructions, draftEmojisEnabled, warning } =
     await regenerateConversationTriage(conversationId, opts);
   const contact = getContact(conversationId) ?? undefined;
   const memorySummary = memory ? toChatMemorySummary(memory) : null;
-  const card = row ? triageCard(row, contact, row.status, memorySummary) : null;
+  if (!row) {
+    // K2d: the board_version fence lost (a concurrent board move/Undo) — the
+    // caller drops the stale generation instead of overwriting the board.
+    return {
+      card: null,
+      memory: memorySummary,
+      instanceContext,
+      chatInstructions,
+      draftEmojisEnabled,
+      ...(opts?.expectedBoardVersion !== undefined ? { boardVersionConflict: true } : {}),
+      ...(warning ? { warning } : {}),
+    };
+  }
+  // K2a/K2d: stamp the card with the board snapshot it was generated against
+  // (0/null when the conversation has no manual board state) so the UI's next
+  // move/regenerate fences against the version this draft actually observed.
+  const boardState = getBoardState(conversationId);
+  const card = buildTriageCard(
+    row,
+    contact,
+    row.status,
+    memorySummary,
+    boardState?.board_version ?? 0,
+    boardState?.manual_column ?? null,
+  );
   return {
-    card,
+    // K3: the regenerated card carries the conversation's latest shadow decision.
+    card: { ...card, shadowDecision: listLatestShadowDecisions().get(conversationId) ?? null },
     memory: memorySummary,
     instanceContext,
     chatInstructions,
@@ -457,6 +460,16 @@ export async function localTriageAction(
   // flips the record compare-and-set style, marks the outbox sent, and moves
   // the chat to waiting_on_client. A failed send leaves the record
   // pending_approval so the user can simply retry.
+  if (hasSentOutboxForTriage(triageId)) {
+    // K1 replay guard: this record's reply already went out through the
+    // outbox — never queue or send it a second time.
+    return {
+      ok: false,
+      status: 409,
+      code: "already_processed",
+      message: "This draft was already approved and sent",
+    };
+  }
   if (inFlightApprovals.has(triageId)) {
     return {
       ok: false,
@@ -475,6 +488,7 @@ export async function localTriageAction(
         conversation_id: conversationId,
         to_phone: toPhone,
         message_text: text,
+        triage_id: triageId,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to queue outbox row";
@@ -541,6 +555,98 @@ export async function localTriageAction(
   }
 }
 
+export interface LocalMoveResult {
+  ok: boolean;
+  status: number;
+  code?: string;
+  message?: string;
+  conversationId?: string;
+  targetColumn?: BoardColumnId;
+  previousColumn?: BoardColumnId | null;
+  previousTriageId?: string | null;
+  boardVersion?: number;
+  needsDraft?: boolean;
+  currentVersion?: number;
+  /** Re-projected card after the move (null on failure / when unplaced). */
+  card?: DashboardCard | null;
+}
+
+/**
+ * Move one conversation to a Kanban column (K2a) — `POST /api/board/move`
+ * backend. A pure workflow-state transition (NEVER sends a WhatsApp message):
+ * `moveConversation` persists the compare-and-set board state, the moved
+ * conversation is re-projected into its fresh card, and SSE listeners are
+ * nudged so every open dashboard re-reads the board.
+ */
+export async function localMoveConversation(
+  conversationId: string,
+  targetColumn: BoardColumnId,
+  opts?: { expectedVersion?: number; restoreTriageId?: string; isUndo?: boolean },
+): Promise<LocalMoveResult> {
+  const convRecords = listTriageRecordsForConversation(conversationId);
+  if (
+    (opts?.restoreTriageId && inFlightApprovals.has(opts.restoreTriageId)) ||
+    convRecords.some((r) => inFlightApprovals.has(r.id))
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: "approval_in_flight",
+      message: "Approval send in progress — wait for it to finish before moving",
+    };
+  }
+  const result = moveConversation(conversationId, targetColumn, opts);
+  if (!result.ok) return result;
+
+  const contact = getContact(conversationId);
+  const memoryRow = getChatMemory(conversationId);
+  const conv = getConversation(conversationId);
+  const boardState = getBoardState(conversationId);
+  const projection = projectBoardColumns({
+    conversations: [
+      {
+        id: conversationId,
+        status: conv?.status ?? "unprocessed",
+        last_message_at: conv?.last_message_at ?? new Date().toISOString(),
+        contact: contact
+          ? {
+              display_name: contact.display_name,
+              phone: contact.phone,
+              sender_role: contact.sender_role,
+            }
+          : null,
+        memory: memoryRow ? toChatMemorySummary(memoryRow) : null,
+        boardState: boardState
+          ? {
+              manual_column: boardState.manual_column,
+              moved_at: boardState.moved_at,
+              board_version: boardState.board_version,
+            }
+          : null,
+      },
+    ],
+    triageRecords: listTriageRecordsForConversation(conversationId),
+  });
+  const card =
+    [...projection.actionNeeded, ...projection.waitingOnClient, ...projection.handled, ...projection.dismissed].find(
+      (c) => c.conversationId === conversationId,
+    ) ?? null;
+
+  // K3: the re-projected card carries the conversation's latest shadow decision.
+  const shadowDecision =
+    card ? (listLatestShadowDecisions().get(conversationId) ?? null) : null;
+
+  notifyLocalEvent("triage", {
+    eventType: "UPDATE",
+    conversationId,
+    targetColumn,
+    boardVersion: result.boardVersion,
+    at: Date.now(),
+  });
+
+  return { ...result, card: card ? { ...card, shadowDecision } : card };
+}
+
 export interface LocalSendChatResult {
   ok: boolean;
   status: number;
@@ -594,7 +700,9 @@ export async function localSendChatMessage(
     return { ok: false, status: 503, error: msg };
   }
 
-  const nowIso = new Date().toISOString();
+  const nowIso = sendResult.message
+    ? isoFromMessage(sendResult.message, { live: true })
+    : new Date().toISOString();
   try {
     markOutboxSent(outboxId);
   } catch {}

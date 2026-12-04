@@ -256,6 +256,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       text TEXT,
       status INTEGER DEFAULT 0,
       timestamp INTEGER NOT NULL,
+      received_at_ms INTEGER,
       raw TEXT,
       quoted_json TEXT,
       quotable INTEGER NOT NULL DEFAULT 1,
@@ -297,6 +298,9 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
   if (!msgCols.includes('quotable')) {
     db.exec('ALTER TABLE messages ADD COLUMN quotable INTEGER NOT NULL DEFAULT 1')
   }
+  if (!msgCols.includes('received_at_ms')) {
+    db.exec('ALTER TABLE messages ADD COLUMN received_at_ms INTEGER')
+  }
 
   // One-time migration for legacy DBs: the protobuf JSON used to live inline
   // in messages.raw — copy it into the prunable message_raw side table.
@@ -312,8 +316,8 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
 
   const stmts = {
     insertMessage: db.prepare(`
-      INSERT OR REPLACE INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw, quoted_json, quotable)
-      VALUES (@chat_jid, @id, @from_me, @sender_jid, @push_name, @text, @status, @timestamp, @raw, @quoted_json, @quotable)
+      INSERT OR REPLACE INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, received_at_ms, raw, quoted_json, quotable)
+      VALUES (@chat_jid, @id, @from_me, @sender_jid, @push_name, @text, @status, @timestamp, @received_at_ms, @raw, @quoted_json, @quotable)
     `),
     upsertRaw: db.prepare(`
       INSERT OR REPLACE INTO message_raw (chat_jid, id, from_me, raw, timestamp)
@@ -352,7 +356,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       FROM messages m
       LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
       WHERE m.chat_jid = ?
-      ORDER BY m.timestamp DESC, m.rowid DESC
+      ORDER BY m.timestamp DESC, COALESCE(m.received_at_ms, 0) DESC, m.rowid DESC
       LIMIT ?
     `),
     messagesAfter: db.prepare(`
@@ -360,7 +364,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       FROM messages m
       LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
       WHERE m.chat_jid = ? AND m.timestamp > ?
-      ORDER BY m.timestamp ASC, m.rowid ASC
+      ORDER BY m.timestamp ASC, COALESCE(m.received_at_ms, 0) ASC, m.rowid ASC
       LIMIT 500
     `),
     getMessage: db.prepare(`
@@ -374,7 +378,7 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       FROM messages m
       LEFT JOIN media md ON md.chat_jid = m.chat_jid AND md.message_id = m.id AND md.from_me = m.from_me
       WHERE m.chat_jid = ? AND m.id = ?
-      ORDER BY m.timestamp DESC, m.rowid DESC
+      ORDER BY m.timestamp DESC, COALESCE(m.received_at_ms, 0) DESC, m.rowid DESC
     `),
     countMessages: db.prepare('SELECT COUNT(*) AS n FROM messages'),
     countRaw: db.prepare('SELECT COUNT(*) AS n FROM message_raw'),
@@ -614,29 +618,42 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
     },
 
     // Store one WAMessage. Returns 'new' | 'replaced' | 'skipped'.
-    saveMessage(m) {
+    saveMessage(m, opts = {}) {
       if (!m?.key?.remoteJid || !m?.message) return 'skipped'
       if (m.message.protocolMessage || m.message.senderKeyDistributionMessage) return 'skipped'
       const raw = JSON.stringify(m.message)
       const text = extractText(m.message)
       const quoted = extractQuoted(m.message)
       const quotable = isQuotableMessage(m.message, text) ? 1 : 0
+      const ts = Number(m.messageTimestamp)
+      const nowMs = Date.now()
+      const nowSec = Math.floor(nowMs / 1000)
+      const fromMe = m.key.fromMe ? 1 : 0
+      const existed = stmts.getMessage.get(m.key.remoteJid, m.key.id, fromMe)
+      const receivedAtMs =
+        opts?.receivedAtMs != null
+          ? Number(opts.receivedAtMs)
+          : existed
+            ? (existed.received_at_ms ?? null)
+            : !opts?.isBackfill && Number.isFinite(ts) && ts > 0 && ts === nowSec
+              ? nowMs
+              : null
       // messages.raw stays null: the protobuf JSON lives in message_raw so it
       // can be pruned by retention without touching retained chat history.
       const rec = {
         chat_jid: m.key.remoteJid,
         id: m.key.id,
-        from_me: m.key.fromMe ? 1 : 0,
+        from_me: fromMe,
         sender_jid: m.key.participant || m.key.remoteJid,
         push_name: m.pushName || null,
         text,
         status: m.status ?? 0,
-        timestamp: Number(m.messageTimestamp),
+        timestamp: ts,
+        received_at_ms: receivedAtMs,
         raw: null,
         quoted_json: quoted ? JSON.stringify(quoted) : null,
         quotable,
       }
-      const existed = !!stmts.getMessage.get(rec.chat_jid, rec.id, rec.from_me)
       stmts.insertMessage.run(rec)
       stmts.upsertRaw.run({
         chat_jid: rec.chat_jid,
@@ -657,8 +674,21 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       const quotable = parsedRaw
         ? (isQuotableMessage(parsedRaw, rec.text) ? 1 : 0)
         : (rec.quotable ?? 1)
+      const existed = stmts.getMessage.get(rec.chat_jid, rec.id, rec.from_me)
+      const ts = Number(rec.timestamp)
+      const nowMs = Date.now()
+      const nowSec = Math.floor(nowMs / 1000)
+      const received_at_ms =
+        rec.received_at_ms != null
+          ? Number(rec.received_at_ms)
+          : existed
+            ? (existed.received_at_ms ?? null)
+            : Number.isFinite(ts) && ts > 0 && ts === nowSec
+              ? nowMs
+              : null
       stmts.insertMessage.run({
         ...rec,
+        received_at_ms,
         raw: null,
         quoted_json,
         quotable,

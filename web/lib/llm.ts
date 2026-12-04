@@ -16,6 +16,11 @@ import { sanitizeError } from "./secrets";
  *   → auto-detect first configured provider
  *   → "mock" (deterministic heuristics, zero spend).
  *
+ * The `autocomplete` role (inline ghost text, PLAN.md § Opt-In Inline
+ * Ghost-Text Autocomplete) resolves the same way but only accepts
+ * `gemini`/`mock`; with no explicit provider it prefers `gemini` when
+ * `GEMINI_API_KEY` is set, else `mock`.
+ *
  * A provider explicitly selected in settings/env WITHOUT its credentials is
  * an error (`generateStructured` throws) — the worker then falls back to
  * heuristics and logs it, instead of silently pretending to call a provider.
@@ -74,7 +79,16 @@ export function listConfiguredProviders(): RealLlmProvider[] {
 
 // ---- Provider target resolution ----
 
-export type LlmRole = "draft" | "memory";
+export type LlmRole = "draft" | "memory" | "autocomplete";
+
+/** Providers a role may be explicitly pinned to ("auto-detect" = ""). */
+const ROLE_ALLOWED_PROVIDERS: Record<LlmRole, readonly LlmProvider[] | null> = {
+  draft: null,
+  memory: null,
+  // v1 autocomplete: fast plain-text completions on Gemini (Flash-Lite) or the
+  // deterministic mock — structured/chat providers add latency without benefit.
+  autocomplete: ["gemini", "mock"],
+};
 
 function readSettingsSafe(): Record<string, string> {
   try {
@@ -94,18 +108,25 @@ function readSettingsSafe(): Record<string, string> {
 export function resolveLlmTarget(role: LlmRole): { provider: LlmProvider; model: string } {
   if (process.env.TRIAGE_MOCK === "true") return { provider: "mock", model: "mock" };
 
-  const upper = role === "draft" ? "DRAFT" : "MEMORY";
+  const upper = role.toUpperCase();
   const settings = readSettingsSafe();
   const settingProvider = (settings[`${role}_provider`] ?? "").trim();
   const settingModel = (settings[`${role}_model`] ?? "").trim();
   const envProvider = (process.env[`${upper}_PROVIDER`] ?? "").trim();
   const envModel = (process.env[`${upper}_MODEL`] ?? "").trim();
 
+  const allowed = ROLE_ALLOWED_PROVIDERS[role];
   const explicitProvider = settingProvider || envProvider;
   let provider: LlmProvider;
   if (explicitProvider) {
     if (!isLlmProvider(explicitProvider)) {
       throw new Error(`Unknown LLM provider "${explicitProvider}" configured for role "${role}"`);
+    }
+    if (allowed && !(allowed as readonly string[]).includes(explicitProvider)) {
+      throw new Error(
+        `LLM provider "${explicitProvider}" is not supported for role "${role}" ` +
+          `(allowed: ${allowed.join(", ")})`,
+      );
     }
     if (explicitProvider !== "mock" && !isProviderConfigured(explicitProvider)) {
       throw new Error(
@@ -114,6 +135,11 @@ export function resolveLlmTarget(role: LlmRole): { provider: LlmProvider; model:
       );
     }
     provider = explicitProvider;
+  } else if (role === "autocomplete") {
+    // Autocomplete auto-detect: prefer Gemini (Flash-Lite) when its key exists,
+    // otherwise fall back to the deterministic mock. Never auto-picks
+    // anthropic/openai — plain-text completions only make sense on Gemini v1.
+    provider = isProviderConfigured("gemini") ? "gemini" : "mock";
   } else {
     provider = listConfiguredProviders()[0] ?? "mock";
   }
@@ -602,9 +628,10 @@ async function callGemini<T>(opts: GenerateStructuredOptions<T>): Promise<T> {
       genConfig.responseSchema = toGeminiSchema(opts.schema);
     }
     // Gemma 4 defaults to high thinking on the Gemini API, which can exceed
-    // interactive timeouts on JSON extraction; "minimal" disables thinking.
+    // interactive timeouts on JSON extraction; "MINIMAL" (the official
+    // ThinkingConfig enum value) disables thinking.
     if (includeThinkingMinimal && isGemma4) {
-      genConfig.thinkingConfig = { thinkingLevel: "minimal" };
+      genConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
     }
     payload.generationConfig = genConfig;
     return payload;
@@ -779,4 +806,223 @@ export async function generateStructured<T>(opts: GenerateStructuredOptions<T>):
     throw new Error(sanitizeError(error));
   }
   throw new Error(`Unsupported LLM provider: ${opts.provider as string}`);
+}
+
+// ---- Inline ghost-text autocomplete (PLAN.md § Opt-In Inline Ghost-Text Autocomplete) ----
+
+/**
+ * Dedicated plain-text completion path for inline ghost text. Unlike
+ * `generateStructured` this is latency-first: tiny `maxOutputTokens`, a 4s
+ * timeout, ZERO retries (a stale 429/503 surfaces instantly instead of
+ * blocking the typing pause), and the Gemini API key travels in the
+ * `x-goog-api-key` header so it can never leak through a `?key=` URL.
+ */
+
+const AUTOCOMPLETE_TIMEOUT_MS = 4_000;
+const AUTOCOMPLETE_MAX_TOKENS = 48;
+/** Coincidental prefix/suggestion overlaps shorter than this are kept. */
+const MIN_OVERLAP_CHARS = 4;
+
+export interface AutocompleteSuffixOptions {
+  prefix: string;
+  field: "draft" | "followup";
+  threadContext: string;
+  memorySummary?: string;
+  quotedText?: string;
+  customInstructions?: string;
+  includeEmojis?: boolean;
+  /** Caller (browser) abort — combined with the internal 4s timeout. */
+  signal?: AbortSignal;
+}
+
+export interface AutocompleteSuffixResult {
+  suggestion: string;
+  provider: string;
+  model: string;
+}
+
+function buildAutocompletePrompt(opts: AutocompleteSuffixOptions): {
+  systemText: string;
+  userText: string;
+} {
+  const systemText =
+    "You are an inline autocomplete engine for a WhatsApp reply dashboard. " +
+    "Predict ONLY the short continuation that completes the operator's in-progress message. " +
+    "Reply with the continuation text alone: no quotes, no markdown, no explanations, no labels. " +
+    "Never repeat any part of the draft prefix and never start an unrelated new message. " +
+    "At most 1-2 short sentences. Match the language, tone, and formality of the prefix and chat.";
+  const fieldGuidance =
+    opts.field === "draft"
+      ? 'Field: "draft" — a reply being written to the customer right now. Continue toward a helpful answer or a clear next step.'
+      : 'Field: "followup" — a polite follow-up for a message that went unanswered. Continue toward a gentle reminder or an easy next step.';
+
+  const sections: string[] = [fieldGuidance];
+  if (opts.threadContext.trim()) sections.push(`RECENT CHAT:\n${opts.threadContext.trim()}`);
+  if (opts.memorySummary?.trim()) {
+    sections.push(`CHAT MEMORY (background context):\n${opts.memorySummary.trim()}`);
+  }
+  if (opts.quotedText?.trim()) {
+    sections.push(`QUOTED TEXT THE REPLY ANSWERS:\n${opts.quotedText.trim()}`);
+  }
+  if (opts.customInstructions?.trim()) {
+    sections.push(`CUSTOM INSTRUCTIONS (follow closely):\n${opts.customInstructions.trim()}`);
+  }
+  sections.push(`EMOJIS: ${opts.includeEmojis ? "at most one, only if natural" : "none"}`);
+  sections.push(
+    "DRAFT IN PROGRESS — continue EXACTLY from its final character (do not repeat any of it):\n" +
+      `<<<DRAFT\n${opts.prefix}\nDRAFT>>>`,
+  );
+  return { systemText, userText: sections.join("\n\n") };
+}
+
+/** Pairs of quote marks models wrap suggestions in (straight + curly). */
+const QUOTE_PAIRS: Record<string, string> = {
+  '"': '"',
+  "'": "'",
+  "“": "”", // “ ”
+  "‘": "’", // ‘ ’
+};
+
+/** Drop markdown fences and wrapping quote pairs models sometimes add. */
+function unwrapSuggestion(text: string): string {
+  let s = text.trim();
+  const fence = s.match(/^```[a-z]*\n?([\s\S]*?)\n?```$/i);
+  if (fence) s = fence[1].trim();
+  if (s.length >= 2 && QUOTE_PAIRS[s[0]] === s[s.length - 1]) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/**
+ * Remove an echoed leading overlap with the prefix tail (models sometimes
+ * repeat the last few words). Only overlaps of >= 4 chars are stripped so
+ * coincidental short matches never mangle genuine continuations.
+ */
+function stripLeadingOverlap(suggestion: string, prefix: string): string {
+  const max = Math.min(prefix.length, suggestion.length);
+  for (let len = max; len >= MIN_OVERLAP_CHARS; len--) {
+    if (prefix.endsWith(suggestion.slice(0, len))) return suggestion.slice(len);
+  }
+  return suggestion;
+}
+
+/**
+ * Shape the continuation the way ghost text will join it onto the prefix:
+ * trailing whitespace and leading newlines never render meaningfully, and a
+ * leading word/emoji character needs exactly ONE separating space — but only
+ * when the prefix doesn't already end with whitespace (never double-separate).
+ * Punctuation joins directly (no space before a comma or period).
+ */
+function joinPrefixAware(suggestion: string, prefix: string): string {
+  if (!suggestion) return "";
+  let s = suggestion.replace(/\s+$/, "").replace(/^[\r\n]+/, "");
+  if (/\s$/.test(prefix)) return s.replace(/^[ \t]+/, "");
+  return /^[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(s) ? ` ${s}` : s;
+}
+
+/** Deterministic zero-spend continuation used in mock mode and tests. */
+function mockAutocompleteSuffix(opts: AutocompleteSuffixOptions): string {
+  const trimmedPrefix = opts.prefix.replace(/[ \t]+$/, "");
+  if (!trimmedPrefix.trim()) return "";
+  const lastLine = trimmedPrefix.split("\n").pop() ?? "";
+  const endsSentence = /[.!?,…:]$/.test(lastLine.trim());
+  const mentionsPrice = /price|quote|cost|\$|\bzar\b|\baud\b/i.test(
+    `${lastLine} ${opts.quotedText ?? ""} ${opts.threadContext}`,
+  );
+  const mentionsWait = /waiting|follow|chase|nudge|unanswered|remind/i.test(
+    `${lastLine} ${opts.threadContext}`,
+  );
+
+  let suffix: string;
+  if (opts.field === "followup") {
+    suffix = endsSentence
+      ? "I wanted to gently check in — is there anything still holding this up?"
+      : " just checking in to see if you had a chance to look at it yet.";
+  } else if (mentionsPrice) {
+    suffix = endsSentence
+      ? "The quote stays valid for a week — happy to lock it in whenever you're ready."
+      : " and I can hold that price for you until the end of the week.";
+  } else if (mentionsWait) {
+    suffix = endsSentence
+      ? "Thanks for your patience — I'll confirm the details shortly."
+      : " and I'll confirm the details with you shortly.";
+  } else {
+    suffix = endsSentence
+      ? "Let me know if that works and I'll get it sorted right away."
+      : " so just say the word and I'll get it sorted.";
+  }
+  if (opts.includeEmojis && endsSentence && !/\p{Extended_Pictographic}/u.test(suffix)) {
+    suffix = `${suffix} \u{1F44D}`;
+  }
+  return suffix;
+}
+
+async function callGeminiAutocomplete(
+  opts: AutocompleteSuffixOptions,
+  model: string,
+): Promise<string> {
+  const baseUrl = (
+    process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta"
+  ).replace(/\/+$/, "");
+  const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+  // Gemini 3+ / Gemma 4 default to slow high-effort thinking; "MINIMAL" keeps
+  // flash-lite snappy. Legacy gemini-2.* / alias slugs reject the field.
+  const useThinking = /^(?:gemini-(?:[3-9]|\d{2,})|gemma-4)/i.test(model);
+  const { systemText, userText } = buildAutocompletePrompt(opts);
+
+  const buildPayload = (thinking: boolean): Record<string, unknown> => ({
+    contents: [{ role: "user", parts: [{ text: userText }] }],
+    systemInstruction: { parts: [{ text: systemText }] },
+    generationConfig: {
+      maxOutputTokens: AUTOCOMPLETE_MAX_TOKENS,
+      ...(thinking ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
+    },
+  });
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      // Header instead of ?key= — the key can never surface in an echoed URL.
+      "x-goog-api-key": process.env.GEMINI_API_KEY ?? "",
+    },
+    body: JSON.stringify(buildPayload(useThinking)),
+    signal: AbortSignal.any([
+      AbortSignal.timeout(AUTOCOMPLETE_TIMEOUT_MS),
+      ...(opts.signal ? [opts.signal] : []),
+    ]),
+  });
+  // Zero retries by design — autocomplete is interactive; 400/429/503 must
+  // fail fast within the single 4s deadline.
+  await assertOk(res, "Gemini");
+  const body = (await res.json()) as GeminiResponse;
+  const parts = body.candidates?.[0]?.content?.parts ?? [];
+  const raw = parts.map((p) => p.text ?? "").join("");
+  if (!raw.trim()) throw new Error("Gemini returned no candidate text");
+  return joinPrefixAware(stripLeadingOverlap(unwrapSuggestion(raw), opts.prefix), opts.prefix);
+}
+
+/**
+ * Generate the inline ghost-text continuation for a draft/follow-up field.
+ * Resolves the `autocomplete` role target itself (`gemini` auto-detected from
+ * `GEMINI_API_KEY`, or `mock`); throws sanitized errors on upstream failure.
+ */
+export async function generateAutocompleteSuffix(
+  opts: AutocompleteSuffixOptions,
+): Promise<AutocompleteSuffixResult> {
+  const target = resolveLlmTarget("autocomplete");
+  if (target.provider === "mock") {
+    return {
+      suggestion: joinPrefixAware(mockAutocompleteSuffix(opts), opts.prefix),
+      provider: "mock",
+      model: "mock",
+    };
+  }
+  try {
+    const suggestion = await callGeminiAutocomplete(opts, target.model);
+    return { suggestion, provider: "gemini", model: target.model };
+  } catch (error) {
+    throw new Error(sanitizeError(error));
+  }
 }
