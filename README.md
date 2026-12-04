@@ -10,7 +10,7 @@ Self-hosted, multi-instance **WhatsApp AI triage & reply system**. Inbound messa
 
 ![WhatsUpAI Messaging Dashboard Walkthrough](docs/dashboard-walkthrough.gif)
 
-- **Triage Kanban Board:** Urgency-sorted cards (`P5` → `P1`) across **Action Needed**, **Pending on Recipient**, **Scheduled / Handled**, and **Spam / Dismissed** with context and proposed reply previews.
+- **Triage Kanban Board:** Urgency-sorted cards (`P5` → `P1`) across **Action Needed**, **Pending on Recipient**, **Scheduled / Handled**, and **Dismissed / Spam** with context and proposed reply previews.
 - **Split-Pane Reply Overlay:** Context-Left (per-chat instructions, Stage 1 **Refresh Context & Memory**, editable `AI Context & Memory`) + Chat-Right (scrollable history, Stage 2 **Refresh Drafts**, 2–3 reply options, editable draft, post-send follow-up).
 - **All Chats & Contacts:** Live two-pane WhatsApp viewer and manual composer (zero LLM calls) plus Contact Directory.
 - **Settings (3 sections):** **1. Models & Providers** (live discovery, Stage 1/2 token limits, Voice ASR), **2. AI Behavior & Context** (global instructions, cooldown, history window), **3. Housekeeping & Media** (retention, `Prune Now`, image/voice toggles).
@@ -65,7 +65,14 @@ Self-hosted, multi-instance **WhatsApp AI triage & reply system**. Inbound messa
 
 ---
 
-## Releases & Packaging (`v0.2.0-rc.1`)
+## Releases & Packaging
+
+Download the current build from the [GitHub Releases page](https://github.com/hustlersg/whatsupai/releases). Newest builds are published as **pre-releases**, so keep **Include pre-releases** checked in the launcher’s update bar.
+
+| Platform | Download | Verify |
+|---|---|---|
+| macOS | [WhatsUpAI-macOS.dmg](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.sha256) · [manifest](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.manifest.json) · [signature](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.manifest.json.sig) |
+| Linux | [whatsupai-linux-bundle.tar.gz](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/whatsupai-linux-bundle.tar.gz) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/whatsupai-linux-bundle.tar.gz.sha256) |
 
 Built via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `.sha256` checksums:
 
@@ -76,22 +83,12 @@ Built via [`.github/workflows/release.yml`](.github/workflows/release.yml) with 
 
 ## Quick Start
 
-```bash
-# 1. Zero-credential demo (Mock Mode)
-cd web && npm install && TRIAGE_MOCK=true npm run dev   # http://localhost:3000/dashboard
+![WhatsUpAI launcher — Stage 1 Local Preview running in Mock Mode with Open Dashboard enabled](docs/launcher-quick-start.png)
 
-# 2. Local WhatsApp daemon + dashboard (Node >= 22)
-cp .env.example .env
-(cd backend/whatsapp && npm install && npm start)      # http://127.0.0.1:3001 (QR / WA_PHONE_NUMBER)
-(cd web && npm install && WA_BACKEND_URL=http://127.0.0.1:3001 npm run dev)
-
-# 3. Build macOS .app + .dmg locally
-bash macos/build-app.sh
-
-# 4. Deploy Linux bundle over SSH (see deploy/linux/README.md)
-SSH_TARGET=ubuntu@your-host CADDY_TLS=internal CADDY_AUTH_USER=team CADDY_AUTH_HASH='$2a$14$...' \
-  ./deploy/linux/scripts/deploy.sh
-```
+1. **Install the macOS app:** download `WhatsUpAI-macOS.dmg` from [Releases](https://github.com/hustlersg/whatsupai/releases), drag `WhatsUpAI.app` to `/Applications`, then right-click → **Open** (the app is ad-hoc signed). Local Preview requires **Node.js >= 22**.
+2. **Try the demo:** launch the app, keep **Mock Mode** checked (no credentials, no WhatsApp connection), click **Start Preview**, then **Open Dashboard**.
+3. **Connect a real number:** uncheck **Mock Mode**, click **Start Preview**, then **Open WhatsApp (:3101)** and scan the QR code (or set `WA_PHONE_NUMBER` in `shared.env`). Approve & Send stays human-controlled.
+4. **Deploy to Linux:** see [deploy/linux/README.md](deploy/linux/README.md), then use the launcher’s **Stage 2: Linux Thin Client** tab to open the deployed portal.
 
 ---
 
@@ -109,5 +106,5 @@ PLAN.md               Architecture, schema, testing seams, and scope blueprint
 ```
 
 - **Branching & Secrets:** Branch per feature (`gel/<feature>` / `zm/<feature>`), PR into `main`. Never commit `*.env`, `shared.env`, `instance.env`, `launcher.json`, `auth/`, `*.db*`, `media/`, or `.claude/`.
-- **Checks:** `node --check backend/whatsapp/*.js` · `cd web && npx tsc --noEmit && npm run build` · `node web/scripts/verify-invariants.mjs`.
+- **Checks & local builds:** `node --check backend/whatsapp/*.js` · `cd web && npx tsc --noEmit && npm run build` · `node web/scripts/verify-invariants.mjs` · `bash macos/build-app.sh` · `bash deploy/linux/build-bundle.sh`.
 - **Security:** Baileys is an unofficial WhatsApp Web client — always use a dedicated number.
