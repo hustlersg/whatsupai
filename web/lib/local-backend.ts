@@ -238,7 +238,7 @@ function waMessageToThreadMessage(
   const transcript = opts.transcriptsByKey?.get(`${m.id}|${m.from_me}`);
   const content = transcript
     ? `[voice note transcript]: ${transcript}`
-    : (m.text ?? "(media message — text not available)");
+    : (m.text ?? "(message text unavailable)");
   return {
     id: m.id,
     fromMe: m.from_me === 1,

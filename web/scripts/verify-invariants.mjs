@@ -97,6 +97,37 @@ async function runPart1() {
   assert.equal(extractText({ videoMessage: { mimetype: "video/mp4" } }), "[video]");
   assert.equal(extractText({ imageMessage: { mimetype: "image/png" } }), "[image]");
   assert.equal(extractText({ audioMessage: { mimetype: "audio/ogg", ptt: true } }), "[voice note]");
+  // Message-type extraction: template/sticker/document/location/interactive types and
+  // Baileys wrappers must yield readable text instead of NULL.
+  assert.equal(
+    extractText({ templateMessage: { hydratedTemplate: { hydratedContentText: "Follow up today" } } }),
+    "Follow up today",
+  );
+  assert.equal(
+    extractText({
+      templateMessage: { interactiveMessageTemplate: { header: { title: "Heads up" }, body: { text: "Interactive prompt" } } },
+    }),
+    "Heads up\nInteractive prompt",
+  );
+  assert.equal(extractText({ stickerMessage: { mimetype: "image/webp" } }), "[sticker]");
+  assert.equal(extractText({ documentMessage: { fileName: "quote.pdf" } }), "[document: quote.pdf]");
+  assert.equal(extractText({ documentMessage: { fileName: "quote.pdf", caption: "See attached" } }), "See attached");
+  assert.equal(extractText({ locationMessage: { name: "Marina Bay" } }), "[location] Marina Bay");
+  assert.equal(
+    extractText({ contactsArrayMessage: { contacts: [{ displayName: "A" }, { displayName: "B" }] } }),
+    "[contacts: A, B]",
+  );
+  assert.equal(extractText({ pollCreationMessageV3: { name: "Lunch?" } }), "[poll] Lunch?");
+  assert.equal(extractText({ albumMessage: { expectedImageCount: 2, expectedVideoCount: 1 } }), "[album: 2 photos, 1 video]");
+  assert.equal(
+    extractText({ associatedChildMessage: { message: { imageMessage: { mimetype: "image/jpeg" } } } }),
+    "[image]",
+  );
+  assert.equal(extractText({ editedMessage: { message: { conversation: "Edited reply" } } }), "Edited reply");
+  assert.deepEqual(
+    detectMediaInfo({ associatedChildMessage: { message: { imageMessage: { mimetype: "image/jpeg" } } } }),
+    { kind: "image", mime: "image/jpeg" },
+  );
   assert.deepEqual(detectMediaInfo({ videoMessage: { mimetype: "video/mp4" } }), {
     kind: "video",
     mime: "video/mp4",
@@ -351,6 +382,46 @@ async function runPart1() {
   assert.equal(upgradedStore.getMessage(chat, "legacy-cjk", 0).quotable, true);
   assert.ok(upgradedStore.getQuotedMessage(chat, "legacy-cjk", false).waMessage);
   upgradedStore.db.close();
+
+  // Text-extraction backfill: rows saved with NULL text before extractText covered
+  // template/sticker/etc. are recovered from still-retained message_raw protos;
+  // chats whose preview was empty pick up the recovered text.
+  const textBackfillPath = path.join(TMP, "text-backfill-whatsapp.db");
+  const tbDb = new BetterSqlite3(textBackfillPath);
+  tbDb.exec(`
+    CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_text TEXT, last_message_ts INTEGER, updated_at INTEGER);
+    CREATE TABLE messages (chat_jid TEXT NOT NULL, id TEXT NOT NULL, from_me INTEGER NOT NULL, sender_jid TEXT, push_name TEXT, text TEXT, status INTEGER DEFAULT 0, timestamp INTEGER NOT NULL, raw TEXT, PRIMARY KEY (chat_jid, id, from_me));
+    CREATE TABLE message_raw (chat_jid TEXT NOT NULL, id TEXT NOT NULL, from_me INTEGER NOT NULL, raw TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY (chat_jid, id, from_me));
+    CREATE TABLE media (chat_jid TEXT NOT NULL, message_id TEXT NOT NULL, from_me INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, mime TEXT, size_bytes INTEGER, sha256 TEXT, rel_path TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (chat_jid, message_id, from_me));
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  `);
+  const tplRaw = JSON.stringify({
+    templateMessage: { hydratedTemplate: { hydratedContentText: "Please confirm by 5pm" } },
+    messageContextInfo: {},
+  });
+  tbDb
+    .prepare("INSERT INTO messages (chat_jid, id, from_me, sender_jid, push_name, text, status, timestamp, raw) VALUES (?, ?, 0, ?, NULL, NULL, 0, ?, NULL)")
+    .run(chat, "backfill-template", chat, liveTs);
+  tbDb
+    .prepare("INSERT INTO message_raw (chat_jid, id, from_me, raw, timestamp) VALUES (?, ?, 0, ?, ?)")
+    .run(chat, "backfill-template", tplRaw, liveTs);
+  tbDb
+    .prepare("INSERT INTO chats (jid, name, last_message_text, last_message_ts, updated_at) VALUES (?, NULL, NULL, ?, ?)")
+    .run(chat, liveTs, liveTs);
+  tbDb.close();
+
+  const backfilledStore = createStore(textBackfillPath, {
+    mediaDir: path.join(TMP, "text-backfill-media"),
+  });
+  assert.equal(
+    backfilledStore.getMessage(chat, "backfill-template", 0).text,
+    "Please confirm by 5pm",
+  );
+  assert.equal(
+    backfilledStore.listChats().find((c) => c.jid === chat)?.last_message_text,
+    "Please confirm by 5pm",
+  );
+  backfilledStore.db.close();
 
   console.log("PASS [Part 1.1]: daemon store retention, video skip, traversal guard, backupTo, quote-reply store invariants");
 

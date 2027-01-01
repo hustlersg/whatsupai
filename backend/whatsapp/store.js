@@ -26,25 +26,9 @@ const MIME_TO_EXT = {
   'audio/webm': 'webm',
 }
 
-/** Unwrap Baileys ephemeral / viewOnce / documentWithCaption wrappers. */
+/** Unwrap Baileys ephemeral / viewOnce / documentWithCaption / edited / HD-child wrappers. */
 export function unwrapMessageContent(message) {
-  let cur = message
-  for (let i = 0; i < 4 && cur && typeof cur === 'object'; i++) {
-    if (cur.ephemeralMessage?.message) {
-      cur = cur.ephemeralMessage.message
-    } else if (cur.viewOnceMessage?.message) {
-      cur = cur.viewOnceMessage.message
-    } else if (cur.viewOnceMessageV2?.message) {
-      cur = cur.viewOnceMessageV2.message
-    } else if (cur.viewOnceMessageV2Extension?.message) {
-      cur = cur.viewOnceMessageV2Extension.message
-    } else if (cur.documentWithCaptionMessage?.message) {
-      cur = cur.documentWithCaptionMessage.message
-    } else {
-      break
-    }
-  }
-  return cur
+  return normalizeMessageContent(message)
 }
 
 /** Detect image, audio, or video media in a WAMessageContent proto (null for text/other). */
@@ -74,6 +58,59 @@ export function detectMediaInfo(message) {
   return null
 }
 
+function cleanText(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function documentLabel(doc) {
+  if (!doc || typeof doc !== 'object') return '[document]'
+  const caption = cleanText(doc.caption)
+  if (caption) return caption
+  const name = cleanText(doc.fileName) || cleanText(doc.title)
+  return name ? `[document: ${name}]` : '[document]'
+}
+
+function joinLines(...values) {
+  return values.map(cleanText).filter(Boolean).join('\n') || null
+}
+
+/** Human-readable body for business template messages (hydrated + interactive variants). */
+function templateLabel(tm) {
+  if (!tm || typeof tm !== 'object') return '[template message]'
+  const variant = tm.hydratedTemplate
+    ? {
+        title: tm.hydratedTemplate.hydratedTitleText,
+        body: tm.hydratedTemplate.hydratedContentText,
+        media: tm.hydratedTemplate,
+      }
+    : tm.hydratedFourRowTemplate
+      ? {
+          title: tm.hydratedFourRowTemplate.title,
+          body: tm.hydratedFourRowTemplate.contentText,
+          media: tm.hydratedFourRowTemplate,
+        }
+      : tm.fourRowTemplate
+        ? {
+            title: tm.fourRowTemplate.title,
+            body: tm.fourRowTemplate.contentText,
+            media: tm.fourRowTemplate,
+          }
+        : tm.interactiveMessageTemplate
+          ? {
+              title: tm.interactiveMessageTemplate.header?.title,
+              body: tm.interactiveMessageTemplate.body?.text,
+              media: null,
+            }
+          : null
+  if (!variant) return '[template message]'
+  const text = joinLines(variant.title, variant.body)
+  if (text) return text
+  if (variant.media?.imageMessage) return '[image]'
+  if (variant.media?.videoMessage) return '[video]'
+  if (variant.media?.documentMessage) return documentLabel(variant.media.documentMessage)
+  return '[template message]'
+}
+
 // Extract displayable text from a WAMessageContent proto
 export function extractText(message) {
   const inner = unwrapMessageContent(message)
@@ -89,15 +126,117 @@ export function extractText(message) {
   if (inner.audioMessage) {
     return inner.audioMessage.ptt ? '[voice note]' : '[audio]'
   }
-  return (
-    inner.conversation ||
-    inner.extendedTextMessage?.text ||
-    inner.documentMessage?.caption ||
-    inner.liveLocationMessage?.caption ||
-    inner.contactMessage?.displayName ||
-    (inner.reactionMessage ? `reacted ${inner.reactionMessage.text}` : null) ||
-    null
-  )
+  if (inner.conversation || inner.extendedTextMessage?.text) {
+    return inner.conversation || inner.extendedTextMessage.text
+  }
+  if (inner.documentMessage) return documentLabel(inner.documentMessage)
+  if (inner.stickerMessage) {
+    const label = cleanText(inner.stickerMessage.accessibilityLabel)
+    return label ? `[sticker] ${label}` : '[sticker]'
+  }
+  if (inner.templateMessage) return templateLabel(inner.templateMessage)
+  if (inner.buttonsMessage) {
+    return (
+      joinLines(
+        inner.buttonsMessage.headerText || inner.buttonsMessage.header?.title,
+        inner.buttonsMessage.contentText,
+        inner.buttonsMessage.footerText,
+      ) || '[buttons message]'
+    )
+  }
+  if (inner.listMessage) {
+    return (
+      joinLines(inner.listMessage.title, inner.listMessage.description) || '[list message]'
+    )
+  }
+  if (inner.interactiveMessage) {
+    return (
+      joinLines(
+        inner.interactiveMessage.header?.title,
+        inner.interactiveMessage.body?.text,
+        inner.interactiveMessage.footer?.text,
+      ) || '[interactive message]'
+    )
+  }
+  if (inner.buttonsResponseMessage) {
+    return (
+      cleanText(inner.buttonsResponseMessage.selectedDisplayText) ||
+      cleanText(inner.buttonsResponseMessage.selectedButtonId) ||
+      '[button reply]'
+    )
+  }
+  if (inner.templateButtonReplyMessage) {
+    return (
+      cleanText(inner.templateButtonReplyMessage.selectedDisplayText) ||
+      cleanText(inner.templateButtonReplyMessage.selectedId) ||
+      '[button reply]'
+    )
+  }
+  if (inner.listResponseMessage) {
+    return (
+      cleanText(inner.listResponseMessage.title) ||
+      cleanText(inner.listResponseMessage.singleSelectReply?.selectedRowId) ||
+      '[list reply]'
+    )
+  }
+  if (inner.interactiveResponseMessage) {
+    return (
+      cleanText(inner.interactiveResponseMessage.body?.text) ||
+      cleanText(inner.interactiveResponseMessage.nativeFlowResponseMessage?.paramsJson) ||
+      '[interactive reply]'
+    )
+  }
+  if (inner.locationMessage) {
+    const place =
+      cleanText(inner.locationMessage.name) || cleanText(inner.locationMessage.address)
+    return place ? `[location] ${place}` : '[location]'
+  }
+  if (inner.liveLocationMessage) {
+    return cleanText(inner.liveLocationMessage.caption) || '[live location]'
+  }
+  if (inner.contactMessage) {
+    return cleanText(inner.contactMessage.displayName) || '[contact]'
+  }
+  if (inner.contactsArrayMessage) {
+    const names = (inner.contactsArrayMessage.contacts || [])
+      .map((c) => cleanText(c?.displayName))
+      .filter(Boolean)
+    return names.length ? `[contacts: ${names.join(', ')}]` : '[contacts]'
+  }
+  if (inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3) {
+    const poll =
+      inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3
+    const name = cleanText(poll.name)
+    return name ? `[poll] ${name}` : '[poll]'
+  }
+  if (inner.eventMessage) {
+    return joinLines(inner.eventMessage.name, inner.eventMessage.description) || '[event]'
+  }
+  if (inner.productMessage) {
+    const product = inner.productMessage.product
+    const title = cleanText(product?.title) || cleanText(product?.description)
+    return title ? `[product] ${title}` : '[product]'
+  }
+  if (inner.orderMessage) {
+    return (
+      cleanText(inner.orderMessage.orderTitle) ||
+      cleanText(inner.orderMessage.message) ||
+      '[order]'
+    )
+  }
+  if (inner.albumMessage) {
+    const images = Number(inner.albumMessage.expectedImageCount) || 0
+    const videos = Number(inner.albumMessage.expectedVideoCount) || 0
+    const parts = []
+    if (images > 0) parts.push(`${images} ${images === 1 ? 'photo' : 'photos'}`)
+    if (videos > 0) parts.push(`${videos} ${videos === 1 ? 'video' : 'videos'}`)
+    return parts.length > 0 ? `[album: ${parts.join(', ')}]` : '[album]'
+  }
+  if (inner.reactionMessage) {
+    const reaction = cleanText(inner.reactionMessage.text)
+    return reaction ? `reacted ${reaction}` : 'removed a reaction'
+  }
+  return null
 }
 
 const NON_QUOTABLE_TYPES = new Set([
@@ -442,6 +581,41 @@ export function createStore(dbPath = path.join(__dirname, 'whatsapp.db'), option
       stmts.setMeta.run('legacy_reactions_v2', '1')
     })
     legacyTx()
+  }
+
+  // One-time backfill of messages.text for rows saved before extractText covered
+  // template / sticker / document / location / interactive messages. Only rows
+  // whose raw proto is still retained (within the message_raw retention window)
+  // can be recovered.
+  if (!stmts.getMeta.get('text_backfilled_v1')) {
+    const candidates = db
+      .prepare(
+        `SELECT m.chat_jid, m.id, m.from_me, m.timestamp, mr.raw
+         FROM messages m
+         JOIN message_raw mr ON mr.chat_jid = m.chat_jid AND mr.id = m.id AND mr.from_me = m.from_me
+         WHERE m.text IS NULL OR trim(m.text) = ''`,
+      )
+      .all()
+    const updateText = db.prepare(
+      'UPDATE messages SET text = ?, quotable = ? WHERE chat_jid = ? AND id = ? AND from_me = ?',
+    )
+    const updateChatPreview = db.prepare(
+      `UPDATE chats SET last_message_text = ?
+       WHERE jid = ? AND last_message_ts = ?
+         AND (last_message_text IS NULL OR trim(last_message_text) = '')`,
+    )
+    const textBackfillTx = db.transaction(() => {
+      for (const row of candidates) {
+        const parsed = safeParseJson(row.raw)
+        const text = parsed ? extractText(parsed) : null
+        if (!text) continue
+        const quotable = isQuotableMessage(parsed, text) ? 1 : 0
+        updateText.run(text, quotable, row.chat_jid, row.id, row.from_me)
+        updateChatPreview.run(text, row.chat_jid, row.timestamp)
+      }
+      stmts.setMeta.run('text_backfilled_v1', '1')
+    })
+    textBackfillTx()
   }
 
   let ownJids = []
