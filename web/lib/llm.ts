@@ -825,7 +825,7 @@ const MIN_OVERLAP_CHARS = 4;
 
 export interface AutocompleteSuffixOptions {
   prefix: string;
-  field: "draft" | "followup";
+  field: "draft" | "followup" | "composer";
   threadContext: string;
   memorySummary?: string;
   quotedText?: string;
@@ -854,7 +854,9 @@ function buildAutocompletePrompt(opts: AutocompleteSuffixOptions): {
   const fieldGuidance =
     opts.field === "draft"
       ? 'Field: "draft" — a reply being written to the customer right now. Continue toward a helpful answer or a clear next step.'
-      : 'Field: "followup" — a polite follow-up for a message that went unanswered. Continue toward a gentle reminder or an easy next step.';
+      : opts.field === "followup"
+        ? 'Field: "followup" — a polite follow-up for a message that went unanswered. Continue toward a gentle reminder or an easy next step.'
+        : 'Field: "composer" — a manual WhatsApp message being typed to this chat right now. Continue toward a natural reply or clear next step.';
 
   const sections: string[] = [fieldGuidance];
   if (opts.threadContext.trim()) sections.push(`RECENT CHAT:\n${opts.threadContext.trim()}`);

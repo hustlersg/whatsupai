@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChatSummary, ThreadMessage } from "@/lib/dashboard";
+import GhostAutocompleteTextarea from "@/components/GhostAutocompleteTextarea";
 import {
   canJumpToQuotedInThread,
   mergeThreadMessage,
@@ -58,6 +59,8 @@ export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 1
   const [threadLoading, setThreadLoading] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
   const [composerText, setComposerText] = useState("");
+  const [autocompleteEnabled, setAutocompleteEnabled] = useState(false);
+  const [draftEmojisEnabled, setDraftEmojisEnabled] = useState(true);
   const [quotedTarget, setQuotedTarget] = useState<QuotedTarget | null>(null);
   const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -75,6 +78,16 @@ export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 1
     : chats;
 
   const selectedChat = chats.find((c) => c.jid === selectedJid) ?? null;
+
+  // Bounded conversation context for the inline ghost-text autocomplete (K4d).
+  const recentMessagesForAutocomplete = useMemo(
+    () =>
+      thread.slice(-12).map((m) => ({
+        direction: m.direction === "outbound" ? ("outbound" as const) : ("inbound" as const),
+        content: m.content.slice(0, 400),
+      })),
+    [thread],
+  );
 
   const mergeConfirmedSent = useCallback((jid: string, serverMessages: ThreadMessage[]) => {
     const confirmed = confirmedSentByJidRef.current[jid];
@@ -121,7 +134,11 @@ export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 1
           cache: "no-store",
         });
         if (!res.ok) throw new Error(`Thread fetch failed (${res.status})`);
-        const body = (await res.json()) as { messages: ThreadMessage[] };
+        const body = (await res.json()) as {
+          messages: ThreadMessage[];
+          autocompleteEnabled?: boolean;
+          draftEmojisEnabled?: boolean;
+        };
         if (
           selectedJidRef.current !== jid ||
           chatGenRef.current !== loadGen ||
@@ -136,6 +153,12 @@ export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 1
           shouldScrollBottomRef.current = true;
         }
         setThread(mergeConfirmedSent(jid, body.messages));
+        if (typeof body.autocompleteEnabled === "boolean") {
+          setAutocompleteEnabled(body.autocompleteEnabled);
+        }
+        if (typeof body.draftEmojisEnabled === "boolean") {
+          setDraftEmojisEnabled(body.draftEmojisEnabled);
+        }
         setThreadError(null);
       } catch (e) {
         if (
@@ -616,26 +639,39 @@ export default function AllChats({ chats, realtimeTick = 0, onSent, fontSize = 1
                   subSize={subSize}
                 />
                 <div className="flex items-end gap-2">
-                  <textarea
-                    rows={2}
-                    value={composerText}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setComposerText(val);
-                      if (selectedJidRef.current) {
-                        draftsByJidRef.current[selectedJidRef.current] = val;
+                  <div className="flex-1 min-w-0">
+                    <GhostAutocompleteTextarea
+                      id="allchats-composer"
+                      field="composer"
+                      enabled={autocompleteEnabled}
+                      conversationId={selectedJid ?? ""}
+                      triageId={null}
+                      rows={2}
+                      value={composerText}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setComposerText(val);
+                        if (selectedJidRef.current) {
+                          draftsByJidRef.current[selectedJidRef.current] = val;
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void sendMessage();
+                        }
+                      }}
+                      style={{ fontSize: `${fontSize}px` }}
+                      placeholder="Type a WhatsApp message… (Enter to send, Shift+Enter for newline)"
+                      className="w-full border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 resize-none"
+                      recentMessages={recentMessagesForAutocomplete}
+                      quotedKey={
+                        quotedTarget ? `${quotedTarget.id}:${quotedTarget.fromMe ? 1 : 0}` : undefined
                       }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void sendMessage();
-                      }
-                    }}
-                    style={{ fontSize: `${fontSize}px` }}
-                    placeholder="Type a WhatsApp message… (Enter to send, Shift+Enter for newline)"
-                    className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 resize-none"
-                  />
+                      quotedText={quotedTarget?.text?.slice(0, 500)}
+                      includeEmojis={draftEmojisEnabled}
+                    />
+                  </div>
                   <button
                     type="button"
                     disabled={sending || !composerText.trim()}

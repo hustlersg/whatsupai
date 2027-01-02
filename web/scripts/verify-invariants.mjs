@@ -2500,6 +2500,32 @@ async function runPart2() {
     assert.equal(flashLiteSeen.maxOutputTokens, 48, "autocomplete forwards maxOutputTokens=48");
     assert.equal(flashLiteSeen.thinkingLevel, "MINIMAL", "Flash-Lite uses uppercase MINIMAL thinking");
 
+    // K4d: the All Chats manual composer uses the same stateless endpoint with field="composer".
+    const acComposer = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId: chat1,
+        field: "composer",
+        prefix: "Thanks, I'll check and",
+        quotedText: "Can I view it tomorrow?",
+      }),
+    });
+    assert.equal(acComposer.status, 200, "composer-field autocomplete succeeds");
+    assert.equal(acComposer.body.ok, true);
+    assert.equal(acComposer.body.enabled, true);
+    assert.ok(
+      typeof acComposer.body.suggestion === "string" && acComposer.body.suggestion.length > 0,
+      "composer-field autocomplete returns a suggestion",
+    );
+    assert.equal(flashLiteSeen.calls, 2, "composer field reaches the same single-request adapter");
+    const acBadField = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ conversationId: chat1, field: "unknown", prefix: "Hi" }),
+    });
+    assert.equal(acBadField.status, 400, "unknown autocomplete field rejected with 400");
+
     const acCsrf = await jsonFetch("http://127.0.0.1:4701/api/triage/autocomplete", {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://evil.example" },
@@ -2655,6 +2681,15 @@ async function runPart2() {
       assert.equal(mockAcOn.body.enabled, true);
       assert.equal(mockAcOn.body.provider, "mock");
       assert.ok(typeof mockAcOn.body.suggestion === "string" && mockAcOn.body.suggestion.length > 0);
+      const mockAcComposer = await jsonFetch("http://127.0.0.1:4704/api/triage/autocomplete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "conv-candy", field: "composer", prefix: "Just following up on" }),
+      });
+      assert.equal(mockAcComposer.status, 200);
+      assert.equal(mockAcComposer.body.ok, true);
+      assert.equal(mockAcComposer.body.enabled, true);
+      assert.ok(typeof mockAcComposer.body.suggestion === "string" && mockAcComposer.body.suggestion.length > 0);
       console.log("PASS [Part 2.21]: mock-mode board moves, 409 CAS, K2d Undo race, approved-row guard, and autocomplete parity");
     } finally {
       if (mockWeb.exitCode === null) mockWeb.kill("SIGTERM");

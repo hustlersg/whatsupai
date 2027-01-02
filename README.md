@@ -71,8 +71,8 @@ Download the current build from the [GitHub Releases page](https://github.com/hu
 
 | Platform | Download | Verify |
 |---|---|---|
-| macOS | [WhatsUpAI-macOS.dmg](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.sha256) · [manifest](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.manifest.json) · [signature](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/WhatsUpAI-macOS.dmg.manifest.json.sig) |
-| Linux | [whatsupai-linux-bundle.tar.gz](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/whatsupai-linux-bundle.tar.gz) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.4/whatsupai-linux-bundle.tar.gz.sha256) |
+| macOS | [WhatsUpAI-macOS.dmg](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/WhatsUpAI-macOS.dmg) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/WhatsUpAI-macOS.dmg.sha256) · [manifest](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/WhatsUpAI-macOS.dmg.manifest.json) · [signature](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/WhatsUpAI-macOS.dmg.manifest.json.sig) |
+| Linux | [whatsupai-linux-bundle.tar.gz](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/whatsupai-linux-bundle.tar.gz) | [SHA-256](https://github.com/hustlersg/whatsupai/releases/download/v0.2.0-rc.5/whatsupai-linux-bundle.tar.gz.sha256) |
 
 Built via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `.sha256` checksums:
 

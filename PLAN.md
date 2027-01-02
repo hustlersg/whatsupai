@@ -61,7 +61,7 @@ Keeping `whatsapp.db` (daemon-owned) separate from `crm.db` (web-owned) preserve
 - **Opt-In Inline Ghost-Text Autocomplete (`K4a`–`K4c`):**
   - Dedicated `autocomplete` role in `settings` (`autocomplete_enabled` default `false` with free-tier Gemini data-use notice, `autocomplete_provider` defaulting to `gemini` when `GEMINI_API_KEY` is configured, `autocomplete_model` defaulting to `gemini-3.5-flash-lite`) exposed in Settings alongside Stage 1 and Stage 2.
   - Stateless `POST /api/triage/autocomplete` endpoint outside the conversation queue using a dedicated plain-text Gemini/mock adapter (`4s` timeout, zero retries, caller `AbortSignal`, `maxOutputTokens: 48`, uppercase `thinkingLevel: "MINIMAL"` on Gemini 3+ models, bounded input context).
-  - Mirror-synced ghost-text overlay on both `#drawer-draft` (pending cards) and `#drawer-followup` (non-pending cards) with `500ms` debounce, single in-flight `AbortController`, request fingerprinting (`conversationId`, `triageId`, field, text, quote target, custom instructions, emoji flag), `Tab` + mobile tap-to-accept chip, `Shift+Tab` focus navigation, inactivity expiry, and `Escape` preserved to close the drawer.
+  - Mirror-synced ghost-text overlay on every message composer — `#drawer-draft` (pending cards), `#drawer-followup` (non-pending cards), and the All Chats manual composer (`#allchats-composer`, field `composer`) — with `500ms` debounce, single in-flight `AbortController`, request fingerprinting (`conversationId`, `triageId`, field, text, quote target, custom instructions, emoji flag), `Tab` + mobile tap-to-accept chip, `Shift+Tab` focus navigation, inactivity expiry, and `Escape` preserved to close the drawer.
 - **Media & Voice Phasing:**
   1. **Text Core first:** Text messages, per-chat mini-memory, 2–3 reply options, and 7-day `message_raw` retention.
   2. **Images next:** Daemon downloads images via `downloadMediaMessage` to `<DATA_DIR>/media/` (7-day default retention); Next.js serves previews safely; Node converts images to Base64 natively and attaches image content blocks to Stage 1/2 only when the selected model supports `vision`.
@@ -101,7 +101,7 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
 7. **Kanban Projection, Moves, Shadow Decisions & Autocomplete Seams (`K1`–`K4c`):**
    - Pure `projectBoardColumns` unit checks (zero runtime `@/` imports so Node runs directly in `verify-invariants.mjs` Part 1) verifying single-column/single-card invariants, `Mark Handled` non-leakage, `moved_at` precedence, and column-consistent card status.
    - Replay-safety and CAS move probes (`approve → Refresh Drafts / Reopen → approve` returning `409` with 1 outbox row; `POST /api/board/move` across all 4 columns surviving sweeps/SSE; `board_version` fencing against Undo races).
-   - Shadow-decision idempotency and error-isolation probes (`UNIQUE(message_id, criteria_version, model)`, 400/429/offline resilience) plus stateless autocomplete endpoint abort/mock/fingerprint checks and live browser verification across desktop, mobile, `#drawer-draft`, and `#drawer-followup` with zero console errors.
+   - Shadow-decision idempotency and error-isolation probes (`UNIQUE(message_id, criteria_version, model)`, 400/429/offline resilience) plus stateless autocomplete endpoint abort/mock/fingerprint checks and live browser verification across desktop, mobile, `#drawer-draft`, `#drawer-followup`, and `#allchats-composer` with zero console errors.
    - Live Gemini classification accuracy and pause-to-suggestion latency remain unmeasured; deterministic mock demos and synthetic provider fixtures do not establish production accuracy or the `<= 1.5s` p95 latency target. Before automatic routing, evaluate labeled business inquiries (including loan/bank language), acknowledgments, active commitments, old/new inbound messages, mixed-language and media-only messages, and classifier-manipulation attempts; report spam precision and coverage with sample counts. Real-provider evaluation needs separate approval for its data and spend.
 
 ---
@@ -132,6 +132,7 @@ Seam preference: highest, fewest across the codebase, verified by live demonstra
 - **K2a–K2d:** `conversation_board_state` (`moved_at`, `board_version`), `POST /api/board/move`, board-aware `reconcileOutboundMessage`, `Move to…` menu + Undo toast, native HTML5 drag-and-drop, and `board_version`-fenced reopen + auto-draft generation.
 - **K3:** Shadow-mode spam/decision classifier (`triage_shadow_decisions`, opt-in `gemini-decision-1` adapter, shadow badge).
 - **K4a–K4c:** Opt-in inline ghost-text autocomplete (`autocomplete_*` settings, Gemini Flash-Lite plain-text adapter, `POST /api/triage/autocomplete`, mirror overlay on `#drawer-draft` and `#drawer-followup`, `Tab` + tap-to-accept chip).
+- **K4d:** Broaden autocomplete to every message composer, including the All Chats manual composer (`#allchats-composer`, `field: "composer"`) for direct chats, groups, and broadcasts.
 
 ---
 

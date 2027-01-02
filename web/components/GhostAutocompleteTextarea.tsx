@@ -47,7 +47,7 @@ export interface AutocompleteRecentMessage {
 
 interface Props {
   id?: string;
-  field: "draft" | "followup";
+  field: "draft" | "followup" | "composer";
   enabled: boolean;
   conversationId: string;
   triageId?: string | null;

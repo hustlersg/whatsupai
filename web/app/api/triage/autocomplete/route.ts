@@ -32,7 +32,7 @@ const recentMessageSchema = z.object({
 const autocompleteSchema = z
   .object({
     conversationId: z.string().min(1).max(200),
-    field: z.enum(["draft", "followup"]),
+    field: z.enum(["draft", "followup", "composer"]),
     prefix: z.string().min(1).max(2000),
     quotedText: z.string().max(500).optional(),
     customInstructions: z.string().max(2000).optional(),
